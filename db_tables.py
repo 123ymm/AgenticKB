@@ -74,6 +74,7 @@ EXPORT_TABLES = [
     "knowledge_access_record_payloads",
     # 知识制品（61号表格制品 MVP）：挂 domain 的策展数据，启动链 017 必建
     "kb_artifacts",
+    "kb_workspaces",
     "kb_artifact_revisions",
     "kb_artifact_members",
     "kb_artifact_batches",

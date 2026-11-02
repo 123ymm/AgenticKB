@@ -272,6 +272,7 @@ def domain_schema_paths() -> tuple[Path, ...]:
         _KNOWLEDGE_ACCESS_RECORD_PAYLOADS_DDL,
         # 61号表格知识制品：六张自包含表，紧跟 016（链尾）。
         _KB_ARTIFACTS_DDL,
+        _REPO_ROOT / "databases" / "kb" / "schemas" / "018_kb_workspaces.sql",
     )
 
 

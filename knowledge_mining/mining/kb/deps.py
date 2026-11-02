@@ -11,6 +11,18 @@ async def get_kb_db(request: Request) -> KbDB:
     return KbDB(request.app.state.pg_pool)
 
 
+async def get_workspace_db(request: Request):
+    """复用应用连接池构造工作区仓储，每次业务操作自行开启事务。"""
+    from knowledge_mining.mining.kb.db_workspaces import WorkspaceDB
+    return WorkspaceDB(request.app.state.pg_pool)
+
+
+async def get_workspace_service(request: Request):
+    """将仓储注入工作区服务，路由只依赖服务层。"""
+    from knowledge_mining.mining.kb.services.workspace_service import WorkspaceService
+    return WorkspaceService(await get_workspace_db(request))
+
+
 async def get_kb_service(request: Request) -> KbService:
     return KbService(KbDB(request.app.state.pg_pool))
 
