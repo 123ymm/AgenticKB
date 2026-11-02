@@ -2,6 +2,19 @@ import { createProxyClient } from '@/api/proxyClient'
 
 const client = createProxyClient('mining', { includeDomainQuery: false })
 
+export interface WorkspaceDelivery {
+  artifact_id?: string
+  already_delivered?: boolean
+  columns?: WorkspaceColumn[]
+  rows?: WorkspaceInputRow[]
+  row_count?: number
+  owner_user_id?: string
+  warnings?: string[]
+}
+export async function deliverWorkspaceResult(workspaceId: string, tableId: string, title: string, preview: boolean): Promise<WorkspaceDelivery> {
+  return (await client.post(`/api/workspaces/${workspaceId}/input-tables/${tableId}/deliver`, { title, preview })).data
+}
+
 export interface WorkspaceStep {
   step_id: string; title: string; operator: string; config: Record<string, any>
   version: number; input_table_id: string | null; parent_step_id: string | null

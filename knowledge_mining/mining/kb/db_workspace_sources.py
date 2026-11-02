@@ -15,6 +15,48 @@ class WorkspaceSourcesDB(WorkspaceDB):
 
 
 class WorkspaceSourcesSession(WorkspaceSession):
+    async def delivered_step(self, workspace_id, step_id):
+        return await (await self._conn.execute(
+            """SELECT 1 FROM kb_workspace_tables WHERE workspace_id=%s
+            AND source_ref->'processing'->>'step_id'=%s
+            AND source_ref ? 'artifact_delivery' LIMIT 1""", (workspace_id, step_id),
+        )).fetchone()
+
+    async def create_artifact_draft(self, workspace_id, source, columns, rows, title, user_id):
+        """与工作区锁共用事务，原子创建私有草稿并绑定来源快照。"""
+        from uuid import uuid4
+        artifact_id = 'art_' + uuid4().hex
+        await self._conn.execute(
+            """INSERT INTO kb_artifacts
+            (artifact_id,domain_id,kind,title,owner_user_id,visibility,status,current_revision,draft_open)
+            SELECT %s,domain_id,'table',%s,%s,'private','draft',0,true
+            FROM kb_workspaces WHERE workspace_id=%s""", (artifact_id, title, user_id, workspace_id),
+        )
+        await self._conn.execute(
+            "INSERT INTO kb_artifact_members(artifact_id,user_id,role) VALUES (%s,%s,'owner')",
+            (artifact_id, user_id),
+        )
+        async with self._conn.cursor() as cursor:
+            await cursor.executemany(
+                """INSERT INTO kb_table_columns(artifact_id,column_id,column_name,column_type,ordinal)
+                VALUES (%s,%s,%s,%s,%s)""",
+                [(artifact_id, c['column_id'], c['name'], c['type'], i) for i, c in enumerate(columns)],
+            )
+            await cursor.executemany(
+                """INSERT INTO kb_table_rows(artifact_id,revision,row_key,data,provenance,ordinal,updated_by)
+                VALUES (%s,0,%s,%s,%s,%s,%s)""",
+                [(artifact_id, uuid4().hex, Jsonb(row['data']), Jsonb([{
+                    'workspace_id': workspace_id, 'table_id': source['table_id'],
+                    'source_row': row['source_row'], 'source_ref': source['source_ref'],
+                }]), i, user_id) for i, row in enumerate(rows)],
+            )
+        await self._conn.execute(
+            "UPDATE kb_workspace_tables SET source_ref=source_ref || %s::jsonb WHERE table_id=%s",
+            (Jsonb({'artifact_delivery': {'artifact_id': artifact_id, 'created_by': user_id}}), source['table_id']),
+        )
+        await self.touch(workspace_id)
+        return artifact_id
+
     async def steps(self, workspace_id):
         return await (await self._conn.execute(
             """SELECT s.*, r.status AS last_status, r.config_version AS last_version, r.error AS last_error
@@ -118,6 +160,9 @@ class WorkspaceSourcesSession(WorkspaceSession):
         )).fetchone()
 
     async def create_table(self, record, rows):
+        # 新快照不继承旧快照的交付绑定，防止误指向上一份制品。
+        record = {**record, 'source_ref': {k: v for k, v in record.get('source_ref', {}).items()
+                                         if k != 'artifact_delivery'}}
         result = await (await self._conn.execute(
             """INSERT INTO kb_workspace_tables
             (table_id,workspace_id,upload_id,source_kind,source_ref,title,sheet_name,header_row,

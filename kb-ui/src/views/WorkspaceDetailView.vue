@@ -16,7 +16,7 @@
       <div class="workspace-actions">
         <span class="saved">加工配置随执行结果保存</span>
         <el-button :loading="rerunning" :disabled="!selectedTable || !processingOf(selectedTable) || workspace?.status !== 'active'" @click="rerunSelectedChain">重跑当前加工链</el-button>
-        <el-button type="primary" disabled>导出制品草稿</el-button>
+        <el-button type="primary" :disabled="!selectedTable || workspace?.status !== 'active'" @click="openDelivery">创建制品草稿</el-button>
       </div>
     </header>
 
@@ -147,6 +147,27 @@
 
     <footer class="workspace-foot">工作区半成品仅供制作协作；导出后仍需在知识制品内确认发布。</footer>
 
+    <el-dialog v-model="deliveryVisible" title="创建表格知识制品草稿" width="720px" :close-on-click-modal="false">
+      <el-alert title="首次创建私有草稿，责任人为当前登录用户。创建后请前往设计态检查并发布。" type="info" :closable="false" />
+      <p>来源：{{ deliverySourceTitle }}</p>
+      <el-input v-model="deliveryTitle" maxlength="200" placeholder="制品名称" :disabled="!!deliveryResult?.artifact_id || deliveryBusy" />
+      <el-alert v-if="deliveryError" :title="deliveryError" type="error" :closable="false" />
+      <template v-if="deliveryResult && !deliveryResult.artifact_id">
+        <p>共 {{ deliveryResult.row_count }} 行、{{ deliveryResult.columns?.length }} 列；以下预览前 20 行。责任人：{{ deliveryResult.owner_user_id }}</p>
+        <el-alert v-if="deliveryResult.warnings?.length" :title="warningText(deliveryResult.warnings)" type="warning" :closable="false" />
+        <el-table :data="deliveryResult.rows" max-height="320">
+          <el-table-column v-for="column in deliveryResult.columns" :key="column.column_id" :label="column.name" min-width="130">
+            <template #default="{ row }">{{ displayCell(row.data[column.name]) }}</template>
+          </el-table-column>
+        </el-table>
+      </template>
+      <el-alert v-if="deliveryResult?.artifact_id" title="该结果已创建制品草稿，可以前往设计态检查。" type="success" :closable="false" />
+      <template #footer>
+        <el-button @click="deliveryVisible = false">关闭</el-button>
+        <el-button v-if="deliveryResult?.artifact_id" type="primary" @click="router.push({ name: 'artifact-detail', params: { artifactId: deliveryResult.artifact_id } })">前往设计态</el-button>
+        <el-button v-else type="primary" :loading="deliveryBusy" :disabled="!deliveryResult || !deliveryTitle.trim()" @click="confirmDelivery">确认创建草稿</el-button>
+      </template>
+    </el-dialog>
     <el-dialog v-model="stepHistoryVisible" title="步骤运行历史（最近 100 次）" width="650px">
       <el-table :data="stepHistory">
         <el-table-column prop="created_at" label="时间" min-width="180" />
@@ -280,6 +301,7 @@ import type { UploadRequestOptions } from 'element-plus'
 import { ArrowLeft, Delete, Document, Files, FolderOpened, Grid, Link, Plus, Refresh, UploadFilled } from '@element-plus/icons-vue'
 import { apiErrorDetail } from '@/api/proxyClient'
 import { processWorkspaceTable, rerunWorkspaceChain } from '@/api/workspaces'
+import { deliverWorkspaceResult, type WorkspaceDelivery } from '@/api/workspaces'
 import { listWorkspaceSteps, saveWorkspaceStep, executeWorkspaceStep, workspaceStepRuns, type WorkspaceStep } from '@/api/workspaces'
 import {
   confirmWorkspaceExcel, confirmWorkspaceKb, getWorkspace, getWorkspaceTable, listWorkspaceKbDocuments,
@@ -291,6 +313,28 @@ import {
 } from '@/api/workspaces'
 
 const props = defineProps<{ workspaceId: string }>()
+const deliveryVisible = ref(false), deliveryBusy = ref(false), deliveryError = ref('')
+const deliveryTitle = ref(''), deliveryTableId = ref(''), deliverySourceTitle = ref('')
+const deliveryResult = ref<WorkspaceDelivery>()
+async function openDelivery() {
+  if (!selectedTable.value) return
+  deliveryTableId.value = selectedTable.value.table_id
+  deliveryTitle.value = selectedTable.value.title
+  deliverySourceTitle.value = selectedTable.value.title
+  deliveryError.value = ''; deliveryResult.value = undefined; deliveryVisible.value = true; deliveryBusy.value = true
+  try { deliveryResult.value = await deliverWorkspaceResult(props.workspaceId, deliveryTableId.value, deliveryTitle.value, true) }
+  catch (cause) { deliveryError.value = await friendlyError(cause) }
+  finally { deliveryBusy.value = false }
+}
+async function confirmDelivery() {
+  if (deliveryBusy.value) return
+  deliveryBusy.value = true; deliveryError.value = ''
+  try {
+    deliveryResult.value = await deliverWorkspaceResult(props.workspaceId, deliveryTableId.value, deliveryTitle.value, false)
+    await loadTables()
+  } catch (cause) { deliveryError.value = await friendlyError(cause) }
+  finally { deliveryBusy.value = false }
+}
 const router = useRouter()
 const workspace = ref<Workspace>()
 const tables = ref<WorkspaceInputTable[]>([])

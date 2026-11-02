@@ -11,6 +11,7 @@ from knowledge_mining.mining.kb.deps import (
     get_workspace_kb_service,
     get_workspace_service,
     get_workspace_steps_service,
+    get_workspace_delivery_service,
 )
 from knowledge_mining.mining.kb.services.workspace_service import (
     WorkspaceService, WorkspaceError, WorkspaceNotFound, WorkspaceVersionConflict, WorkspaceArchived,
@@ -92,6 +93,11 @@ class StepConfig(BaseModel):
     version: int = Field(default=1, ge=1)
     input_table_id: str | None = None
     parent_step_id: str | None = None
+
+
+class DeliverResult(BaseModel):
+    title: str = Field(default='', max_length=200)
+    preview: bool = True
 
 
 class KnowledgeBaseSelection(BaseModel):
@@ -381,6 +387,14 @@ async def rerun_chain(workspace_id: str, table_id: str, body: RerunChain,
     """从原始输入快照重跑选中结果的加工链，保留旧结果并返回新末端结果。"""
     with _map_input_errors():
         return await svc.rerun(user, workspace_id, table_id, body.idempotency_key)
+
+
+@router.post("/{workspace_id}/input-tables/{table_id}/deliver")
+async def deliver_result(workspace_id: str, table_id: str, body: DeliverResult,
+                         user=Depends(current_user), svc=Depends(get_workspace_delivery_service)):
+    """预检或首次创建私有表格草稿；同一快照重复提交返回已绑定制品，永不发布或覆盖。"""
+    with _map_input_errors():
+        return await svc.deliver(user, workspace_id, table_id, body.title, body.preview)
 
 
 @router.get("/{workspace_id}/steps")
