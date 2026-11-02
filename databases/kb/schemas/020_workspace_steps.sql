@@ -3,7 +3,7 @@ CREATE TABLE IF NOT EXISTS kb_workspace_steps (
  step_id TEXT PRIMARY KEY,
  workspace_id TEXT NOT NULL REFERENCES kb_workspaces(workspace_id),
  title TEXT NOT NULL,
- operator TEXT NOT NULL CHECK (operator IN ('filter','select','rename','deduplicate')),
+ operator TEXT NOT NULL CHECK (operator IN ('filter','select','rename','deduplicate','normalize','merge','join','sections','expand','extract','manual')),
  config JSONB NOT NULL,
  input_table_id TEXT REFERENCES kb_workspace_tables(table_id),
  parent_step_id TEXT REFERENCES kb_workspace_steps(step_id),

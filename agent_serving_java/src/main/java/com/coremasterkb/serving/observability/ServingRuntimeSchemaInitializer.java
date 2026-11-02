@@ -36,7 +36,7 @@ public class ServingRuntimeSchemaInitializer implements DomainSchemaEnsurer {
     // 1.1.15 资产包替换：加 009（v2 向量 HNSW 索引）后刷新。
     // 2026-10-20 三次替换：009 修订（串行建索引，绕开 PG 容器 64MB /dev/shm）。
     private static final String EXPECTED_SCHEMA_CHECKSUM =
-            "a89955f42cd48699c03e2540621e8b78067bdccc63647860a692f725ef2c611b";
+            "04a192875fd61f571d5f9e3046afab63bd1bb4a5ac713be989a1152aa9be7250";
     private static final String EXPECTED_SCHEMA_MARKER =
             "schema/" + EXPECTED_SCHEMA_VERSION;
 

@@ -64,5 +64,6 @@ def transform(columns, rows, operator, config):
             return not empty and str(value) in str(actual)
         rows = [row for row in rows if matches(row)]
     else:
-        raise ValueError('不支持的加工动作')
+        from .workspace_operators import extended_transform
+        return extended_transform(columns, rows, operator, config)
     return columns, rows

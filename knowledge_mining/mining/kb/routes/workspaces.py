@@ -88,7 +88,7 @@ class RerunChain(BaseModel):
 
 class StepConfig(BaseModel):
     title: str = Field(min_length=1, max_length=100)
-    operator: str = Field(pattern='^(filter|select|rename|deduplicate)$')
+    operator: str = Field(pattern='^(filter|select|rename|deduplicate|normalize|merge|join|sections|expand|extract|manual)$')
     config: dict = Field(default_factory=dict)
     version: int = Field(default=1, ge=1)
     input_table_id: str | None = None

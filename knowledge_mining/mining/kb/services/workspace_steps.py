@@ -6,6 +6,28 @@ from .workspace_transform import transform
 
 
 class WorkspaceStepsService(WorkspaceService):
+    @staticmethod
+    def dependencies(step):
+        refs = [step.get('parent_step_id')]
+        if step.get('operator') in {'merge', 'join'}:
+            refs.append(step.get('config', {}).get('secondary_step_id'))
+        return list(dict.fromkeys(ref for ref in refs if ref))
+
+    @classmethod
+    def ordered_steps(cls, lookup, target):
+        """按两侧依赖拓扑排序，共享祖先只执行一次，并拒绝缺失依赖和循环。"""
+        result, active, done = [], set(), set()
+        def visit(step_id):
+            if step_id in active: raise WorkspaceInputError('加工链存在循环')
+            if step_id in done: return
+            if step_id not in lookup: raise WorkspaceInputError('依赖步骤不存在或不属于本工作区')
+            if len(active) >= 100: raise WorkspaceInputError('加工链超过 100 步')
+            active.add(step_id)
+            for parent in cls.dependencies(lookup[step_id]): visit(parent)
+            active.remove(step_id); done.add(step_id); result.append(lookup[step_id])
+        visit(target)
+        return result
+
     async def access(self, tx, user, workspace_id, write=False):
         workspace = await self._workspace(tx, user, workspace_id, for_update=write)
         if write and workspace['status'] != 'active':
@@ -15,18 +37,25 @@ class WorkspaceStepsService(WorkspaceService):
     def states(steps):
         """递归比较配置版本及实际输入快照；上游过期时所有后续步骤均待更新。"""
         lookup = {s['step_id']: s for s in steps}
+        for step in steps: step.pop('state', None)
         visiting = set()
         def visit(step):
             if 'state' in step: return step['state']
             if step['step_id'] in visiting: raise WorkspaceInputError('加工链存在循环')
             visiting.add(step['step_id'])
             parent = lookup.get(step['parent_step_id'])
-            upstream_stale = parent is not None and visit(parent) != 'completed'
+            dependencies = WorkspaceStepsService.dependencies(step)
+            if any(ref not in lookup for ref in dependencies):
+                raise WorkspaceInputError('依赖步骤不存在或不属于本工作区')
+            dependency_states = [visit(lookup[ref]) for ref in dependencies]
+            upstream_stale = any(state != 'completed' for state in dependency_states)
+            secondary_id = step.get('config', {}).get('secondary_step_id') if step.get('operator') in {'merge', 'join'} else None
+            secondary_changed = bool(secondary_id and lookup[secondary_id]['latest_table_id'] != step.get('executed_secondary_id'))
             input_id = parent['latest_table_id'] if parent else step['input_table_id']
             step['state'] = ('failed' if step.get('last_status') == 'failed' and step.get('last_version') == step['version'] else
                              'unexecuted' if not step['latest_table_id'] else
                              'pending' if step['version'] != step['executed_version'] else
-                             'stale' if upstream_stale or input_id != step['executed_input_id'] else 'completed')
+                             'stale' if upstream_stale or secondary_changed or input_id != step['executed_input_id'] else 'completed')
             visiting.remove(step['step_id'])
             return step['state']
         for step in steps: visit(step)
@@ -51,7 +80,20 @@ class WorkspaceStepsService(WorkspaceService):
             if parent_id and parent_id not in lookup: raise WorkspaceNotFound()
             if table_id and not await tx.get_table(workspace_id, table_id): raise WorkspaceNotFound()
             if not body['title'].strip(): raise WorkspaceInputError('步骤名称不能为空')
-            return await tx.save_step(workspace_id, step_id or str(uuid4()), body, table_id, parent_id, bool(old))
+            if body['operator'] in {'merge', 'join'}:
+                other = body['config'].get('secondary_table_id')
+                secondary_step = body['config'].get('secondary_step_id')
+                if bool(other) == bool(secondary_step):
+                    raise WorkspaceInputError('第二输入请选择固定快照或加工步骤之一')
+                if secondary_step:
+                    if not isinstance(secondary_step, str) or secondary_step not in lookup:
+                        raise WorkspaceInputError('第二输入步骤不存在或不属于本工作区')
+                elif not isinstance(other, str) or not await tx.get_table(workspace_id, other):
+                    raise WorkspaceInputError('请选择本工作区内的第二张表快照')
+            saved_id = step_id or str(uuid4())
+            candidate = {**body, 'step_id': saved_id, 'parent_step_id': parent_id, 'input_table_id': table_id}
+            self.ordered_steps({**lookup, saved_id: candidate}, saved_id)
+            return await tx.save_step(workspace_id, saved_id, body, table_id, parent_id, bool(old))
 
     async def history(self, user, workspace_id, step_id):
         async with self._db.transaction() as tx:
@@ -65,11 +107,7 @@ class WorkspaceStepsService(WorkspaceService):
             steps = self.states(await tx.steps(workspace_id))
             lookup = {s['step_id']: s for s in steps}
             if step_id not in lookup: raise WorkspaceNotFound()
-            chain, current = [], lookup[step_id]
-            while current:
-                chain.insert(0, current)
-                current = lookup.get(current['parent_step_id'])
-                if len(chain) > 100: raise WorkspaceInputError('加工链超过 100 步')
+            chain = self.ordered_steps(lookup, step_id)
             if preview and any(s['state'] != 'completed' for s in chain[:-1]):
                 raise WorkspaceInputError('请先更新上游步骤后再试跑')
             for step in chain:
@@ -80,11 +118,25 @@ class WorkspaceStepsService(WorkspaceService):
                 source = await tx.get_table(workspace_id, input_id)
                 if not source: raise WorkspaceInputError('输入快照已移除')
                 rows = await tx.rows(input_id, 0, source['row_count'])
+                secondary_id = None
                 try:
-                    columns, rows = transform(source['schema_json'], rows, step['operator'], step['config'])
+                    if step['operator'] in {'merge', 'join'}:
+                        from .workspace_operators import extended_transform
+                        secondary_step = lookup.get(step['config'].get('secondary_step_id'))
+                        secondary_id = secondary_step['latest_table_id'] if secondary_step else step['config'].get('secondary_table_id')
+                        other = await tx.get_table(workspace_id, secondary_id)
+                        if not other: raise ValueError('第二张输入表已移除')
+                        secondary = (other['schema_json'], await tx.rows(other['table_id'], 0, other['row_count']))
+                        columns, rows = extended_transform(source['schema_json'], rows, step['operator'], step['config'], secondary)
+                    elif step['operator'] == 'extract':
+                        from .workspace_ai import extract
+                        workspace = await self._workspace(tx, user, workspace_id)
+                        columns, rows = await extract(source['schema_json'], rows[:3] if preview else rows, step['config'], workspace['domain_id'])
+                    else:
+                        columns, rows = transform(source['schema_json'], rows, step['operator'], step['config'])
                 except (ValueError, TypeError, KeyError) as exc:
                     if preview: raise WorkspaceInputError(str(exc)) from None
-                    await tx.record_step_run(workspace_id, step, input_id, None, str(exc))
+                    await tx.record_step_run(workspace_id, step, input_id, None, str(exc), secondary_id=secondary_id)
                     return {'failed': True, 'error': str(exc), 'step_id': step['step_id']}
                 if preview: return dict(columns=columns, rows=rows[:50], row_count=len(rows), warnings=[])
                 output_id = str(uuid4())
@@ -92,9 +144,11 @@ class WorkspaceStepsService(WorkspaceService):
                     upload_id=source['upload_id'], source_kind=source['source_kind'],
                     source_ref={**source['source_ref'], 'processing': {
                         'parent_table_id': input_id, 'step_id': step['step_id'],
-                        'operator': step['operator'], 'config': step['config']}},
+                        'operator': step['operator'], 'config': step['config'],
+                        'secondary_table_id': secondary_id,
+                        'row_sources': {str(r['source_row']): r['_sources'] for r in rows if '_sources' in r}}},
                     title=step['title'], sheet_name='加工结果', header_row=1, columns=columns, warnings=[],
                     idempotency_key=str(uuid4()), request_hash=str(uuid4()), created_by=user['id']), rows)
-                await tx.record_step_run(workspace_id, step, input_id, output_id)
+                await tx.record_step_run(workspace_id, step, input_id, output_id, secondary_id=secondary_id)
                 step['latest_table_id'] = output_id
             return {'table_id': lookup[step_id]['latest_table_id']}

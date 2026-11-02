@@ -10,7 +10,7 @@ CURRENT_SCHEMA_VERSION = "2026.09.user-lifecycle-retrieval-v1"
 # 1.1.15 资产包替换：加 009（v2 向量 HNSW 索引）后刷新。
 # 2026-10-20 三次替换：009 修订（串行建索引，绕开 PG 容器 64MB /dev/shm——
 # 并行建索引的共享排序区按 maintenance_work_mem 申请动态共享内存会 ENOSPC）。
-CURRENT_SCHEMA_CHECKSUM = "a89955f42cd48699c03e2540621e8b78067bdccc63647860a692f725ef2c611b"
+CURRENT_SCHEMA_CHECKSUM = "04a192875fd61f571d5f9e3046afab63bd1bb4a5ac713be989a1152aa9be7250"
 SCHEMA_MARKER_ID = f"schema/{CURRENT_SCHEMA_VERSION}"
 MIGRATION_LEDGER_TABLE = "cmkb_schema_migrations"
 LEGACY_COMPAT_TABLES: tuple[str, ...] = ("mcp_open_kbs", "mcp_access")

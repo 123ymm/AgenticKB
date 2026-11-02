@@ -60,3 +60,7 @@ migrations:
     path: core/20261102_013_workspace_steps.sql
     mode: online_expand
     checksum: 5c06e15f3fa77901a03ede88fa5eade23336a22bbf46e66e3a73b303e6107bc8
+  - id: core/20261102_014_workspace_operators
+    path: core/20261102_014_workspace_operators.sql
+    mode: online_expand
+    checksum: 2a1506f842f7a63ef5b96de259050c3839a19855e4f2cdf315725e1eee07367d

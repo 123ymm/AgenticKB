@@ -183,6 +183,10 @@
         <el-form-item label="加工动作"><el-select v-model="processingOperator" @change="processingPreview = null">
           <el-option label="筛选数据" value="filter" /><el-option label="选择列 / 删除列" value="select" />
           <el-option label="字段改名" value="rename" /><el-option label="去重（保留第一条）" value="deduplicate" />
+          <el-option label="统一字段与类型" value="normalize" /><el-option label="合并两张表" value="merge" />
+          <el-option label="关联两张表" value="join" /><el-option label="拆出章节" value="sections" />
+          <el-option label="章节展开成列" value="expand" /><el-option label="AI 提取字段" value="extract" />
+          <el-option label="人工修正" value="manual" />
         </el-select></el-form-item>
         <template v-if="processingOperator === 'filter'">
           <el-select v-model="processingField" placeholder="字段"><el-option v-for="c in selectedTable?.schema_json" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select>
@@ -192,7 +196,61 @@
         <template v-else-if="processingOperator === 'rename'">
           <el-form-item v-for="c in selectedTable?.schema_json" :key="c.column_id" :label="c.name"><el-input v-model="processingNames[c.column_id]" /></el-form-item>
         </template>
-        <el-checkbox-group v-else v-model="processingColumns"><el-checkbox v-for="c in selectedTable?.schema_json" :key="c.column_id" :value="c.column_id">{{ c.name }}</el-checkbox></el-checkbox-group>
+        <el-checkbox-group v-else-if="['select', 'deduplicate'].includes(processingOperator)" v-model="processingColumns"><el-checkbox v-for="c in selectedTable?.schema_json" :key="c.column_id" :value="c.column_id">{{ c.name }}</el-checkbox></el-checkbox-group>
+        <template v-else-if="processingOperator === 'normalize'">
+          <el-form-item v-for="mapping in extraConfig.mappings" :key="mapping.column_id" :label="mapping.column_id">
+            <el-input v-model="mapping.name" placeholder="统一后的字段名" />
+            <el-select v-model="mapping.type"><el-option v-for="t in ['text','number','date','bool']" :key="t" :label="typeLabel(t)" :value="t" /></el-select>
+            <el-checkbox v-model="mapping.trim">去除首尾空白</el-checkbox>
+          </el-form-item>
+        </template>
+        <template v-else-if="['merge','join'].includes(processingOperator)">
+          <el-form-item label="第二输入绑定方式">
+            <el-radio-group v-model="secondaryBinding" @change="changeSecondaryBinding">
+              <el-radio value="snapshot">固定快照</el-radio><el-radio value="step">加工步骤（跟随最新结果）</el-radio>
+            </el-radio-group>
+          </el-form-item>
+          <el-form-item v-if="secondaryBinding === 'snapshot'" label="第二张表"><el-select v-model="extraConfig.secondary_table_id">
+            <el-option v-for="t in tables.filter(t => t.table_id !== selectedId)" :key="t.table_id" :label="t.title" :value="t.table_id" />
+          </el-select></el-form-item>
+          <el-form-item v-else label="第二输入步骤"><el-select v-model="extraConfig.secondary_step_id">
+            <el-option v-for="s in steps.filter(s => s.step_id !== editingStep?.step_id)" :key="s.step_id" :label="s.title + ' · ' + stepStateLabels[s.state]" :value="s.step_id" />
+          </el-select>
+            <p>执行时先更新依赖步骤，再使用它的最新结果。未产生结果的步骤需先执行一次，才能选择字段。</p>
+          </el-form-item>
+          <template v-if="processingOperator === 'merge'">
+            <el-form-item v-for="c in selectedTable?.schema_json" :key="c.column_id" :label="'右表哪一列对应：' + c.name">
+              <el-select v-model="extraConfig.mapping[c.column_id]" clearable placeholder="不映射则为空"><el-option v-for="r in secondaryColumns" :key="r.column_id" :label="r.name" :value="r.column_id" /></el-select>
+            </el-form-item>
+          </template>
+          <template v-else>
+            <el-form-item label="左表关联字段"><el-select v-model="extraConfig.left_key"><el-option v-for="c in selectedTable?.schema_json" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select></el-form-item>
+            <el-form-item label="右表关联字段"><el-select v-model="extraConfig.right_key"><el-option v-for="c in secondaryColumns" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select></el-form-item>
+            <el-select v-model="extraConfig.mode"><el-option label="左关联：保留全部左表记录" value="left" /><el-option label="内关联：仅保留匹配记录" value="inner" /></el-select>
+            <p>按值精确匹配；重复键生成多条结果，空值不匹配。</p>
+          </template>
+        </template>
+        <template v-else-if="['sections','expand','extract'].includes(processingOperator)">
+          <el-form-item label="正文列"><el-select v-model="processingField"><el-option v-for="c in selectedTable?.schema_json" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select></el-form-item>
+          <template v-if="processingOperator !== 'extract'">
+            <el-form-item label="拆分到几级标题（Markdown）"><el-input-number v-model="extraConfig.level" :min="1" :max="6" /></el-form-item>
+            <el-input v-if="processingOperator === 'expand'" v-model="extraText" placeholder="要展开的章节标题，用逗号分隔" />
+          </template>
+          <template v-else>
+            <el-input v-model="extraText" placeholder="抽取字段，用逗号分隔，例如：型号,功率,分类" />
+            <el-input v-model="extraConfig.prompt" type="textarea" placeholder="补充抽取要求" />
+            <p>使用平台模型；试跑最多 3 行，正式执行最多 100 行、10 万字符。每个抽取字段附带原文依据列。</p>
+          </template>
+        </template>
+        <template v-else-if="processingOperator === 'manual'">
+          <p>修改当前显示页的一处单元格；可继续添加人工修正步骤。</p>
+          <el-select v-model="extraConfig.row" placeholder="选择行"><el-option v-for="r in rowResult.items" :key="r.source_row" :label="'第 ' + r.source_row + ' 行'" :value="r.source_row" /></el-select>
+          <el-select v-model="processingField" placeholder="选择字段"><el-option v-for="c in selectedTable?.schema_json" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select>
+          <p>原值：{{ displayCell(rowResult.items.find(r => r.source_row === extraConfig.row)?.data[processingField]) }}</p>
+          <el-input v-model="extraConfig.value" placeholder="新值" />
+          <el-input v-model="extraConfig.reason" placeholder="修改原因（必填）" />
+          <el-input v-model="extraConfig.evidence" placeholder="依据：原文片段、文件路径或说明（必填）" />
+        </template>
       </el-form>
       <el-alert v-if="processingError" :title="processingError" type="error" :closable="false" />
       <template v-if="processingPreview"><p>试跑结果：{{ processingPreview.row_count }} 行（显示前 50 行）</p>
@@ -355,6 +413,36 @@ const processingVisible = ref(false), processingBusy = ref(false), processingErr
 const processingTitle = ref(''), processingOperator = ref('filter'), processingField = ref(''), processingCondition = ref('eq'), processingValue = ref('')
 const processingColumns = ref<string[]>([]), processingNames = ref<Record<string, string>>({})
 const processingPreview = ref<WorkspacePreview | null>(null)
+const extraConfig = ref<Record<string, any>>({}), extraText = ref('')
+const secondaryBinding = ref('snapshot')
+function changeSecondaryBinding() {
+  delete extraConfig.value.secondary_table_id
+  delete extraConfig.value.secondary_step_id
+  extraConfig.value.mapping = {}; extraConfig.value.right_key = ''
+}
+const secondaryColumns = computed(() => {
+  const tableId = secondaryBinding.value === 'step'
+    ? steps.value.find(s => s.step_id === extraConfig.value.secondary_step_id)?.latest_table_id
+    : extraConfig.value.secondary_table_id
+  return tables.value.find(t => t.table_id === tableId)?.schema_json || []
+})
+watch(processingOperator, (operator) => {
+  if (operator === 'normalize' && !extraConfig.value.mappings?.length)
+    extraConfig.value.mappings = selectedTable.value?.schema_json.map(c => ({ ...c, trim: true })) || []
+  if (!extraConfig.value.mapping) extraConfig.value.mapping = {}
+})
+function configuredOperator() {
+  const config: Record<string, any> = { ...extraConfig.value, columns: processingColumns.value, names: processingNames.value, field: processingField.value, condition: processingCondition.value, value: processingValue.value }
+  if (processingOperator.value === 'expand') config.headings = extraText.value.split(/[,，]/).map(s => s.trim()).filter(Boolean)
+  if (processingOperator.value === 'extract') config.fields = extraText.value.split(/[,，]/).map(s => s.trim()).filter(Boolean)
+  if (processingOperator.value === 'manual') {
+    const row = rowResult.value.items.find(r => r.source_row === extraConfig.value.row)
+    config.corrections = [{ source_row: extraConfig.value.row, column_id: processingField.value,
+      before: row?.data[processingField.value] ?? null, value: extraConfig.value.value,
+      reason: extraConfig.value.reason, evidence: extraConfig.value.evidence }]
+  }
+  return config
+}
 const steps = ref<WorkspaceStep[]>([]), editingStep = ref<WorkspaceStep>()
 const selectedResultStep = computed(() => steps.value.find(s => s.latest_table_id === selectedId.value))
 const stepExecuting = ref(false), stepHistoryVisible = ref(false), stepHistory = ref<any[]>([])
@@ -375,12 +463,17 @@ async function editStep(step: WorkspaceStep) {
   processingColumns.value = [...(step.config.columns || [])]; processingNames.value = { ...step.config.names }
   processingField.value = step.config.field || ''; processingCondition.value = step.config.condition || 'eq'
   processingValue.value = step.config.value || ''
+  extraConfig.value = { mappings: [], mapping: {}, ...JSON.parse(JSON.stringify(step.config)) }
+  secondaryBinding.value = step.config.secondary_step_id ? 'step' : 'snapshot'
+  extraText.value = (step.config.headings || step.config.fields || []).join(',')
+  const correction = step.config.corrections?.[0]
+  if (correction) { extraConfig.value = { ...extraConfig.value, ...correction, row: correction.source_row }; processingField.value = correction.column_id }
 }
 async function saveConfiguredStep() {
   const parent = steps.value.find(s => s.latest_table_id === selectedTable.value?.table_id)
   const saved = await saveWorkspaceStep(props.workspaceId, {
     title: processingTitle.value, operator: processingOperator.value,
-    config: { columns: processingColumns.value, names: processingNames.value, field: processingField.value, condition: processingCondition.value, value: processingValue.value },
+    config: configuredOperator(),
     version: editingStep.value?.version || 1,
     parent_step_id: parent?.step_id || null, input_table_id: parent ? null : selectedTable.value?.table_id,
   }, editingStep.value?.step_id)
@@ -407,6 +500,8 @@ const processingKey = ref(''), resultPage = ref(1)
 const rerunning = ref(false)
 const rerunKeys = new Map<string, string>()
 async function rerunSelectedChain() {
+  const currentStep = steps.value.find(s => s.latest_table_id === selectedId.value)
+  if (currentStep) { await executeStep(currentStep); return }
   const tableId = selectedId.value
   if (!tableId || rerunning.value) return
   try { await ElMessageBox.confirm('将从原始输入快照重新执行这条加工链，并保留所有旧结果。', '重跑加工链') }
@@ -456,12 +551,15 @@ async function reuseProcessing() {
   processingCondition.value = saved.config.condition || 'eq'
   processingValue.value = saved.config.value || ''
 }
-watch([processingTitle, processingOperator, processingColumns, processingNames, processingField, processingCondition, processingValue], () => {
+watch([processingTitle, processingOperator, processingColumns, processingNames, processingField, processingCondition, processingValue, extraConfig, extraText], () => {
   processingPreview.value = null; processingKey.value = newKey()
 }, { deep: true })
 function openProcessing() {
+  secondaryBinding.value = 'snapshot'
   editingStep.value = undefined
   if (!selectedTable.value) return
+  extraConfig.value = { mappings: selectedTable.value.schema_json.map(c => ({ ...c, trim: true })), mapping: {}, mode: 'left', level: 2 }
+  extraText.value = ''
   processingTitle.value = `${selectedTable.value.title} · 加工`
   processingColumns.value = selectedTable.value.schema_json.map(c => c.column_id)
   processingNames.value = Object.fromEntries(selectedTable.value.schema_json.map(c => [c.column_id, c.name]))
@@ -473,6 +571,11 @@ async function processSelected(trial: boolean) {
   if (!selectedTable.value || processingBusy.value) return
   processingBusy.value = true; processingError.value = ''
   try {
+    if (trial && !['filter','select','rename','deduplicate'].includes(processingOperator.value)) {
+      const step = await saveConfiguredStep()
+      processingPreview.value = await executeWorkspaceStep(props.workspaceId, step.step_id, true)
+      return
+    }
     if (!trial) {
       const step = await saveConfiguredStep()
       const executed = await executeWorkspaceStep(props.workspaceId, step.step_id)

@@ -59,8 +59,10 @@ class WorkspaceSourcesSession(WorkspaceSession):
 
     async def steps(self, workspace_id):
         return await (await self._conn.execute(
-            """SELECT s.*, r.status AS last_status, r.config_version AS last_version, r.error AS last_error
-            FROM kb_workspace_steps s LEFT JOIN LATERAL (
+            """SELECT s.*, r.status AS last_status, r.config_version AS last_version, r.error AS last_error,
+            output.source_ref->'processing'->>'secondary_table_id' AS executed_secondary_id
+            FROM kb_workspace_steps s LEFT JOIN kb_workspace_tables output ON output.table_id=s.latest_table_id
+            LEFT JOIN LATERAL (
               SELECT status,config_version,error FROM kb_workspace_step_runs
               WHERE step_id=s.step_id ORDER BY created_at DESC LIMIT 1
             ) r ON true WHERE s.workspace_id=%s ORDER BY s.created_at,s.step_id""",
@@ -87,13 +89,14 @@ class WorkspaceSourcesSession(WorkspaceSession):
             ORDER BY created_at DESC LIMIT 100""", (workspace_id, step_id),
         )).fetchall()
 
-    async def record_step_run(self, workspace_id, step, input_id, output_id, error=None):
+    async def record_step_run(self, workspace_id, step, input_id, output_id, error=None, *, secondary_id=None):
         from uuid import uuid4
         await self._conn.execute(
             """INSERT INTO kb_workspace_step_runs
             (run_id,workspace_id,step_id,config_version,config,input_table_id,output_table_id,status,error)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-            (str(uuid4()), workspace_id, step['step_id'], step['version'], Jsonb(step['config']),
+            (str(uuid4()), workspace_id, step['step_id'], step['version'], Jsonb({
+                **step['config'], '_resolved_secondary_table_id': secondary_id}),
              input_id, output_id, 'failed' if error else 'completed', error),
         )
         if output_id:
@@ -220,16 +223,18 @@ class WorkspaceSourcesSession(WorkspaceSession):
         """仍有下游结果时保留父表，使历史链路能够完整回看。"""
         referenced = await (await self._conn.execute(
             """SELECT 1 FROM kb_workspace_steps WHERE workspace_id=%s
-            AND (input_table_id=%s OR latest_table_id=%s)
+            AND (input_table_id=%s OR latest_table_id=%s OR config->>'secondary_table_id'=%s)
             UNION ALL SELECT 1 FROM kb_workspace_step_runs WHERE workspace_id=%s
-            AND (input_table_id=%s OR output_table_id=%s) LIMIT 1""",
-            (workspace_id, table_id, table_id, workspace_id, table_id, table_id),
+            AND (input_table_id=%s OR output_table_id=%s OR config->>'_resolved_secondary_table_id'=%s) LIMIT 1""",
+            (workspace_id, table_id, table_id, table_id, workspace_id, table_id, table_id, table_id),
         )).fetchone()
         if referenced: return referenced
         return await (await self._conn.execute(
             """SELECT 1 FROM kb_workspace_tables WHERE workspace_id=%s AND deleted_at IS NULL
-            AND source_ref->'processing'->>'parent_table_id'=%s LIMIT 1""",
-            (workspace_id, table_id),
+            AND (source_ref->'processing'->>'parent_table_id'=%s
+                 OR source_ref->'processing'->>'secondary_table_id'=%s
+                 OR source_ref->'processing'->'config'->>'secondary_table_id'=%s) LIMIT 1""",
+            (workspace_id, table_id, table_id, table_id),
         )).fetchone()
 
     async def remove_table(self, workspace_id, table_id):
