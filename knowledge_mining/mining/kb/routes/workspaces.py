@@ -70,6 +70,20 @@ class ExcelConfirm(ExcelPreview):
         return value.strip()
 
 
+class ProcessTable(BaseModel):
+    """加工请求：配置随结果保存；同一幂等键重试返回已有快照。"""
+    operator: str = Field(pattern='^(filter|select|rename|deduplicate)$')
+    config: dict = Field(default_factory=dict)
+    title: str = Field(min_length=1, max_length=100)
+    idempotency_key: str = Field(min_length=8, max_length=128)
+    preview: bool = True
+
+
+class RerunChain(BaseModel):
+    """一次加工链运行的幂等键，网络重试必须沿用原键。"""
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+
 class KnowledgeBaseSelection(BaseModel):
     """知识库目录预览/确认共用的文件选择。"""
     kb_id: str = Field(min_length=1, max_length=128)
@@ -340,6 +354,23 @@ async def confirm_workspace_kb(
             user, workspace_id, body.kb_id, body.folder_id, body.document_ids,
             body.title, body.idempotency_key,
         )
+
+
+@router.post("/{workspace_id}/input-tables/{table_id}/process")
+async def process_table(workspace_id: str, table_id: str, body: ProcessTable,
+                        user=Depends(current_user), svc=Depends(get_workspace_excel_service)):
+    """试跑或保存加工结果；所有行在后端加工，历史输入和结果保持可回看。"""
+    with _map_input_errors():
+        return await svc.process(user, workspace_id, table_id, body.operator, body.config,
+                                 body.title.strip(), body.idempotency_key, body.preview)
+
+
+@router.post("/{workspace_id}/input-tables/{table_id}/rerun")
+async def rerun_chain(workspace_id: str, table_id: str, body: RerunChain,
+                      user=Depends(current_user), svc=Depends(get_workspace_excel_service)):
+    """从原始输入快照重跑选中结果的加工链，保留旧结果并返回新末端结果。"""
+    with _map_input_errors():
+        return await svc.rerun(user, workspace_id, table_id, body.idempotency_key)
 
 
 @router.get("/{workspace_id}")

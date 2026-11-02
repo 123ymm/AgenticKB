@@ -14,8 +14,8 @@
         <p>{{ workspace?.description || '接入资料，逐步加工，交付制品草稿。' }}</p>
       </div>
       <div class="workspace-actions">
-        <span class="saved">✓ 制作方法已自动保存</span>
-        <el-button disabled>运行工作区</el-button>
+        <span class="saved">加工配置随执行结果保存</span>
+        <el-button :loading="rerunning" :disabled="!selectedTable || !processingOf(selectedTable) || workspace?.status !== 'active'" @click="rerunSelectedChain">重跑当前加工链</el-button>
         <el-button type="primary" disabled>导出制品草稿</el-button>
       </div>
     </header>
@@ -35,7 +35,7 @@
       <aside class="source-panel">
         <div class="panel-label"><span>输入来源</span><span>{{ tables.length }}</span></div>
         <button
-          v-for="table in tables"
+          v-for="table in inputTables"
           :key="table.table_id"
           class="source-item"
           :class="{ selected: selectedId === table.table_id }"
@@ -49,8 +49,12 @@
         </button>
 
         <div class="panel-divider" />
-        <div class="panel-label"><span>加工结果</span><span>0</span></div>
-        <p class="side-empty">接入资料后，可继续添加清洗、关联和抽取节点。</p>
+        <el-button :disabled="!selectedTable || workspace?.status !== 'active'" @click="openProcessing">添加加工动作</el-button>
+        <div class="panel-label"><span>加工结果</span><span>{{ tables.filter(t => t.source_ref?.processing).length }}</span></div>
+        <button v-for="table in processedTables" :key="table.table_id" class="source-item" :class="{ selected: selectedId === table.table_id }" @click="selectTable(table.table_id)">
+          <span><b>{{ table.title }}</b><small>{{ table.row_count }} 行 · {{ new Date(table.created_at).toLocaleString() }}</small></span>
+        </button>
+        <p v-if="!processedTables.length" class="side-empty">选择输入表，添加加工动作后保存结果。</p>
       </aside>
 
       <main class="workspace-main">
@@ -61,6 +65,11 @@
             <el-tag size="small" effect="plain">{{ selectedTable.source_kind === 'kb' ? '知识库目录' : 'Excel' }}</el-tag>
           </div>
           <div class="canvas">
+            <div v-if="lineage.length > 1" class="processing-chain">
+              <template v-for="(item, index) in lineage" :key="item.table_id">
+                <span v-if="index">→</span><el-button :type="item.table_id === selectedId ? 'primary' : 'default'" @click="selectTable(item.table_id)">{{ item.title }}</el-button>
+              </template>
+            </div>
             <section class="source-node">
               <div class="node-icon"><el-icon><Document /></el-icon></div>
               <div><b>{{ selectedTable.title }}</b><small>{{ selectedTable.file_name }} / {{ selectedTable.sheet_name }}</small></div>
@@ -70,7 +79,7 @@
           <section class="result-panel">
             <div class="result-head">
               <div><h3>{{ selectedTable.title }}</h3><p>{{ selectedTable.file_name }} / {{ selectedTable.sheet_name }}</p></div>
-              <span>{{ rowResult.total }} 行</span>
+              <span>{{ rowResult.total }} 行 · 当前显示 {{ rowResult.items.length }} 行</span>
             </div>
             <div class="table-wrap">
               <el-table :data="rowResult.items" size="small" max-height="390" empty-text="输入表没有数据行">
@@ -85,6 +94,7 @@
                   <template #default="{ row }">{{ displayCell(row.data[column.column_id]) }}</template>
                 </el-table-column>
               </el-table>
+              <el-pagination v-model:current-page="resultPage" :page-size="100" :total="rowResult.total" layout="prev, pager, next" @current-change="loadResultPage" />
             </div>
           </section>
         </template>
@@ -105,6 +115,11 @@
           <div class="inspector-head"><span class="type-tag">输入来源</span><h3>{{ selectedTable.title }}</h3><p>{{ selectedTable.source_kind === 'kb' ? '知识库目录' : 'Excel / CSV' }}</p></div>
           <div class="inspector-tabs"><button class="active">配置</button><button>来源</button></div>
           <div class="inspector-body">
+            <template v-if="processingOf(selectedTable)">
+              <label>加工记录</label><div class="read-field">{{ processingOf(selectedTable)?.operator }}</div>
+              <p>此结果为已保存快照。选择前序节点可回看，并从该结果创建新的加工分支。</p>
+              <el-button @click="reuseProcessing">复用本次加工配置</el-button>
+            </template>
             <label>来源文件</label><div class="read-field">{{ selectedTable.file_name }}</div>
             <label>工作表</label><div class="read-field">{{ selectedTable.sheet_name }}</div>
             <label>表头行</label><div class="read-field">第 {{ selectedTable.header_row }} 行</div>
@@ -122,6 +137,29 @@
 
     <footer class="workspace-foot">工作区半成品仅供制作协作；导出后仍需在知识制品内确认发布。</footer>
 
+    <el-dialog v-model="processingVisible" title="添加加工动作" width="720px">
+      <el-form label-position="top">
+        <el-form-item label="结果名称"><el-input v-model="processingTitle" maxlength="100" /></el-form-item>
+        <el-form-item label="加工动作"><el-select v-model="processingOperator" @change="processingPreview = null">
+          <el-option label="筛选数据" value="filter" /><el-option label="选择列 / 删除列" value="select" />
+          <el-option label="字段改名" value="rename" /><el-option label="去重（保留第一条）" value="deduplicate" />
+        </el-select></el-form-item>
+        <template v-if="processingOperator === 'filter'">
+          <el-select v-model="processingField" placeholder="字段"><el-option v-for="c in selectedTable?.schema_json" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select>
+          <el-select v-model="processingCondition"><el-option label="等于" value="eq" /><el-option label="包含" value="contains" /><el-option label="为空" value="empty" /><el-option label="非空" value="not_empty" /><el-option label="大于" value="gt" /><el-option label="大于等于" value="gte" /><el-option label="小于" value="lt" /><el-option label="小于等于" value="lte" /></el-select>
+          <el-input v-model="processingValue" placeholder="筛选值" />
+        </template>
+        <template v-else-if="processingOperator === 'rename'">
+          <el-form-item v-for="c in selectedTable?.schema_json" :key="c.column_id" :label="c.name"><el-input v-model="processingNames[c.column_id]" /></el-form-item>
+        </template>
+        <el-checkbox-group v-else v-model="processingColumns"><el-checkbox v-for="c in selectedTable?.schema_json" :key="c.column_id" :value="c.column_id">{{ c.name }}</el-checkbox></el-checkbox-group>
+      </el-form>
+      <el-alert v-if="processingError" :title="processingError" type="error" :closable="false" />
+      <template v-if="processingPreview"><p>试跑结果：{{ processingPreview.row_count }} 行（显示前 50 行）</p>
+        <el-table :data="processingPreview.rows" max-height="300"><el-table-column v-for="c in processingPreview.columns" :key="c.column_id" :label="c.name" min-width="120"><template #default="{ row }">{{ displayCell(row.data[c.column_id]) }}</template></el-table-column></el-table>
+      </template>
+      <template #footer><el-button :loading="processingBusy" @click="processSelected(true)">试跑预览</el-button><el-button type="primary" :loading="processingBusy" @click="processSelected(false)">执行并保存结果</el-button></template>
+    </el-dialog>
     <el-dialog v-model="sourceVisible" title="接入输入资料" width="760px" :close-on-click-modal="false" @closed="resetImport">
       <div class="source-choices">
         <button
@@ -222,6 +260,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import type { UploadRequestOptions } from 'element-plus'
 import { ArrowLeft, Delete, Document, Files, FolderOpened, Grid, Link, Plus, Refresh, UploadFilled } from '@element-plus/icons-vue'
 import { apiErrorDetail } from '@/api/proxyClient'
+import { processWorkspaceTable, rerunWorkspaceChain } from '@/api/workspaces'
 import {
   confirmWorkspaceExcel, confirmWorkspaceKb, getWorkspace, getWorkspaceTable, listWorkspaceKbDocuments,
   listWorkspaceKbFolders, listWorkspaceKbs, listWorkspaceTableRows, listWorkspaceTables,
@@ -247,6 +286,89 @@ const dialogError = ref(''), idempotencyKey = ref('')
 const kbItems = ref<WorkspaceKbSummary[]>([]), kbFolders = ref<WorkspaceKbFolder[]>([])
 const kbDocuments = ref<WorkspaceKbDocument[]>([]), selectedKbId = ref(''), selectedFolderId = ref('')
 const selectedDocumentIds = ref<string[]>([]), documentQuery = ref(''), kbLoading = ref(false)
+
+const processingVisible = ref(false), processingBusy = ref(false), processingError = ref('')
+const processingTitle = ref(''), processingOperator = ref('filter'), processingField = ref(''), processingCondition = ref('eq'), processingValue = ref('')
+const processingColumns = ref<string[]>([]), processingNames = ref<Record<string, string>>({})
+const processingPreview = ref<WorkspacePreview | null>(null)
+const processingKey = ref(''), resultPage = ref(1)
+const rerunning = ref(false)
+const rerunKeys = new Map<string, string>()
+async function rerunSelectedChain() {
+  const tableId = selectedId.value
+  if (!tableId || rerunning.value) return
+  try { await ElMessageBox.confirm('将从原始输入快照重新执行这条加工链，并保留所有旧结果。', '重跑加工链') }
+  catch { return }
+  rerunning.value = true
+  const key = rerunKeys.get(tableId) || newKey()
+  rerunKeys.set(tableId, key)
+  try {
+    const result = await rerunWorkspaceChain(props.workspaceId, tableId, key)
+    rerunKeys.delete(tableId)
+    await loadTables(); await selectTable(result.table_id)
+    ElMessage.success('加工链已重跑，旧结果仍可回看')
+  } catch (cause) { error.value = await friendlyError(cause) }
+  finally { rerunning.value = false }
+}
+type Processing = { parent_table_id: string; operator: string; config: { columns?: string[]; names?: Record<string, string>; field?: string; condition?: string; value?: string } }
+function processingOf(table: WorkspaceInputTable): Processing | undefined { return table.source_ref?.processing as Processing | undefined }
+const inputTables = computed(() => tables.value.filter(t => !processingOf(t)))
+const processedTables = computed(() => tables.value.filter(t => processingOf(t)))
+const lineage = computed(() => {
+  const chain: WorkspaceInputTable[] = [], seen = new Set<string>()
+  let item = selectedTable.value
+  while (item && !seen.has(item.table_id)) {
+    chain.unshift(item); seen.add(item.table_id)
+    const parent = processingOf(item)?.parent_table_id
+    item = tables.value.find(t => t.table_id === parent)
+  }
+  return chain
+})
+async function loadResultPage() {
+  const id = selectedId.value
+  try {
+    const result = await listWorkspaceTableRows(props.workspaceId, id, (resultPage.value - 1) * 100)
+    if (id === selectedId.value) rowResult.value = result
+  } catch (cause) { error.value = await friendlyError(cause) }
+}
+async function reuseProcessing() {
+  if (!selectedTable.value) return
+  const saved = processingOf(selectedTable.value)
+  if (!saved) return
+  await selectTable(saved.parent_table_id)
+  if (selectedTable.value.table_id !== saved.parent_table_id) return
+  openProcessing(); processingOperator.value = saved.operator
+  processingColumns.value = saved.config.columns || []
+  processingNames.value = { ...saved.config.names }
+  processingField.value = saved.config.field || ''
+  processingCondition.value = saved.config.condition || 'eq'
+  processingValue.value = saved.config.value || ''
+}
+watch([processingTitle, processingOperator, processingColumns, processingNames, processingField, processingCondition, processingValue], () => {
+  processingPreview.value = null; processingKey.value = newKey()
+}, { deep: true })
+function openProcessing() {
+  if (!selectedTable.value) return
+  processingTitle.value = `${selectedTable.value.title} · 加工`
+  processingColumns.value = selectedTable.value.schema_json.map(c => c.column_id)
+  processingNames.value = Object.fromEntries(selectedTable.value.schema_json.map(c => [c.column_id, c.name]))
+  processingField.value = processingColumns.value[0] || ''
+  processingKey.value = newKey()
+  processingPreview.value = null; processingError.value = ''; processingVisible.value = true
+}
+async function processSelected(trial: boolean) {
+  if (!selectedTable.value || processingBusy.value) return
+  processingBusy.value = true; processingError.value = ''
+  try {
+    const result = await processWorkspaceTable(props.workspaceId, selectedTable.value.table_id, {
+      operator: processingOperator.value, title: processingTitle.value, preview: trial, idempotency_key: processingKey.value,
+      config: { columns: processingColumns.value, names: processingNames.value, field: processingField.value, condition: processingCondition.value, value: processingValue.value },
+    })
+    if (trial) processingPreview.value = result as WorkspacePreview
+    else { processingVisible.value = false; await loadTables(); await selectTable((result as WorkspaceInputTable).table_id) }
+  } catch (cause) { processingError.value = await friendlyError(cause) }
+  finally { processingBusy.value = false }
+}
 
 const sourceKinds = [
   { id: 'kb', title: '知识库目录', sub: '导入文件和结构化正文，形成文档底表', icon: markRaw(FolderOpened), enabled: true },
@@ -302,6 +424,7 @@ async function loadTables(): Promise<void> {
 }
 
 async function selectTable(tableId: string): Promise<void> {
+  resultPage.value = 1
   selectedId.value = tableId; error.value = ''
   try {
     const [meta, rows] = await Promise.all([
@@ -438,6 +561,7 @@ onMounted(loadWorkspace)
 </script>
 
 <style scoped>
+.processing-chain { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 20px; }
 .workspace-shell { min-height: 100%; color: var(--kb-text-primary); background: var(--kb-bg-card); }
 .workspace-head { display: flex; align-items: center; gap: 20px; min-height: 92px; padding: 16px 22px; border-bottom: 1px solid var(--kb-border); }
 .back { align-self: flex-start; margin-top: 4px; }.workspace-title { min-width: 0; flex: 1; }.title-row { display: flex; align-items: center; gap: 9px; }.title-row h2 { margin: 0; font-size: 20px; }.workspace-title p { margin: 6px 0 0; color: var(--kb-text-secondary); font-size: 12px; }.workspace-actions { display: flex; align-items: center; gap: 9px; }.saved { color: var(--el-color-success); font-size: 11px; }

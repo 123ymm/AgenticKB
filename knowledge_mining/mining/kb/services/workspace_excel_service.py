@@ -216,6 +216,79 @@ class WorkspaceExcelService(WorkspaceService):
             await self._upload(tx, workspace_id, upload_id)
             return public_table(await tx.create_table(record, parsed["rows"]))
 
+    async def process(self, user, workspace_id, table_id, operator, config, title, key, preview):
+        """对完整输入执行算子；试跑只返回样例，确认后原子保存独立快照及加工配置。"""
+        from .workspace_transform import transform
+        if not title or len(title) > 100:
+            raise WorkspaceInputError('结果名称不能为空且不能超过 100 字')
+        request_hash = hashlib.sha256(json.dumps([table_id, operator, config, title], sort_keys=True).encode()).hexdigest()
+        async with self._db.transaction() as tx:
+            await self._access(tx, user, workspace_id, write=True)
+            if not preview:
+                existing = await tx.find_request(workspace_id, key)
+                if existing:
+                    return self._retry(existing, request_hash)
+            source = await tx.get_table(workspace_id, table_id)
+            if not source:
+                raise WorkspaceNotFound()
+            rows = await tx.rows(table_id, 0, source['row_count'])
+            try:
+                columns, result = transform(source['schema_json'], rows, operator, config)
+            except (ValueError, TypeError) as exc:
+                raise WorkspaceInputError(str(exc)) from None
+            if preview:
+                return dict(columns=columns, rows=result[:50], row_count=len(result), warnings=[])
+            record = dict(table_id=str(uuid4()), workspace_id=workspace_id, upload_id=source['upload_id'],
+                          source_kind=source['source_kind'], source_ref={**source['source_ref'],
+                          'processing': {'parent_table_id': table_id, 'operator': operator, 'config': config}},
+                          title=title, sheet_name='加工结果', header_row=1, columns=columns, warnings=[],
+                          idempotency_key=key, request_hash=request_hash, created_by=user['id'])
+            return public_table(await tx.create_table(record, result))
+
+    async def rerun(self, user, workspace_id, table_id, key):
+        """重跑所选结果的完整祖先链；所有新结果在同一事务提交，失败则全部回滚。"""
+        from .workspace_transform import transform
+        request_hash = hashlib.sha256(json.dumps(['rerun', table_id]).encode()).hexdigest()
+        async with self._db.transaction() as tx:
+            await self._access(tx, user, workspace_id, write=True)
+            existing = await tx.find_request(workspace_id, key)
+            if existing:
+                return self._retry(existing, request_hash)
+            chain, seen = [], set()
+            source = await tx.get_table(workspace_id, table_id)
+            if not source:
+                raise WorkspaceNotFound()
+            while source['source_ref'].get('processing'):
+                if source['table_id'] in seen or len(chain) >= 100:
+                    raise WorkspaceInputError('加工链循环或超过 100 步')
+                seen.add(source['table_id'])
+                chain.append(source)
+                source = await tx.get_table(workspace_id, source['source_ref']['processing']['parent_table_id'])
+                if not source:
+                    raise WorkspaceInputError('前序输入已移除，无法重跑')
+            if not chain:
+                raise WorkspaceInputError('请选择加工结果后重跑')
+            rows = await tx.rows(source['table_id'], 0, source['row_count'])
+            columns = source['schema_json']
+            parent_id = source['table_id']
+            for index, old in enumerate(reversed(chain)):
+                step = old['source_ref']['processing']
+                try:
+                    columns, rows = transform(columns, rows, step['operator'], step['config'])
+                except (ValueError, TypeError) as exc:
+                    raise WorkspaceInputError(str(exc)) from None
+                new_id = str(uuid4())
+                last = index == len(chain) - 1
+                record = dict(table_id=new_id, workspace_id=workspace_id, upload_id=source['upload_id'],
+                              source_kind=source['source_kind'], source_ref={**source['source_ref'], 'processing': {
+                                  **step, 'parent_table_id': parent_id, 'previous_table_id': old['table_id'], 'run_id': key}},
+                              title=old['title'], sheet_name='加工结果', header_row=1, columns=columns, warnings=[],
+                              idempotency_key=key if last else str(uuid4()), request_hash=request_hash,
+                              created_by=user['id'])
+                saved = await tx.create_table(record, rows)
+                parent_id = new_id
+            return public_table(saved)
+
     async def tables(self, user, workspace_id, offset=0, limit=50):
         async with self._db.transaction() as tx:
             await self._access(tx, user, workspace_id)
@@ -238,6 +311,8 @@ class WorkspaceExcelService(WorkspaceService):
             await self._access(tx, user, workspace_id, write=True)
             if not await tx.get_table(workspace_id, table_id):
                 raise WorkspaceNotFound()
+            if await tx.has_processing_children(workspace_id, table_id):
+                raise WorkspaceInputError('此表已有加工结果，请先移除下游结果')
             await tx.remove_table(workspace_id, table_id)
         # 上传满一小时且无其他活动表引用后，才回收原文件。
         await self.cleanup(user, workspace_id)

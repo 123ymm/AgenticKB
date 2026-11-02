@@ -126,6 +126,14 @@ class WorkspaceSourcesSession(WorkspaceSession):
             (table_id, limit, offset),
         )).fetchall()
 
+    async def has_processing_children(self, workspace_id, table_id):
+        """仍有下游结果时保留父表，使历史链路能够完整回看。"""
+        return await (await self._conn.execute(
+            """SELECT 1 FROM kb_workspace_tables WHERE workspace_id=%s AND deleted_at IS NULL
+            AND source_ref->'processing'->>'parent_table_id'=%s LIMIT 1""",
+            (workspace_id, table_id),
+        )).fetchone()
+
     async def remove_table(self, workspace_id, table_id):
         # 保留幂等键，重试旧导入不会重新创建已经移除的输入表。
         await self._conn.execute("DELETE FROM kb_workspace_table_rows WHERE table_id=%s", (table_id,))

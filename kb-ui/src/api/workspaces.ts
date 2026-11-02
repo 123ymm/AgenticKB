@@ -41,7 +41,7 @@ export interface WorkspacePreview {
 
 export interface WorkspaceInputTable {
   table_id: string
-  upload_id: string
+  upload_id: string | null
   title: string
   file_name?: string
   sheet_name: string
@@ -59,7 +59,12 @@ export async function getWorkspace(workspaceId: string): Promise<Workspace> {
 }
 
 export async function listWorkspaceTables(workspaceId: string): Promise<WorkspaceInputTable[]> {
-  return (await client.get(`/api/workspaces/${workspaceId}/input-tables`)).data.items
+  const items: WorkspaceInputTable[] = []
+  while (true) {
+    const page = (await client.get(`/api/workspaces/${workspaceId}/input-tables`, { params: { offset: items.length, limit: 100 } })).data
+    items.push(...page.items)
+    if (!page.items.length || items.length >= page.total) return items
+  }
 }
 
 export async function getWorkspaceTable(workspaceId: string, tableId: string): Promise<WorkspaceInputTable> {
@@ -110,6 +115,14 @@ export async function confirmWorkspaceExcel(
     `/api/workspaces/${workspaceId}/inputs/excel/uploads/${uploadId}/confirm`,
     body,
   )).data
+}
+
+export async function processWorkspaceTable(workspaceId: string, tableId: string, body: Record<string, unknown>): Promise<WorkspacePreview | WorkspaceInputTable> {
+  return (await client.post(`/api/workspaces/${workspaceId}/input-tables/${tableId}/process`, body)).data
+}
+
+export async function rerunWorkspaceChain(workspaceId: string, tableId: string, key: string): Promise<WorkspaceInputTable> {
+  return (await client.post(`/api/workspaces/${workspaceId}/input-tables/${tableId}/rerun`, { idempotency_key: key })).data
 }
 
 export async function removeWorkspaceTable(workspaceId: string, tableId: string): Promise<void> {
