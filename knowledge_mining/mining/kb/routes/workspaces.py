@@ -10,6 +10,7 @@ from knowledge_mining.mining.kb.deps import (
     get_workspace_excel_service,
     get_workspace_kb_service,
     get_workspace_service,
+    get_workspace_steps_service,
 )
 from knowledge_mining.mining.kb.services.workspace_service import (
     WorkspaceService, WorkspaceError, WorkspaceNotFound, WorkspaceVersionConflict, WorkspaceArchived,
@@ -82,6 +83,15 @@ class ProcessTable(BaseModel):
 class RerunChain(BaseModel):
     """一次加工链运行的幂等键，网络重试必须沿用原键。"""
     idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+class StepConfig(BaseModel):
+    title: str = Field(min_length=1, max_length=100)
+    operator: str = Field(pattern='^(filter|select|rename|deduplicate)$')
+    config: dict = Field(default_factory=dict)
+    version: int = Field(default=1, ge=1)
+    input_table_id: str | None = None
+    parent_step_id: str | None = None
 
 
 class KnowledgeBaseSelection(BaseModel):
@@ -371,6 +381,41 @@ async def rerun_chain(workspace_id: str, table_id: str, body: RerunChain,
     """从原始输入快照重跑选中结果的加工链，保留旧结果并返回新末端结果。"""
     with _map_input_errors():
         return await svc.rerun(user, workspace_id, table_id, body.idempotency_key)
+
+
+@router.get("/{workspace_id}/steps")
+async def list_steps(workspace_id: str, user=Depends(current_user), svc=Depends(get_workspace_steps_service)):
+    """列出步骤，动态比较配置版本及上游结果，返回待更新状态。"""
+    with _map_input_errors():
+        return await svc.list(user, workspace_id)
+
+
+@router.post("/{workspace_id}/steps", status_code=201)
+async def create_step(workspace_id: str, body: StepConfig, user=Depends(current_user), svc=Depends(get_workspace_steps_service)):
+    """保存新步骤及其唯一输入；配置保存后可独立试跑或执行。"""
+    with _map_input_errors():
+        return await svc.save(user, workspace_id, body.model_dump())
+
+
+@router.patch("/{workspace_id}/steps/{step_id}")
+async def update_step(workspace_id: str, step_id: str, body: StepConfig, user=Depends(current_user), svc=Depends(get_workspace_steps_service)):
+    """按版本更新配置，保留上次结果；后续步骤自动显示待更新。"""
+    with _map_input_errors():
+        return await svc.save(user, workspace_id, body.model_dump(), step_id)
+
+
+@router.get("/{workspace_id}/steps/{step_id}/runs")
+async def step_runs(workspace_id: str, step_id: str, user=Depends(current_user), svc=Depends(get_workspace_steps_service)):
+    """读取最近 100 次成功或失败记录，结果表可通过快照接口只读查看。"""
+    with _map_input_errors():
+        return await svc.history(user, workspace_id, step_id)
+
+
+@router.post("/{workspace_id}/steps/{step_id}/execute")
+async def execute_step(workspace_id: str, step_id: str, preview: bool = False, user=Depends(current_user), svc=Depends(get_workspace_steps_service)):
+    """试跑当前步骤，或从最早待更新步骤执行到当前步骤；失败停止后续执行。"""
+    with _map_input_errors():
+        return await svc.execute(user, workspace_id, step_id, preview)
 
 
 @router.get("/{workspace_id}")

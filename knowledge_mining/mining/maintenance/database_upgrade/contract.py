@@ -10,7 +10,7 @@ CURRENT_SCHEMA_VERSION = "2026.09.user-lifecycle-retrieval-v1"
 # 1.1.15 资产包替换：加 009（v2 向量 HNSW 索引）后刷新。
 # 2026-10-20 三次替换：009 修订（串行建索引，绕开 PG 容器 64MB /dev/shm——
 # 并行建索引的共享排序区按 maintenance_work_mem 申请动态共享内存会 ENOSPC）。
-CURRENT_SCHEMA_CHECKSUM = "05312831f58275954a5a0d994c9a0bf9300bff00512780a47bfabeb978e801e5"
+CURRENT_SCHEMA_CHECKSUM = "a89955f42cd48699c03e2540621e8b78067bdccc63647860a692f725ef2c611b"
 SCHEMA_MARKER_ID = f"schema/{CURRENT_SCHEMA_VERSION}"
 MIGRATION_LEDGER_TABLE = "cmkb_schema_migrations"
 LEGACY_COMPAT_TABLES: tuple[str, ...] = ("mcp_open_kbs", "mcp_access")
@@ -80,6 +80,8 @@ FORMAL_TABLES: frozenset[str] = frozenset({
     "kb_workspace_uploads",
     "kb_workspace_tables",
     "kb_workspace_table_rows",
+    "kb_workspace_steps",
+    "kb_workspace_step_runs",
     "kb_artifact_revisions",
     "kb_artifact_members",
     "kb_artifact_batches",
@@ -111,6 +113,8 @@ PREVIOUS_RELEASE_TABLES: frozenset[str] = frozenset(
             "kb_workspace_uploads",
             "kb_workspace_tables",
             "kb_workspace_table_rows",
+            "kb_workspace_steps",
+            "kb_workspace_step_runs",
         }
     )
     | {"serving_query_logs"}
@@ -147,5 +151,5 @@ RETIRED_TABLES: tuple[str, ...] = (
 if len(RETIRED_TABLES) != len(set(RETIRED_TABLES)):  # pragma: no cover - import guard
     raise RuntimeError("RETIRED_TABLES contains duplicates")
 
-if EXPECTED_FORMAL_TABLES != 64:  # pragma: no cover - import guard
-    raise RuntimeError("FORMAL_TABLES must contain exactly 64 names")
+if EXPECTED_FORMAL_TABLES != 66:  # pragma: no cover - import guard
+    raise RuntimeError("FORMAL_TABLES must contain exactly 66 names")

@@ -2,6 +2,25 @@ import { createProxyClient } from '@/api/proxyClient'
 
 const client = createProxyClient('mining', { includeDomainQuery: false })
 
+export interface WorkspaceStep {
+  step_id: string; title: string; operator: string; config: Record<string, any>
+  version: number; input_table_id: string | null; parent_step_id: string | null
+  latest_table_id: string | null; state: string
+}
+export async function listWorkspaceSteps(id: string): Promise<WorkspaceStep[]> {
+  return (await client.get(`/api/workspaces/${id}/steps`)).data.items
+}
+export async function saveWorkspaceStep(id: string, body: Record<string, unknown>, stepId?: string): Promise<WorkspaceStep> {
+  return (await (stepId ? client.patch(`/api/workspaces/${id}/steps/${stepId}`, body)
+    : client.post(`/api/workspaces/${id}/steps`, body))).data
+}
+export async function executeWorkspaceStep(id: string, stepId: string, preview = false) {
+  return (await client.post(`/api/workspaces/${id}/steps/${stepId}/execute`, null, { params: { preview } })).data
+}
+export async function workspaceStepRuns(id: string, stepId: string) {
+  return (await client.get(`/api/workspaces/${id}/steps/${stepId}/runs`)).data.items
+}
+
 export interface Workspace {
   workspace_id: string
   domain_id: string

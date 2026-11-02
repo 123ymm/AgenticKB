@@ -78,6 +78,8 @@ EXPORT_TABLES = [
     "kb_workspace_uploads",
     "kb_workspace_tables",
     "kb_workspace_table_rows",
+    "kb_workspace_steps",
+    "kb_workspace_step_runs",
     "kb_artifact_revisions",
     "kb_artifact_members",
     "kb_artifact_batches",

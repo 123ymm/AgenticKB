@@ -38,6 +38,12 @@ async def get_workspace_excel_service(request: Request):
     )
 
 
+async def get_workspace_steps_service(request: Request):
+    from knowledge_mining.mining.kb.db_workspace_sources import WorkspaceSourcesDB
+    from knowledge_mining.mining.kb.services.workspace_steps import WorkspaceStepsService
+    return WorkspaceStepsService(WorkspaceSourcesDB(request.app.state.pg_pool))
+
+
 async def get_workspace_kb_service(request: Request):
     """组装知识库目录输入服务，复用 KB 文档权限和对象读取能力。"""
     from knowledge_mining.mining.file_management.repositories_pg import PgStorageObjectRepository

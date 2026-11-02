@@ -33,7 +33,7 @@
 
     <div class="workspace-grid">
       <aside class="source-panel">
-        <div class="panel-label"><span>输入来源</span><span>{{ tables.length }}</span></div>
+        <div class="panel-label"><span>输入来源</span><span>{{ inputTables.length }}</span></div>
         <button
           v-for="table in inputTables"
           :key="table.table_id"
@@ -49,6 +49,14 @@
         </button>
 
         <div class="panel-divider" />
+        <div class="panel-label">加工步骤</div>
+        <div v-for="step in steps" :key="step.step_id" class="step-card">
+          <b>{{ step.title }}</b><small>{{ stepStateLabels[step.state] }}</small>
+          <el-button size="small" :disabled="workspace?.status !== 'active' || processingBusy" @click="editStep(step)">配置</el-button>
+          <el-button size="small" :disabled="workspace?.status !== 'active' || stepExecuting" @click="executeStep(step)">更新到此步</el-button>
+          <el-button size="small" :disabled="!step.latest_table_id" @click="selectTable(step.latest_table_id!)">结果</el-button>
+          <el-button size="small" @click="showStepHistory(step)">历史</el-button>
+        </div>
         <el-button :disabled="!selectedTable || workspace?.status !== 'active'" @click="openProcessing">添加加工动作</el-button>
         <div class="panel-label"><span>加工结果</span><span>{{ tables.filter(t => t.source_ref?.processing).length }}</span></div>
         <button v-for="table in processedTables" :key="table.table_id" class="source-item" :class="{ selected: selectedId === table.table_id }" @click="selectTable(table.table_id)">
@@ -77,6 +85,8 @@
             </section>
           </div>
           <section class="result-panel">
+            <el-alert v-if="selectedResultStep && selectedResultStep.state !== 'completed'" type="warning" :closable="false"
+              :title="stepStateLabels[selectedResultStep.state] + '；当前显示上次保存的结果，请点击“更新到此步”。'" />
             <div class="result-head">
               <div><h3>{{ selectedTable.title }}</h3><p>{{ selectedTable.file_name }} / {{ selectedTable.sheet_name }}</p></div>
               <span>{{ rowResult.total }} 行 · 当前显示 {{ rowResult.items.length }} 行</span>
@@ -137,7 +147,16 @@
 
     <footer class="workspace-foot">工作区半成品仅供制作协作；导出后仍需在知识制品内确认发布。</footer>
 
-    <el-dialog v-model="processingVisible" title="添加加工动作" width="720px">
+    <el-dialog v-model="stepHistoryVisible" title="步骤运行历史（最近 100 次）" width="650px">
+      <el-table :data="stepHistory">
+        <el-table-column prop="created_at" label="时间" min-width="180" />
+        <el-table-column prop="config_version" label="配置版本" />
+        <el-table-column prop="status" label="状态" />
+        <el-table-column prop="error" label="错误" />
+        <el-table-column label="结果"><template #default="{ row }"><el-button v-if="row.output_table_id" @click="selectTable(row.output_table_id); stepHistoryVisible = false">查看快照</el-button></template></el-table-column>
+      </el-table>
+    </el-dialog>
+    <el-dialog v-model="processingVisible" :title="editingStep ? '编辑加工步骤' : '添加加工动作'" width="720px">
       <el-form label-position="top">
         <el-form-item label="结果名称"><el-input v-model="processingTitle" maxlength="100" /></el-form-item>
         <el-form-item label="加工动作"><el-select v-model="processingOperator" @change="processingPreview = null">
@@ -158,7 +177,7 @@
       <template v-if="processingPreview"><p>试跑结果：{{ processingPreview.row_count }} 行（显示前 50 行）</p>
         <el-table :data="processingPreview.rows" max-height="300"><el-table-column v-for="c in processingPreview.columns" :key="c.column_id" :label="c.name" min-width="120"><template #default="{ row }">{{ displayCell(row.data[c.column_id]) }}</template></el-table-column></el-table>
       </template>
-      <template #footer><el-button :loading="processingBusy" @click="processSelected(true)">试跑预览</el-button><el-button type="primary" :loading="processingBusy" @click="processSelected(false)">执行并保存结果</el-button></template>
+      <template #footer><el-button :loading="processingBusy" @click="saveStepOnly">保存步骤配置</el-button><el-button :loading="processingBusy" @click="processSelected(true)">试跑预览</el-button><el-button type="primary" :loading="processingBusy" @click="processSelected(false)">执行并保存结果</el-button></template>
     </el-dialog>
     <el-dialog v-model="sourceVisible" title="接入输入资料" width="760px" :close-on-click-modal="false" @closed="resetImport">
       <div class="source-choices">
@@ -261,6 +280,7 @@ import type { UploadRequestOptions } from 'element-plus'
 import { ArrowLeft, Delete, Document, Files, FolderOpened, Grid, Link, Plus, Refresh, UploadFilled } from '@element-plus/icons-vue'
 import { apiErrorDetail } from '@/api/proxyClient'
 import { processWorkspaceTable, rerunWorkspaceChain } from '@/api/workspaces'
+import { listWorkspaceSteps, saveWorkspaceStep, executeWorkspaceStep, workspaceStepRuns, type WorkspaceStep } from '@/api/workspaces'
 import {
   confirmWorkspaceExcel, confirmWorkspaceKb, getWorkspace, getWorkspaceTable, listWorkspaceKbDocuments,
   listWorkspaceKbFolders, listWorkspaceKbs, listWorkspaceTableRows, listWorkspaceTables,
@@ -291,6 +311,54 @@ const processingVisible = ref(false), processingBusy = ref(false), processingErr
 const processingTitle = ref(''), processingOperator = ref('filter'), processingField = ref(''), processingCondition = ref('eq'), processingValue = ref('')
 const processingColumns = ref<string[]>([]), processingNames = ref<Record<string, string>>({})
 const processingPreview = ref<WorkspacePreview | null>(null)
+const steps = ref<WorkspaceStep[]>([]), editingStep = ref<WorkspaceStep>()
+const selectedResultStep = computed(() => steps.value.find(s => s.latest_table_id === selectedId.value))
+const stepExecuting = ref(false), stepHistoryVisible = ref(false), stepHistory = ref<any[]>([])
+const stepStateLabels: Record<string, string> = { unexecuted: '未执行', pending: '配置已修改，待执行', stale: '上游已变化，待更新', completed: '已完成', failed: '执行失败，请查看历史' }
+async function refreshSteps() { steps.value = await listWorkspaceSteps(props.workspaceId) }
+async function showStepHistory(step: WorkspaceStep) {
+  try { stepHistory.value = await workspaceStepRuns(props.workspaceId, step.step_id); stepHistoryVisible.value = true }
+  catch (cause) { error.value = await friendlyError(cause) }
+}
+async function editStep(step: WorkspaceStep) {
+  const parent = steps.value.find(s => s.step_id === step.parent_step_id)
+  const input = step.input_table_id || parent?.latest_table_id
+  if (!input) { ElMessage.warning('请先执行上游步骤'); return }
+  await selectTable(input)
+  if (selectedTable.value?.table_id !== input) return
+  openProcessing(); editingStep.value = step
+  processingTitle.value = step.title; processingOperator.value = step.operator
+  processingColumns.value = [...(step.config.columns || [])]; processingNames.value = { ...step.config.names }
+  processingField.value = step.config.field || ''; processingCondition.value = step.config.condition || 'eq'
+  processingValue.value = step.config.value || ''
+}
+async function saveConfiguredStep() {
+  const parent = steps.value.find(s => s.latest_table_id === selectedTable.value?.table_id)
+  const saved = await saveWorkspaceStep(props.workspaceId, {
+    title: processingTitle.value, operator: processingOperator.value,
+    config: { columns: processingColumns.value, names: processingNames.value, field: processingField.value, condition: processingCondition.value, value: processingValue.value },
+    version: editingStep.value?.version || 1,
+    parent_step_id: parent?.step_id || null, input_table_id: parent ? null : selectedTable.value?.table_id,
+  }, editingStep.value?.step_id)
+  editingStep.value = saved; await refreshSteps(); return saved
+}
+async function saveStepOnly() {
+  if (processingBusy.value) return
+  processingBusy.value = true; processingError.value = ''
+  try { await saveConfiguredStep(); processingVisible.value = false; ElMessage.success('步骤配置已保存') }
+  catch (cause) { processingError.value = await friendlyError(cause) }
+  finally { processingBusy.value = false }
+}
+async function executeStep(step: WorkspaceStep) {
+  stepExecuting.value = true; error.value = ''
+  try {
+    const result = await executeWorkspaceStep(props.workspaceId, step.step_id)
+    await loadTables()
+    if (result.failed) { error.value = result.error; return }
+    if (result.table_id) await selectTable(result.table_id)
+  } catch (cause) { error.value = await friendlyError(cause) }
+  finally { stepExecuting.value = false }
+}
 const processingKey = ref(''), resultPage = ref(1)
 const rerunning = ref(false)
 const rerunKeys = new Map<string, string>()
@@ -348,6 +416,7 @@ watch([processingTitle, processingOperator, processingColumns, processingNames, 
   processingPreview.value = null; processingKey.value = newKey()
 }, { deep: true })
 function openProcessing() {
+  editingStep.value = undefined
   if (!selectedTable.value) return
   processingTitle.value = `${selectedTable.value.title} · 加工`
   processingColumns.value = selectedTable.value.schema_json.map(c => c.column_id)
@@ -360,6 +429,21 @@ async function processSelected(trial: boolean) {
   if (!selectedTable.value || processingBusy.value) return
   processingBusy.value = true; processingError.value = ''
   try {
+    if (!trial) {
+      const step = await saveConfiguredStep()
+      const executed = await executeWorkspaceStep(props.workspaceId, step.step_id)
+      await loadTables()
+      if (executed.failed) { processingError.value = executed.error; return }
+      processingVisible.value = false
+      await selectTable(executed.table_id)
+      return
+    }
+    if (editingStep.value?.parent_step_id) {
+      await refreshSteps()
+      if (steps.value.find(s => s.step_id === editingStep.value?.parent_step_id)?.state !== 'completed') {
+        processingError.value = '请先更新上游步骤后再试跑'; return
+      }
+    }
     const result = await processWorkspaceTable(props.workspaceId, selectedTable.value.table_id, {
       operator: processingOperator.value, title: processingTitle.value, preview: trial, idempotency_key: processingKey.value,
       config: { columns: processingColumns.value, names: processingNames.value, field: processingField.value, condition: processingCondition.value, value: processingValue.value },
@@ -416,6 +500,7 @@ async function loadTables(): Promise<void> {
   loadingTables.value = true
   try {
     tables.value = await listWorkspaceTables(props.workspaceId)
+    await refreshSteps()
     if (selectedId.value && !tables.value.some(item => item.table_id === selectedId.value)) {
       selectedId.value = ''; selectedTable.value = undefined; rowResult.value = { items: [], total: 0 }
     }
@@ -561,6 +646,10 @@ onMounted(loadWorkspace)
 </script>
 
 <style scoped>
+.step-card { margin: 10px 0; padding: 8px; border: 1px solid var(--kb-border); border-radius: 6px; }
+.step-card b,.step-card small { display: block; margin-bottom: 7px; }
+.step-card small { color: var(--kb-text-secondary); }
+.step-card .el-button { margin: 3px; }
 .processing-chain { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 20px; }
 .workspace-shell { min-height: 100%; color: var(--kb-text-primary); background: var(--kb-bg-card); }
 .workspace-head { display: flex; align-items: center; gap: 20px; min-height: 92px; padding: 16px 22px; border-bottom: 1px solid var(--kb-border); }

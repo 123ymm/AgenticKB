@@ -56,3 +56,7 @@ migrations:
     path: core/20261102_012_workspace_input_sources.sql
     mode: online_expand
     checksum: 341280833563535294f0ab35df2a1bf46b5449aced90d10fc9d5341ddda86673
+  - id: core/20261102_013_workspace_steps
+    path: core/20261102_013_workspace_steps.sql
+    mode: online_expand
+    checksum: 5c06e15f3fa77901a03ede88fa5eade23336a22bbf46e66e3a73b303e6107bc8

@@ -274,6 +274,7 @@ def domain_schema_paths() -> tuple[Path, ...]:
         _KB_ARTIFACTS_DDL,
         _REPO_ROOT / "databases" / "kb" / "schemas" / "018_kb_workspaces.sql",
         _REPO_ROOT / "databases" / "kb" / "schemas" / "019_workspace_excel.sql",
+        _REPO_ROOT / "databases" / "kb" / "schemas" / "020_workspace_steps.sql",
     )
 
 

@@ -10,6 +10,13 @@ class WorkspaceNotFound(WorkspaceError):
     """记录不存在或用户不可见；统一响应以避免泄露工作区是否存在。"""
 
 
+class WorkspaceInputError(WorkspaceError):
+    """输入资料与加工配置错误；不依赖 Excel 解析或对象存储。"""
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
 class WorkspaceVersionConflict(WorkspaceError):
     """客户端版本落后于数据库，必须刷新后再提交修改。"""
 

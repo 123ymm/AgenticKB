@@ -16,7 +16,7 @@ from anyio import to_process
 from knowledge_mining.mining.contracts.storage.types import ObjectLocation, PutOptions
 from knowledge_mining.mining.contracts.storage.errors import StorageError, StorageObjectMissing
 from knowledge_mining.mining.kb.services.workspace_service import (
-    WorkspaceService, WorkspaceError, WorkspaceNotFound, WorkspaceArchived,
+    WorkspaceService, WorkspaceError, WorkspaceNotFound, WorkspaceArchived, WorkspaceInputError,
 )
 from knowledge_mining.mining.kb.services.workspace_excel_parser import (
     parse_excel, ExcelInputError, MAX_UPLOAD_BYTES, SAMPLE_ROWS,
@@ -24,13 +24,6 @@ from knowledge_mining.mining.kb.services.workspace_excel_parser import (
 
 logger = logging.getLogger(__name__)
 _parser_limit = anyio.CapacityLimiter(2)
-
-
-class WorkspaceInputError(WorkspaceError):
-    """输入来源业务错误；由路由按稳定 code 转换成用户响应。"""
-    def __init__(self, code):
-        self.code = code
-        super().__init__(code)
 
 
 async def parse_bounded(content, file_name, sheet=None, header_row=1):
