@@ -38,6 +38,26 @@ async def get_workspace_excel_service(request: Request):
     )
 
 
+async def get_workspace_kb_service(request: Request):
+    """组装知识库目录输入服务，复用 KB 文档权限和对象读取能力。"""
+    from knowledge_mining.mining.file_management.repositories_pg import PgStorageObjectRepository
+    from knowledge_mining.mining.kb.db_workspace_sources import WorkspaceSourcesDB
+    from knowledge_mining.mining.kb.services.document_service import DocumentService
+    from knowledge_mining.mining.kb.services.workspace_kb_service import WorkspaceKbService
+
+    config = request.app.state.object_store_config
+    kb_db = KbDB(request.app.state.pg_pool)
+    documents = DocumentService(
+        kb_db,
+        object_store=request.app.state.object_store,
+        storage_objects=PgStorageObjectRepository(request.app.state.pg_pool),
+        source_bucket=f"{config.bucket_prefix}source",
+    )
+    return WorkspaceKbService(
+        WorkspaceSourcesDB(request.app.state.pg_pool), kb_db, documents,
+    )
+
+
 async def get_kb_service(request: Request) -> KbService:
     return KbService(KbDB(request.app.state.pg_pool))
 

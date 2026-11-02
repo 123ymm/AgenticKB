@@ -75,12 +75,14 @@ class WorkspaceSourcesSession(WorkspaceSession):
     async def create_table(self, record, rows):
         result = await (await self._conn.execute(
             """INSERT INTO kb_workspace_tables
-            (table_id,workspace_id,upload_id,title,sheet_name,header_row,schema_json,warnings_json,
-             row_count,idempotency_key,request_hash,created_by)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
-            tuple(record[k] for k in ("table_id", "workspace_id", "upload_id", "title", "sheet_name", "header_row"))
-            + (Jsonb(record["columns"]), Jsonb(record["warnings"]), len(rows), record["idempotency_key"],
-               record["request_hash"], record["created_by"]),
+            (table_id,workspace_id,upload_id,source_kind,source_ref,title,sheet_name,header_row,
+             schema_json,warnings_json,row_count,idempotency_key,request_hash,created_by)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+            (record["table_id"], record["workspace_id"], record.get("upload_id"),
+             record.get("source_kind", "excel"), Jsonb(record.get("source_ref", {})),
+             record["title"], record["sheet_name"], record["header_row"],
+             Jsonb(record["columns"]), Jsonb(record["warnings"]), len(rows),
+             record["idempotency_key"], record["request_hash"], record["created_by"]),
         )).fetchone()
         # 元信息和全部行共用事务；批量写失败时不会留下半张表。
         async with self._conn.cursor() as cursor:
@@ -100,7 +102,8 @@ class WorkspaceSourcesSession(WorkspaceSession):
 
     async def list_tables(self, workspace_id, offset, limit):
         rows = await (await self._conn.execute(
-            """SELECT t.*,u.file_name FROM kb_workspace_tables t JOIN kb_workspace_uploads u USING(upload_id)
+            """SELECT t.*,COALESCE(u.file_name,t.source_ref->>'source_label') AS file_name
+            FROM kb_workspace_tables t LEFT JOIN kb_workspace_uploads u USING(upload_id)
             WHERE t.workspace_id=%s AND deleted_at IS NULL ORDER BY t.created_at,t.table_id LIMIT %s OFFSET %s""",
             (workspace_id, limit, offset),
         )).fetchall()
@@ -112,7 +115,8 @@ class WorkspaceSourcesSession(WorkspaceSession):
 
     async def get_table(self, workspace_id, table_id):
         return await (await self._conn.execute(
-            """SELECT t.*,u.file_name FROM kb_workspace_tables t JOIN kb_workspace_uploads u USING(upload_id)
+            """SELECT t.*,COALESCE(u.file_name,t.source_ref->>'source_label') AS file_name
+            FROM kb_workspace_tables t LEFT JOIN kb_workspace_uploads u USING(upload_id)
             WHERE t.workspace_id=%s AND table_id=%s AND deleted_at IS NULL""", (workspace_id, table_id),
         )).fetchone()
 

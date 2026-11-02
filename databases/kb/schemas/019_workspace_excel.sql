@@ -19,7 +19,9 @@ CREATE INDEX IF NOT EXISTS idx_workspace_uploads ON kb_workspace_uploads(workspa
 CREATE TABLE IF NOT EXISTS kb_workspace_tables (
     table_id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES kb_workspaces(workspace_id) ON DELETE CASCADE,
-    upload_id TEXT NOT NULL REFERENCES kb_workspace_uploads(upload_id),
+    upload_id TEXT REFERENCES kb_workspace_uploads(upload_id),
+    source_kind TEXT NOT NULL DEFAULT 'excel' CHECK (source_kind IN ('excel','kb')),
+    source_ref JSONB NOT NULL DEFAULT '{}'::jsonb,
     title TEXT NOT NULL,
     sheet_name TEXT NOT NULL,
     header_row INTEGER NOT NULL CHECK (header_row > 0),

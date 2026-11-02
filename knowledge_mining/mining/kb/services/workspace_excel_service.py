@@ -52,7 +52,8 @@ def public_upload(row):
 
 def public_table(row):
     return {k: row[k] for k in ("table_id", "upload_id", "title", "sheet_name", "header_row",
-                                "schema_json", "warnings_json", "row_count", "created_at")}
+                                "schema_json", "warnings_json", "row_count", "created_at",
+                                "source_kind", "source_ref")}
 
 
 class WorkspaceExcelService(WorkspaceService):

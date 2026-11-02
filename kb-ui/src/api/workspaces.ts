@@ -50,6 +50,8 @@ export interface WorkspaceInputTable {
   warnings_json: string[]
   row_count: number
   created_at: string
+  source_kind?: 'excel' | 'kb'
+  source_ref?: Record<string, unknown>
 }
 
 export async function getWorkspace(workspaceId: string): Promise<Workspace> {
@@ -112,4 +114,58 @@ export async function confirmWorkspaceExcel(
 
 export async function removeWorkspaceTable(workspaceId: string, tableId: string): Promise<void> {
   await client.delete(`/api/workspaces/${workspaceId}/input-tables/${tableId}`)
+}
+
+export interface WorkspaceKbSummary {
+  id: string
+  name: string
+  document_count: number
+  my_role?: string
+}
+
+export interface WorkspaceKbFolder {
+  id: string
+  name: string
+  path: string
+  parent_id: string | null
+}
+
+export interface WorkspaceKbDocument {
+  id: string
+  document_name: string
+  directory_path?: string | null
+  document_type?: string | null
+  status?: string
+  file_size?: number | null
+}
+
+export async function listWorkspaceKbs(workspaceId: string): Promise<WorkspaceKbSummary[]> {
+  return (await client.get(`/api/workspaces/${workspaceId}/inputs/kb/catalog`)).data.items
+}
+
+export async function listWorkspaceKbFolders(workspaceId: string, kbId: string): Promise<WorkspaceKbFolder[]> {
+  return (await client.get(`/api/workspaces/${workspaceId}/inputs/kb/${kbId}/folders`)).data.items
+}
+
+export async function listWorkspaceKbDocuments(
+  workspaceId: string, kbId: string, folderId?: string,
+): Promise<WorkspaceKbDocument[]> {
+  return (await client.get(`/api/workspaces/${workspaceId}/inputs/kb/${kbId}/documents`, {
+    params: folderId ? { folder_id: folderId } : undefined,
+  })).data.items
+}
+
+export async function previewWorkspaceKb(
+  workspaceId: string, kbId: string, documentIds: string[],
+): Promise<WorkspacePreview> {
+  return (await client.post(`/api/workspaces/${workspaceId}/inputs/kb/preview`, {
+    kb_id: kbId, document_ids: documentIds,
+  })).data
+}
+
+export async function confirmWorkspaceKb(
+  workspaceId: string,
+  body: { kb_id: string; folder_id: string | null; document_ids: string[]; title: string; idempotency_key: string },
+): Promise<WorkspaceInputTable> {
+  return (await client.post(`/api/workspaces/${workspaceId}/inputs/kb/confirm`, body)).data
 }

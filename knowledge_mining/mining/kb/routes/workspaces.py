@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, field_validator
 from knowledge_mining.mining.kb.auth import current_user
 from knowledge_mining.mining.kb.deps import (
     get_workspace_excel_service,
+    get_workspace_kb_service,
     get_workspace_service,
 )
 from knowledge_mining.mining.kb.services.workspace_service import (
@@ -64,6 +65,26 @@ class ExcelConfirm(ExcelPreview):
     @field_validator("title")
     @classmethod
     def trim_input_title(cls, value):
+        if not value.strip():
+            raise ValueError("输入表名称不能为空")
+        return value.strip()
+
+
+class KnowledgeBaseSelection(BaseModel):
+    """知识库目录预览/确认共用的文件选择。"""
+    kb_id: str = Field(min_length=1, max_length=128)
+    folder_id: str | None = Field(default=None, max_length=128)
+    document_ids: list[str] = Field(min_length=1, max_length=500)
+
+
+class KnowledgeBaseConfirm(KnowledgeBaseSelection):
+    """把所选知识库文件固化为工作区输入表。"""
+    title: str = Field(min_length=1, max_length=100)
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+    @field_validator("title")
+    @classmethod
+    def trim_kb_title(cls, value):
         if not value.strip():
             raise ValueError("输入表名称不能为空")
         return value.strip()
@@ -256,6 +277,69 @@ async def remove_input_table(
     """软移除输入表并删除其行；原上传在不再被引用且过期后回收。"""
     with _map_input_errors():
         await svc.remove(user, workspace_id, table_id)
+
+
+@router.get("/{workspace_id}/inputs/kb/catalog")
+async def list_workspace_kbs(
+    workspace_id: str,
+    user=Depends(current_user),
+    svc=Depends(get_workspace_kb_service),
+):
+    """列出当前用户在工作区所属知识域可见的知识库。"""
+    with _map_input_errors():
+        return {"items": await svc.visible_kbs(user, workspace_id)}
+
+
+@router.get("/{workspace_id}/inputs/kb/{kb_id}/folders")
+async def list_workspace_kb_folders(
+    workspace_id: str,
+    kb_id: str,
+    user=Depends(current_user),
+    svc=Depends(get_workspace_kb_service),
+):
+    """列出知识库目录；权限由工作区域和 KB 可见性共同决定。"""
+    with _map_input_errors():
+        return {"items": await svc.folders(user, workspace_id, kb_id)}
+
+
+@router.get("/{workspace_id}/inputs/kb/{kb_id}/documents")
+async def list_workspace_kb_documents(
+    workspace_id: str,
+    kb_id: str,
+    folder_id: str | None = Query(None, max_length=128),
+    user=Depends(current_user),
+    svc=Depends(get_workspace_kb_service),
+):
+    """列出所选目录下的知识库文件，供前端勾选输入资料。"""
+    with _map_input_errors():
+        return {"items": await svc.documents(user, workspace_id, kb_id, folder_id)}
+
+
+@router.post("/{workspace_id}/inputs/kb/preview")
+async def preview_workspace_kb(
+    workspace_id: str,
+    body: KnowledgeBaseSelection,
+    user=Depends(current_user),
+    svc=Depends(get_workspace_kb_service),
+):
+    """预览所选知识库文件将形成的输入表行。"""
+    with _map_input_errors():
+        return await svc.preview(user, workspace_id, body.kb_id, body.document_ids)
+
+
+@router.post("/{workspace_id}/inputs/kb/confirm", status_code=201)
+async def confirm_workspace_kb(
+    workspace_id: str,
+    body: KnowledgeBaseConfirm,
+    user=Depends(current_user),
+    svc=Depends(get_workspace_kb_service),
+):
+    """确认知识库文件选择，创建一张可供后续加工节点使用的输入表。"""
+    with _map_input_errors():
+        return await svc.confirm(
+            user, workspace_id, body.kb_id, body.folder_id, body.document_ids,
+            body.title, body.idempotency_key,
+        )
 
 
 @router.get("/{workspace_id}")

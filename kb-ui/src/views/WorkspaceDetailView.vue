@@ -57,8 +57,8 @@
         <template v-if="selectedTable">
           <div class="canvas-top">
             <span>输入节点</span><b>{{ selectedTable.title }}</b>
-            <span class="spacer" />
-            <el-tag size="small" effect="plain">Excel</el-tag>
+              <span class="spacer" />
+            <el-tag size="small" effect="plain">{{ selectedTable.source_kind === 'kb' ? '知识库目录' : 'Excel' }}</el-tag>
           </div>
           <div class="canvas">
             <section class="source-node">
@@ -102,7 +102,7 @@
 
       <aside class="inspector">
         <template v-if="selectedTable">
-          <div class="inspector-head"><span class="type-tag">输入来源</span><h3>{{ selectedTable.title }}</h3><p>Excel / CSV</p></div>
+          <div class="inspector-head"><span class="type-tag">输入来源</span><h3>{{ selectedTable.title }}</h3><p>{{ selectedTable.source_kind === 'kb' ? '知识库目录' : 'Excel / CSV' }}</p></div>
           <div class="inspector-tabs"><button class="active">配置</button><button>来源</button></div>
           <div class="inspector-body">
             <label>来源文件</label><div class="read-field">{{ selectedTable.file_name }}</div>
@@ -169,6 +169,43 @@
           </el-table>
         </template>
       </div>
+      <div v-else-if="sourceKind === 'kb'" class="excel-form kb-form">
+        <div class="step-head"><span>1</span><div><b>选择知识库</b><small>仅展示当前用户在工作区所属知识域可见的知识库。</small></div></div>
+        <el-select v-model="selectedKbId" class="wide-select" placeholder="选择知识库" :loading="kbLoading">
+          <el-option v-for="kb in kbItems" :key="kb.id" :label="`${kb.name} · ${kb.document_count} 个文件`" :value="kb.id" />
+        </el-select>
+
+        <template v-if="selectedKbId">
+          <div class="step-head"><span>2</span><div><b>选择目录和文件</b><small>可以按目录筛选，再勾选要带入工作区的文件。</small></div></div>
+          <div class="kb-picker-row">
+            <el-select v-model="selectedFolderId" class="folder-select" placeholder="全部目录" clearable>
+              <el-option label="全部目录" value="" />
+              <el-option v-for="folder in kbFolders" :key="folder.id" :label="folder.path" :value="folder.id" />
+            </el-select>
+            <el-input v-model="documentQuery" placeholder="按文件名筛选" clearable />
+            <el-button :loading="kbLoading" @click="loadKbDocuments">刷新文件</el-button>
+          </div>
+          <div class="kb-doc-list" v-loading="kbLoading">
+            <el-checkbox-group v-model="selectedDocumentIds">
+              <el-checkbox v-for="doc in filteredKbDocuments" :key="doc.id" :value="doc.id" class="kb-doc-item">
+                <span>{{ doc.document_name }}</span><small>{{ doc.directory_path || '根目录' }} · {{ doc.status || 'unknown' }}</small>
+              </el-checkbox>
+            </el-checkbox-group>
+            <div v-if="!filteredKbDocuments.length" class="kb-empty">该目录暂无匹配文件</div>
+          </div>
+          <el-button type="primary" :loading="previewing" :disabled="!selectedDocumentIds.length" @click="loadKbPreview">预览选中文件</el-button>
+        </template>
+
+        <template v-if="preview && sourceKind === 'kb'">
+          <div class="step-head"><span>3</span><div><b>预览并确认</b><small>已选 {{ selectedDocumentIds.length }} 个文件，共 {{ preview.row_count }} 行。</small></div></div>
+          <el-input v-model="sourceName" maxlength="100" placeholder="输入输入表名称" class="source-name" />
+          <el-table :data="preview.rows" size="small" max-height="300" border>
+            <el-table-column v-for="column in preview.columns" :key="column.column_id" :label="column.name" min-width="130" show-overflow-tooltip>
+              <template #default="{ row }">{{ displayCell(row.data[column.column_id]) }}</template>
+            </el-table-column>
+          </el-table>
+        </template>
+      </div>
       <el-alert v-if="dialogError" :title="dialogError" type="error" :closable="false" class="dialog-error" />
       <template #footer>
         <el-button @click="sourceVisible = false">取消</el-button>
@@ -179,16 +216,18 @@
 </template>
 
 <script setup lang="ts">
-import { markRaw, onMounted, ref } from 'vue'
+import { computed, markRaw, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { UploadRequestOptions } from 'element-plus'
 import { ArrowLeft, Delete, Document, Files, FolderOpened, Grid, Link, Plus, Refresh, UploadFilled } from '@element-plus/icons-vue'
 import { apiErrorDetail } from '@/api/proxyClient'
 import {
-  confirmWorkspaceExcel, getWorkspace, getWorkspaceTable, listWorkspaceTableRows,
-  listWorkspaceTables, previewWorkspaceExcel, removeWorkspaceTable, uploadWorkspaceExcel,
+  confirmWorkspaceExcel, confirmWorkspaceKb, getWorkspace, getWorkspaceTable, listWorkspaceKbDocuments,
+  listWorkspaceKbFolders, listWorkspaceKbs, listWorkspaceTableRows, listWorkspaceTables,
+  previewWorkspaceExcel, previewWorkspaceKb, removeWorkspaceTable, uploadWorkspaceExcel,
   type Workspace, type WorkspaceInputRow, type WorkspaceInputTable,
+  type WorkspaceKbDocument, type WorkspaceKbFolder, type WorkspaceKbSummary,
   type WorkspacePreview, type WorkspaceUpload,
 } from '@/api/workspaces'
 
@@ -205,9 +244,12 @@ const upload = ref<WorkspaceUpload | null>(null), sheet = ref(''), headerRow = r
 const preview = ref<WorkspacePreview | null>(null), sourceName = ref('')
 const uploading = ref(false), previewing = ref(false), confirming = ref(false)
 const dialogError = ref(''), idempotencyKey = ref('')
+const kbItems = ref<WorkspaceKbSummary[]>([]), kbFolders = ref<WorkspaceKbFolder[]>([])
+const kbDocuments = ref<WorkspaceKbDocument[]>([]), selectedKbId = ref(''), selectedFolderId = ref('')
+const selectedDocumentIds = ref<string[]>([]), documentQuery = ref(''), kbLoading = ref(false)
 
 const sourceKinds = [
-  { id: 'kb', title: '知识库目录', sub: '导入文件和结构化正文，形成文档底表', icon: markRaw(FolderOpened), enabled: false },
+  { id: 'kb', title: '知识库目录', sub: '导入文件和结构化正文，形成文档底表', icon: markRaw(FolderOpened), enabled: true },
   { id: 'excel', title: 'Excel / CSV', sub: '选择工作表，保留原始列与数据类型', icon: markRaw(Grid), enabled: true },
   { id: 'sql', title: 'SQL 数据表', sub: '读取指定连接的数据快照', icon: markRaw(Link), enabled: false },
   { id: 'recognized', title: '已识别的表格', sub: '选择知识库中已经解析的结构化表格', icon: markRaw(Grid), enabled: false },
@@ -233,6 +275,10 @@ async function friendlyError(cause: unknown): Promise<string> {
     object_store_timeout: '文件存储响应超时，请稍后重试。',
     storage_unavailable: '文件存储暂时不可用，请稍后重试。',
     workspace_archived: '工作区已归档，不能继续接入资料。',
+    kb_not_visible: '知识库不可见或已不属于当前工作区知识域。',
+    kb_folder_not_found: '知识库目录不存在，请刷新后重试。',
+    kb_document_not_found: '所选文件已删除或不可见，请重新选择。',
+    invalid_document_selection: '请选择至少一个文件，最多选择 500 个文件。',
   }
   return messages[detail] ?? detail
 }
@@ -270,6 +316,8 @@ function openSourceDialog(): void { resetImport(); sourceVisible.value = true }
 function resetImport(): void {
   sourceKind.value = 'excel'; upload.value = null; sheet.value = ''; headerRow.value = 1
   preview.value = null; sourceName.value = ''; dialogError.value = ''; idempotencyKey.value = newKey()
+  kbItems.value = []; kbFolders.value = []; kbDocuments.value = []; selectedKbId.value = ''
+  selectedFolderId.value = ''; selectedDocumentIds.value = []; documentQuery.value = ''
 }
 
 async function uploadRequest(options: UploadRequestOptions): Promise<void> {
@@ -293,6 +341,7 @@ async function loadPreview(): Promise<void> {
 }
 
 async function confirmImport(): Promise<void> {
+  if (sourceKind.value === 'kb') { await confirmKbImport(); return }
   if (!upload.value || !preview.value || !sourceName.value.trim()) return
   confirming.value = true; dialogError.value = ''
   try {
@@ -305,6 +354,64 @@ async function confirmImport(): Promise<void> {
   } catch (cause) { dialogError.value = await friendlyError(cause) }
   finally { confirming.value = false }
 }
+
+const filteredKbDocuments = computed(() => {
+  const query = documentQuery.value.trim().toLowerCase()
+  return query ? kbDocuments.value.filter(doc => doc.document_name.toLowerCase().includes(query)) : kbDocuments.value
+})
+
+async function loadKbCatalog(): Promise<void> {
+  kbLoading.value = true; dialogError.value = ''
+  try {
+    kbItems.value = await listWorkspaceKbs(props.workspaceId)
+    if (kbItems.value.length) selectedKbId.value = kbItems.value[0].id
+  } catch (cause) { dialogError.value = await friendlyError(cause) }
+  finally { kbLoading.value = false }
+}
+
+async function loadKbDocuments(): Promise<void> {
+  if (!selectedKbId.value) return
+  kbLoading.value = true; dialogError.value = ''; preview.value = null
+  try {
+    kbDocuments.value = await listWorkspaceKbDocuments(props.workspaceId, selectedKbId.value, selectedFolderId.value || undefined)
+    selectedDocumentIds.value = selectedDocumentIds.value.filter(id => kbDocuments.value.some(doc => doc.id === id))
+    sourceName.value = `${kbItems.value.find(item => item.id === selectedKbId.value)?.name || '知识库'}输入`
+  } catch (cause) { dialogError.value = await friendlyError(cause) }
+  finally { kbLoading.value = false }
+}
+
+async function loadKbPreview(): Promise<void> {
+  if (!selectedKbId.value || !selectedDocumentIds.value.length) return
+  previewing.value = true; dialogError.value = ''
+  try { preview.value = await previewWorkspaceKb(props.workspaceId, selectedKbId.value, selectedDocumentIds.value) }
+  catch (cause) { dialogError.value = await friendlyError(cause) }
+  finally { previewing.value = false }
+}
+
+async function confirmKbImport(): Promise<void> {
+  if (!preview.value || !selectedKbId.value || !selectedDocumentIds.value.length || !sourceName.value.trim()) return
+  confirming.value = true; dialogError.value = ''
+  try {
+    const table = await confirmWorkspaceKb(props.workspaceId, {
+      kb_id: selectedKbId.value, folder_id: selectedFolderId.value || null,
+      document_ids: selectedDocumentIds.value, title: sourceName.value.trim(), idempotency_key: idempotencyKey.value,
+    })
+    sourceVisible.value = false; await loadTables(); await selectTable(table.table_id)
+    ElMessage.success(`已接入输入表“${table.title}”`)
+  } catch (cause) { dialogError.value = await friendlyError(cause) }
+  finally { confirming.value = false }
+}
+
+watch(sourceKind, (kind) => { if (kind === 'kb' && sourceVisible.value && !kbItems.value.length) void loadKbCatalog() })
+watch(selectedKbId, async (kbId) => {
+  if (!kbId || sourceKind.value !== 'kb') return
+  kbLoading.value = true; dialogError.value = ''; preview.value = null; selectedFolderId.value = ''
+  try {
+    kbFolders.value = await listWorkspaceKbFolders(props.workspaceId, kbId)
+    await loadKbDocuments()
+  } catch (cause) { dialogError.value = await friendlyError(cause); kbLoading.value = false }
+})
+watch(selectedFolderId, () => { if (sourceKind.value === 'kb' && selectedKbId.value) void loadKbDocuments() })
 
 async function removeSelected(): Promise<void> {
   if (!selectedTable.value) return
@@ -338,7 +445,7 @@ onMounted(loadWorkspace)
 .workspace-grid { display: grid; grid-template-columns: 190px minmax(0, 1fr) 290px; min-height: 720px; }.source-panel { padding: 15px 10px; border-right: 1px solid var(--kb-border); background: var(--kb-bg-page); }.panel-label { display: flex; justify-content: space-between; padding: 0 7px 8px; color: var(--kb-text-tertiary); font-size: 11px; }.source-item { display: flex; width: 100%; gap: 8px; align-items: flex-start; padding: 9px 8px; border: 0; border-radius: 6px; color: var(--kb-text-primary); background: transparent; text-align: left; cursor: pointer; }.source-item:hover { background: var(--kb-bg-card); }.source-item.selected { color: var(--kb-accent); background: var(--kb-accent-soft); }.source-item b { display: block; max-width: 132px; overflow: hidden; font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }.source-item small { display: block; margin-top: 3px; color: var(--kb-text-tertiary); font-size: 10px; }.add-source { display: flex; align-items: center; gap: 6px; width: 100%; padding: 9px 7px; border: 0; color: var(--kb-accent); background: transparent; cursor: pointer; }.add-source:disabled { opacity: .45; cursor: not-allowed; }.panel-divider { margin: 17px 4px; border-top: 1px solid var(--kb-border); }.side-empty { padding: 2px 7px; color: var(--kb-text-tertiary); font-size: 11px; line-height: 1.7; }
 .workspace-main { min-width: 0; }.canvas-top { display: flex; align-items: center; gap: 8px; min-height: 42px; padding: 8px 15px; border-bottom: 1px solid var(--kb-border); color: var(--kb-text-tertiary); font-size: 11px; }.canvas-top .spacer { flex: 1; }.canvas { position: relative; min-height: 230px; padding: 55px; background-color: var(--kb-bg-page); background-image: radial-gradient(var(--kb-border) .8px, transparent .8px); background-size: 16px 16px; }.source-node { display: flex; align-items: center; gap: 10px; width: min(360px, 75%); padding: 14px; border: 1px solid var(--kb-accent); border-radius: 9px; background: var(--kb-bg-card); box-shadow: 0 5px 16px rgba(15,23,42,.12); }.node-icon { display: grid; width: 34px; height: 34px; flex: none; place-items: center; border-radius: 7px; color: var(--kb-accent); background: var(--kb-accent-soft); }.source-node b,.source-node small { display: block; }.source-node small { margin-top: 4px; color: var(--kb-text-tertiary); font-size: 10px; }.node-count { margin-left: auto; color: var(--kb-text-secondary); }.result-panel { border-top: 1px solid var(--kb-border); }.result-head { display: flex; justify-content: space-between; align-items: flex-start; padding: 14px 16px; }.result-head h3 { margin: 0; font-size: 14px; }.result-head p { margin: 5px 0 0; color: var(--kb-text-tertiary); font-size: 11px; }.result-head > span { color: var(--kb-text-tertiary); font-size: 11px; }.table-wrap { overflow: hidden; border-top: 1px solid var(--kb-border); }.empty-canvas { display: grid; min-height: 720px; place-items: center; background-color: var(--kb-bg-page); background-image: radial-gradient(var(--kb-border) .8px, transparent .8px); background-size: 16px 16px; }.empty-card { padding: 42px; border: 1px solid var(--kb-border); border-radius: 12px; background: var(--kb-bg-card); text-align: center; box-shadow: 0 5px 20px rgba(15,23,42,.08); }.empty-card > .el-icon { color: var(--kb-accent); font-size: 32px; }.empty-card h3 { margin: 12px 0 6px; }.empty-card p { margin: 0 0 18px; color: var(--kb-text-tertiary); font-size: 12px; }
 .inspector { min-width: 0; border-left: 1px solid var(--kb-border); }.inspector-head { padding: 17px 16px 13px; border-bottom: 1px solid var(--kb-border); }.type-tag { color: var(--kb-accent); font-size: 11px; }.inspector-head h3 { margin: 7px 0 4px; font-size: 14px; }.inspector-head p { margin: 0; color: var(--kb-text-tertiary); font-size: 11px; }.inspector-tabs { display: flex; gap: 18px; padding: 0 14px; border-bottom: 1px solid var(--kb-border); }.inspector-tabs button { padding: 11px 0; border: 0; border-bottom: 2px solid transparent; color: var(--kb-text-tertiary); background: transparent; }.inspector-tabs .active { color: var(--kb-accent); border-bottom-color: var(--kb-accent); }.inspector-body { padding: 16px; }.inspector-body label { display: block; margin: 15px 0 6px; font-size: 11px; font-weight: 600; }.inspector-body label:first-child { margin-top: 0; }.read-field { padding: 8px 9px; overflow: hidden; border: 1px solid var(--kb-border); border-radius: 5px; color: var(--kb-text-secondary); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }.schema-tags { display: flex; gap: 5px; flex-wrap: wrap; }.inspector-body .el-alert { margin-top: 15px; }.remove { width: 100%; margin-top: 24px; }.inspector-empty { padding: 60px 20px; color: var(--kb-text-tertiary); font-size: 12px; text-align: center; }.workspace-foot { padding: 10px 16px; border-top: 1px solid var(--kb-border); color: var(--kb-text-tertiary); background: var(--kb-bg-page); font-size: 10px; }
-.source-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }.source-choice { display: block; padding: 14px; border: 1px solid var(--kb-border); border-radius: 8px; color: var(--kb-text-primary); background: var(--kb-bg-card); text-align: left; cursor: pointer; }.source-choice.selected { border-color: var(--kb-accent); background: var(--kb-accent-soft); }.source-choice.disabled { opacity: .52; cursor: not-allowed; }.choice-title { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; }.choice-title em { margin-left: auto; color: var(--kb-text-tertiary); font-size: 10px; font-style: normal; font-weight: 400; }.source-choice small { display: block; margin-top: 6px; color: var(--kb-text-tertiary); font-size: 11px; }.excel-form { margin-top: 18px; padding-top: 17px; border-top: 1px solid var(--kb-border); }.step-head { display: flex; align-items: flex-start; gap: 9px; margin: 16px 0 10px; }.step-head > span { display: grid; width: 23px; height: 23px; flex: none; place-items: center; border-radius: 50%; color: #fff; background: var(--kb-accent); font-size: 11px; }.step-head b,.step-head small { display: block; }.step-head small { margin-top: 3px; color: var(--kb-text-tertiary); font-size: 11px; }.upload-box :deep(.el-upload-dragger) { padding: 20px; }.upload-icon { color: var(--kb-accent); font-size: 28px; }.uploaded-file { margin-top: 7px; color: var(--el-color-success); text-align: center; }.form-row { display: flex; align-items: center; gap: 10px; }.form-row .el-select { width: 230px; }.row-help { color: var(--kb-text-tertiary); font-size: 11px; }.source-name { margin-bottom: 10px; }.dialog-error { margin-top: 14px; }
+.source-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }.source-choice { display: block; padding: 14px; border: 1px solid var(--kb-border); border-radius: 8px; color: var(--kb-text-primary); background: var(--kb-bg-card); text-align: left; cursor: pointer; }.source-choice.selected { border-color: var(--kb-accent); background: var(--kb-accent-soft); }.source-choice.disabled { opacity: .52; cursor: not-allowed; }.choice-title { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; }.choice-title em { margin-left: auto; color: var(--kb-text-tertiary); font-size: 10px; font-style: normal; font-weight: 400; }.source-choice small { display: block; margin-top: 6px; color: var(--kb-text-tertiary); font-size: 11px; }.excel-form { margin-top: 18px; padding-top: 17px; border-top: 1px solid var(--kb-border); }.step-head { display: flex; align-items: flex-start; gap: 9px; margin: 16px 0 10px; }.step-head > span { display: grid; width: 23px; height: 23px; flex: none; place-items: center; border-radius: 50%; color: #fff; background: var(--kb-accent); font-size: 11px; }.step-head b,.step-head small { display: block; }.step-head small { margin-top: 3px; color: var(--kb-text-tertiary); font-size: 11px; }.upload-box :deep(.el-upload-dragger) { padding: 20px; }.upload-icon { color: var(--kb-accent); font-size: 28px; }.uploaded-file { margin-top: 7px; color: var(--el-color-success); text-align: center; }.form-row { display: flex; align-items: center; gap: 10px; }.form-row .el-select { width: 230px; }.row-help { color: var(--kb-text-tertiary); font-size: 11px; }.source-name { margin-bottom: 10px; }.dialog-error { margin-top: 14px; }.wide-select { width: 100%; }.kb-picker-row { display: flex; align-items: center; gap: 9px; margin-bottom: 10px; }.kb-picker-row .folder-select { width: 230px; }.kb-picker-row .el-input { max-width: 220px; }.kb-doc-list { max-height: 240px; margin-bottom: 12px; padding: 8px 10px; overflow-y: auto; border: 1px solid var(--kb-border); border-radius: 6px; }.kb-doc-item { display: flex; width: 100%; min-height: 34px; align-items: flex-start; margin: 0; padding: 6px 0; border-bottom: 1px dashed var(--kb-border-light); }.kb-doc-item:last-child { border-bottom: 0; }.kb-doc-item :deep(.el-checkbox__label) { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 2px; }.kb-doc-item small { overflow: hidden; color: var(--kb-text-tertiary); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }.kb-empty { padding: 22px; color: var(--kb-text-tertiary); text-align: center; font-size: 12px; }
 @media (max-width: 1150px) { .workspace-grid { grid-template-columns: 170px minmax(0,1fr); }.inspector { grid-column: 2; border-top: 1px solid var(--kb-border); border-left: 0; }.workspace-actions .saved { display: none; } }
-@media (max-width: 760px) { .workspace-head { align-items: flex-start; flex-wrap: wrap; }.workspace-actions { width: 100%; }.workspace-grid { display: block; }.source-panel { border-right: 0; border-bottom: 1px solid var(--kb-border); }.source-choices { grid-template-columns: 1fr; }.form-row { align-items: stretch; flex-direction: column; }.form-row .el-select { width: 100%; } }
+@media (max-width: 760px) { .workspace-head { align-items: flex-start; flex-wrap: wrap; }.workspace-actions { width: 100%; }.workspace-grid { display: block; }.source-panel { border-right: 0; border-bottom: 1px solid var(--kb-border); }.source-choices { grid-template-columns: 1fr; }.form-row, .kb-picker-row { align-items: stretch; flex-direction: column; }.form-row .el-select, .kb-picker-row .folder-select, .kb-picker-row .el-input { width: 100%; max-width: none; } }
 </style>
