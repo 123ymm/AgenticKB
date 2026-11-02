@@ -26,7 +26,7 @@ def _created_tables(path: Path) -> list[str]:
     )
 
 
-def test_current_bootstrap_has_exactly_52_formal_tables() -> None:
+def test_current_bootstrap_matches_formal_table_contract() -> None:
     paths = list(primary_schema_paths())
     paths.extend(
         sorted(

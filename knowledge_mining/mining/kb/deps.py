@@ -23,6 +23,21 @@ async def get_workspace_service(request: Request):
     return WorkspaceService(await get_workspace_db(request))
 
 
+async def get_workspace_excel_service(request: Request):
+    """组装工作区 Excel 输入服务：仓储、对象存储与 source 桶在组合根注入。"""
+    from knowledge_mining.mining.kb.db_workspace_sources import WorkspaceSourcesDB
+    from knowledge_mining.mining.kb.services.workspace_excel_service import (
+        WorkspaceExcelService,
+    )
+
+    config = request.app.state.object_store_config
+    return WorkspaceExcelService(
+        WorkspaceSourcesDB(request.app.state.pg_pool),
+        request.app.state.object_store,
+        f"{config.bucket_prefix}source",
+    )
+
+
 async def get_kb_service(request: Request) -> KbService:
     return KbService(KbDB(request.app.state.pg_pool))
 

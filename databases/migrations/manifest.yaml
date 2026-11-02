@@ -48,3 +48,7 @@ migrations:
     path: core/20261102_010_kb_workspaces.sql
     mode: online_expand
     checksum: bcfcf60a198b7457f3957eab787707b4d304668e9cfb5fef8bcb33f447d83d49
+  - id: core/20261102_011_workspace_excel
+    path: core/20261102_011_workspace_excel.sql
+    mode: online_expand
+    checksum: 18a314ea89e9a0205187180cb5b4308c38f339ee51f1a6c2c4e6186f90f80fc2

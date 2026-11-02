@@ -16,7 +16,8 @@
     <el-table v-loading="loading" :data="items">
       <el-table-column prop="title" label="名称" />
       <el-table-column prop="description" label="用途" show-overflow-tooltip />
-      <el-table-column label="操作"><template #default="{ row }">
+      <el-table-column label="操作" width="220"><template #default="{ row }">
+        <el-button text type="primary" @click="enter(row)">打开工作区</el-button>
         <el-button text @click="open(row)">{{ row.status === 'active' ? '编辑' : '查看' }}</el-button>
         <el-button text :disabled="saving" @click="toggle(row)">{{ row.status === 'active' ? '归档' : '恢复' }}</el-button>
       </template></el-table-column>
@@ -35,12 +36,14 @@
 
 <script setup lang="ts">
 import { ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
 import { createProxyClient } from '@/api/proxyClient'
 import { useDomainStore } from '@/stores/domain'
 interface Workspace { workspace_id: string; title: string; description: string; status: 'active' | 'archived'; version: number }
 const client = createProxyClient('mining', { includeDomainQuery: false })
 const domain = useDomainStore()
+const router = useRouter()
 const items = ref<Workspace[]>([]), editing = ref<Workspace>()
 const query = ref(''), status = ref('active'), page = ref(0)
 const loading = ref(false), saving = ref(false), visible = ref(false)
@@ -60,6 +63,7 @@ async function load() {
   finally { if (token === generation) loading.value = false }
 }
 function reload() { page.value = 0; void load() }
+function enter(row: Workspace) { void router.push({ name: 'workspace-detail', params: { workspaceId: row.workspace_id } }) }
 function open(row?: Workspace) { editing.value = row; title.value = row?.title ?? ''; description.value = row?.description ?? ''; dialogError.value = ''; visible.value = true }
 async function save() {
   // 编辑携带列表读取时的版本，后端据此拒绝过期修改；冲突时保留表单内容。

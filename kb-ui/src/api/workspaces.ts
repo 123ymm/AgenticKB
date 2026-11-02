@@ -1,0 +1,115 @@
+import { createProxyClient } from '@/api/proxyClient'
+
+const client = createProxyClient('mining', { includeDomainQuery: false })
+
+export interface Workspace {
+  workspace_id: string
+  domain_id: string
+  title: string
+  description: string
+  owner_user_id: string
+  status: 'active' | 'archived'
+  version: number
+}
+
+export interface WorkspaceColumn {
+  column_id: string
+  name: string
+  type: 'text' | 'number' | 'bool' | 'date'
+}
+
+export interface WorkspaceInputRow {
+  row_id?: string
+  ordinal?: number
+  source_row: number
+  data: Record<string, unknown>
+}
+
+export interface WorkspaceUpload {
+  upload_id: string
+  file_name: string
+  sheets_json: string[]
+  expires_at: string
+}
+
+export interface WorkspacePreview {
+  columns: WorkspaceColumn[]
+  rows: WorkspaceInputRow[]
+  row_count: number
+  warnings: string[]
+}
+
+export interface WorkspaceInputTable {
+  table_id: string
+  upload_id: string
+  title: string
+  file_name?: string
+  sheet_name: string
+  header_row: number
+  schema_json: WorkspaceColumn[]
+  warnings_json: string[]
+  row_count: number
+  created_at: string
+}
+
+export async function getWorkspace(workspaceId: string): Promise<Workspace> {
+  return (await client.get(`/api/workspaces/${workspaceId}`)).data
+}
+
+export async function listWorkspaceTables(workspaceId: string): Promise<WorkspaceInputTable[]> {
+  return (await client.get(`/api/workspaces/${workspaceId}/input-tables`)).data.items
+}
+
+export async function getWorkspaceTable(workspaceId: string, tableId: string): Promise<WorkspaceInputTable> {
+  return (await client.get(`/api/workspaces/${workspaceId}/input-tables/${tableId}`)).data
+}
+
+export async function listWorkspaceTableRows(
+  workspaceId: string,
+  tableId: string,
+  offset = 0,
+  limit = 100,
+): Promise<{ items: WorkspaceInputRow[]; total: number }> {
+  return (await client.get(`/api/workspaces/${workspaceId}/input-tables/${tableId}/rows`, {
+    params: { offset, limit },
+  })).data
+}
+
+export async function uploadWorkspaceExcel(workspaceId: string, file: File): Promise<WorkspaceUpload> {
+  const form = new FormData()
+  form.append('file', file)
+  return (await client.post(`/api/workspaces/${workspaceId}/inputs/excel/uploads`, form)).data
+}
+
+export async function previewWorkspaceExcel(
+  workspaceId: string,
+  uploadId: string,
+  sheet: string,
+  headerRow: number,
+): Promise<WorkspacePreview> {
+  return (await client.post(
+    `/api/workspaces/${workspaceId}/inputs/excel/uploads/${uploadId}/preview`,
+    { sheet, header_row: headerRow },
+  )).data
+}
+
+export async function confirmWorkspaceExcel(
+  workspaceId: string,
+  uploadId: string,
+  body: {
+    sheet: string
+    header_row: number
+    title: string
+    column_names: string[] | null
+    idempotency_key: string
+  },
+): Promise<WorkspaceInputTable> {
+  return (await client.post(
+    `/api/workspaces/${workspaceId}/inputs/excel/uploads/${uploadId}/confirm`,
+    body,
+  )).data
+}
+
+export async function removeWorkspaceTable(workspaceId: string, tableId: string): Promise<void> {
+  await client.delete(`/api/workspaces/${workspaceId}/input-tables/${tableId}`)
+}

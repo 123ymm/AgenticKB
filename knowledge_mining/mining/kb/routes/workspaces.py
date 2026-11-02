@@ -1,14 +1,20 @@
 """工作区 HTTP 接口：请求校验、依赖注入和业务错误翻译。"""
 from contextlib import contextmanager
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field, field_validator
 
 from knowledge_mining.mining.kb.auth import current_user
-from knowledge_mining.mining.kb.deps import get_workspace_service
-from knowledge_mining.mining.kb.services.workspace_service import (
-    WorkspaceService, WorkspaceNotFound, WorkspaceVersionConflict, WorkspaceArchived,
+from knowledge_mining.mining.kb.deps import (
+    get_workspace_excel_service,
+    get_workspace_service,
 )
+from knowledge_mining.mining.kb.services.workspace_service import (
+    WorkspaceService, WorkspaceError, WorkspaceNotFound, WorkspaceVersionConflict, WorkspaceArchived,
+)
+from knowledge_mining.mining.kb.services.workspace_excel_parser import MAX_UPLOAD_BYTES
+
 
 router = APIRouter(prefix="/api/workspaces", tags=["workspaces"])
 
@@ -41,6 +47,28 @@ class Version(BaseModel):
     version: int = Field(ge=1)
 
 
+class ExcelPreview(BaseModel):
+    """预览请求：工作表名与表头所在的 Excel 物理行号。"""
+    sheet: str = Field(min_length=1, max_length=255)
+    header_row: int = Field(default=1, ge=1, le=10_000)
+
+
+class ExcelConfirm(ExcelPreview):
+    """确认请求：把一次上传中的工作表固化为工作区独立输入表。"""
+    title: str = Field(min_length=1, max_length=100)
+    column_names: list[Annotated[str, Field(min_length=1, max_length=200)]] | None = Field(
+        default=None, max_length=200,
+    )
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+    @field_validator("title")
+    @classmethod
+    def trim_input_title(cls, value):
+        if not value.strip():
+            raise ValueError("输入表名称不能为空")
+        return value.strip()
+
+
 
 @contextmanager
 def _map_errors():
@@ -57,6 +85,31 @@ def _map_errors():
         raise HTTPException(409, "workspace_version_conflict") from None
     except WorkspaceArchived:
         raise HTTPException(409, "workspace_archived") from None
+
+
+@contextmanager
+def _map_input_errors():
+    """翻译 Excel 输入来源的稳定错误码，供前端给出可操作提示。"""
+    try:
+        with _map_errors():
+            yield
+    except WorkspaceError as exc:
+        code = getattr(exc, "code", None)
+        if not code:
+            raise
+        status = {
+            "file_too_large": 413,
+            "unsupported_file_type": 415,
+            "too_many_pending_uploads": 429,
+            "excel_parse_timeout": 504,
+            "object_store_timeout": 504,
+            "storage_unavailable": 503,
+            "upload_object_missing": 410,
+            "idempotency_conflict": 409,
+            "table_removed": 409,
+            "upload_expired": 410,
+        }.get(code, 400)
+        raise HTTPException(status, code) from None
 
 
 @router.get("")
@@ -88,6 +141,121 @@ async def create_workspace(body: Create, user=Depends(current_user),
     """
     with _map_errors():
         return await svc.create_workspace(user, body.domain_id, body.title, body.description)
+
+
+@router.post("/{workspace_id}/inputs/excel/uploads", status_code=201)
+async def upload_excel(
+    workspace_id: str,
+    file: UploadFile = File(...),
+    user=Depends(current_user),
+    svc=Depends(get_workspace_excel_service),
+):
+    """上传一个 Excel 文件并返回 upload_id 与工作表目录。
+
+    当前接受 .xlsx/.xls，单文件不超过 20MB。原文件进入对象存储的工作区专用随机键，
+    一小时内未确认成输入表会由后续请求惰性回收。此步骤不创建输入表。
+    """
+    file_name = file.filename or ""
+    if not file_name.lower().endswith((".xlsx", ".xls")):
+        raise HTTPException(415, "unsupported_file_type")
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    with _map_input_errors():
+        return await svc.upload(user, workspace_id, file_name, content)
+
+
+@router.get("/{workspace_id}/inputs/excel/uploads")
+async def list_excel_uploads(
+    workspace_id: str,
+    user=Depends(current_user),
+    svc=Depends(get_workspace_excel_service),
+):
+    """列出仍可预览或已被活动输入表引用的 Excel 上传登记。"""
+    with _map_input_errors():
+        return await svc.uploads(user, workspace_id)
+
+
+@router.post("/{workspace_id}/inputs/excel/uploads/{upload_id}/preview")
+async def preview_excel(
+    workspace_id: str,
+    upload_id: str,
+    body: ExcelPreview,
+    user=Depends(current_user),
+    svc=Depends(get_workspace_excel_service),
+):
+    """按工作表和表头行解析 Excel，返回列类型、警告与最多 50 行样例。"""
+    with _map_input_errors():
+        return await svc.preview(user, workspace_id, upload_id, body.sheet, body.header_row)
+
+
+@router.post("/{workspace_id}/inputs/excel/uploads/{upload_id}/confirm", status_code=201)
+async def confirm_excel(
+    workspace_id: str,
+    upload_id: str,
+    body: ExcelConfirm,
+    user=Depends(current_user),
+    svc=Depends(get_workspace_excel_service),
+):
+    """确认预览配置并原子创建输入表及全部数据行。
+
+    idempotency_key 由客户端为一次确认动作生成；网络重试使用同一键只会返回原表。
+    同一键配不同参数返回 409，避免误把两次导入合并。
+    """
+    with _map_input_errors():
+        return await svc.confirm(
+            user, workspace_id, upload_id, body.sheet, body.header_row,
+            body.title, body.column_names, body.idempotency_key,
+        )
+
+
+@router.get("/{workspace_id}/input-tables")
+async def list_input_tables(
+    workspace_id: str,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
+    user=Depends(current_user),
+    svc=Depends(get_workspace_excel_service),
+):
+    """分页列出工作区当前有效的输入表，按创建时间排列。"""
+    with _map_input_errors():
+        return await svc.tables(user, workspace_id, offset, limit)
+
+
+@router.get("/{workspace_id}/input-tables/{table_id}")
+async def get_input_table(
+    workspace_id: str,
+    table_id: str,
+    user=Depends(current_user),
+    svc=Depends(get_workspace_excel_service),
+):
+    """读取输入表元数据、来源文件、列定义和导入警告。"""
+    with _map_input_errors():
+        return await svc.table(user, workspace_id, table_id)
+
+
+@router.get("/{workspace_id}/input-tables/{table_id}/rows")
+async def list_input_table_rows(
+    workspace_id: str,
+    table_id: str,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=500),
+    user=Depends(current_user),
+    svc=Depends(get_workspace_excel_service),
+):
+    """分页读取输入表数据行；data 使用稳定 column_id 作为键。"""
+    with _map_input_errors():
+        return await svc.table(user, workspace_id, table_id, offset=offset, limit=limit)
+
+
+@router.delete("/{workspace_id}/input-tables/{table_id}", status_code=204)
+async def remove_input_table(
+    workspace_id: str,
+    table_id: str,
+    user=Depends(current_user),
+    svc=Depends(get_workspace_excel_service),
+):
+    """软移除输入表并删除其行；原上传在不再被引用且过期后回收。"""
+    with _map_input_errors():
+        await svc.remove(user, workspace_id, table_id)
 
 
 @router.get("/{workspace_id}")

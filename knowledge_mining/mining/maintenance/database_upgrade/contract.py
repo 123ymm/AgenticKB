@@ -1,4 +1,4 @@
-"""Immutable schema contract for the 52-table convergence release."""
+"""Immutable schema contract for the converged database release."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ CURRENT_SCHEMA_VERSION = "2026.09.user-lifecycle-retrieval-v1"
 # 1.1.15 资产包替换：加 009（v2 向量 HNSW 索引）后刷新。
 # 2026-10-20 三次替换：009 修订（串行建索引，绕开 PG 容器 64MB /dev/shm——
 # 并行建索引的共享排序区按 maintenance_work_mem 申请动态共享内存会 ENOSPC）。
-CURRENT_SCHEMA_CHECKSUM = "f5a972208076cc90acbdd342f97993fcd9850415ce42f5a5c2769901941480e3"
+CURRENT_SCHEMA_CHECKSUM = "9a62f488ac50f4bf5464c21c3a67504b9d6e592d6715b44566dd435e1860fa7f"
 SCHEMA_MARKER_ID = f"schema/{CURRENT_SCHEMA_VERSION}"
 MIGRATION_LEDGER_TABLE = "cmkb_schema_migrations"
 LEGACY_COMPAT_TABLES: tuple[str, ...] = ("mcp_open_kbs", "mcp_access")
@@ -76,6 +76,10 @@ FORMAL_TABLES: frozenset[str] = frozenset({
     "knowledge_access_records",
     "knowledge_access_record_payloads",
     "kb_artifacts",
+    "kb_workspaces",
+    "kb_workspace_uploads",
+    "kb_workspace_tables",
+    "kb_workspace_table_rows",
     "kb_artifact_revisions",
     "kb_artifact_members",
     "kb_artifact_batches",
@@ -103,6 +107,10 @@ PREVIOUS_RELEASE_TABLES: frozenset[str] = frozenset(
             "kb_table_columns",
             "kb_table_rows",
             "mcp_key_open_artifacts",
+            "kb_workspaces",
+            "kb_workspace_uploads",
+            "kb_workspace_tables",
+            "kb_workspace_table_rows",
         }
     )
     | {"serving_query_logs"}
@@ -139,5 +147,5 @@ RETIRED_TABLES: tuple[str, ...] = (
 if len(RETIRED_TABLES) != len(set(RETIRED_TABLES)):  # pragma: no cover - import guard
     raise RuntimeError("RETIRED_TABLES contains duplicates")
 
-if EXPECTED_FORMAL_TABLES != 60:  # pragma: no cover - import guard
-    raise RuntimeError("FORMAL_TABLES must contain exactly 60 names")
+if EXPECTED_FORMAL_TABLES != 64:  # pragma: no cover - import guard
+    raise RuntimeError("FORMAL_TABLES must contain exactly 64 names")

@@ -88,6 +88,12 @@ const router = createRouter({
           component: () => import('@/views/WorkbenchView.vue'),
         },
         {
+          path: 'workbench/:workspaceId',
+          name: 'workspace-detail',
+          component: () => import('@/views/WorkspaceDetailView.vue'),
+          props: true,
+        },
+        {
           path: 'artifacts/:artifactId',
           name: 'artifact-detail',
           component: () => import('@/views/artifacts/ArtifactDetailView.vue'),
