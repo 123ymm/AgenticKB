@@ -1,6 +1,7 @@
 """工作区首次交付：校验快照并创建私有表格草稿，不改写既有制品。"""
 from .workspace_steps import WorkspaceStepsService
 from .workspace_service import WorkspaceNotFound, WorkspaceInputError
+from .workspace_source_access import assert_source_access
 
 
 def prepare_delivery(source, rows):
@@ -24,6 +25,7 @@ class WorkspaceDeliveryService(WorkspaceStepsService):
     async def deliver(self, user, workspace_id, table_id, title, preview=True):
         async with self._db.transaction() as tx:
             await self.access(tx, user, workspace_id, True)
+            await assert_source_access(tx, user, workspace_id, table_id)
             source = await tx.get_table(workspace_id, table_id)
             if not source: raise WorkspaceNotFound()
             delivery = source['source_ref'].get('artifact_delivery')

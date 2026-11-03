@@ -3,7 +3,7 @@ from psycopg.types.json import Jsonb
 
 
 class WorkspaceExecutionsSession:
-    async def record_preview(self, workspace_id, step, input_id, result=None, error=None):
+    async def record_preview(self, workspace_id, step, input_id, result=None, error=None, secondary_id=None):
         """试跑记录只保存样本，不移动步骤的正式结果指针，也不影响下游状态。"""
         from uuid import uuid4
         await self._conn.execute(
@@ -11,7 +11,7 @@ class WorkspaceExecutionsSession:
             (run_id,workspace_id,step_id,config_version,config,input_table_id,status,error)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
             (str(uuid4()), workspace_id, step['step_id'], step['version'],
-             Jsonb({**step['config'], '_is_preview': True, '_preview_result': result}),
+             Jsonb({**step['config'], '_is_preview': True, '_preview_result': result, '_resolved_secondary_table_id': secondary_id}),
              input_id, 'failed' if error else 'completed', error),
         )
 

@@ -12,6 +12,7 @@ from knowledge_mining.mining.kb.services.workspace_excel_service import (
     public_table,
 )
 from knowledge_mining.mining.kb.services.workspace_service import WorkspaceService
+from .workspace_source_access import assert_source_access
 
 
 KB_COLUMNS = [
@@ -69,6 +70,7 @@ class WorkspaceKbService(WorkspaceService):
             await self._access_workspace(tx, user, workspace_id, write=True)
             existing = await tx.find_request(workspace_id, key)
             if existing:
+                await assert_source_access(tx, user, workspace_id, existing['table_id'])
                 if existing["request_hash"] != request_hash:
                     raise WorkspaceInputError("idempotency_conflict")
                 if existing["deleted_at"] is not None:
@@ -87,6 +89,7 @@ class WorkspaceKbService(WorkspaceService):
             await self._access_workspace(tx, user, workspace_id, write=True)
             existing = await tx.find_request(workspace_id, key)
             if existing:
+                await assert_source_access(tx, user, workspace_id, existing['table_id'])
                 if existing["request_hash"] != request_hash:
                     raise WorkspaceInputError("idempotency_conflict")
                 return public_table(existing)

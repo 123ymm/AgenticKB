@@ -4,6 +4,7 @@ from .workspace_service import WorkspaceService, WorkspaceNotFound, WorkspaceArc
 from .workspace_service import WorkspaceInputError
 from .workspace_transform import transform
 from .workspace_outputs import output_specs, build_outputs, output_table
+from .workspace_source_access import assert_source_access, assert_step_sources, SourceUnavailable
 
 
 class WorkspaceStepsService(WorkspaceService):
@@ -65,7 +66,16 @@ class WorkspaceStepsService(WorkspaceService):
     async def list(self, user, workspace_id):
         async with self._db.transaction() as tx:
             await self.access(tx, user, workspace_id)
-            return {'items': self.states(await tx.steps(workspace_id))}
+            steps = self.states(await tx.steps(workspace_id))
+            lookup = {s['step_id']: s for s in steps}
+            items = []
+            for step in steps:
+                try:
+                    await assert_step_sources(tx, user, workspace_id, self.ordered_steps(lookup, step['step_id']))
+                except SourceUnavailable:
+                    step = {**step, 'config': {}, 'last_error': '来源不可访问', 'restricted': True}
+                items.append(step)
+            return {'items': items}
 
     async def save(self, user, workspace_id, body, step_id=None):
         async with self._db.transaction() as tx:
@@ -107,14 +117,34 @@ class WorkspaceStepsService(WorkspaceService):
                     raise WorkspaceInputError('请选择本工作区内的第二张表快照')
             saved_id = step_id or str(uuid4())
             candidate = {**body, 'step_id': saved_id, 'parent_step_id': parent_id, 'input_table_id': table_id}
-            self.ordered_steps({**lookup, saved_id: candidate}, saved_id)
+            ordered = self.ordered_steps({**lookup, saved_id: candidate}, saved_id)
+            await assert_step_sources(tx, user, workspace_id, ordered)
+            if body['operator'] == 'manual':
+                from .workspace_manual import prepare_corrections
+                input_id = output_table(lookup[parent_id], body['config'].get('parent_output_key', 'main')) if parent_id else table_id
+                source = await tx.get_table(workspace_id, input_id)
+                if not source: raise WorkspaceInputError('请先执行上游步骤，再进行人工修正')
+                try:
+                    body['config'] = prepare_corrections(body['config'], source['schema_json'],
+                        await tx.rows(input_id, 0, source['row_count']), input_id, user['id'])
+                except ValueError as exc:
+                    raise WorkspaceInputError(str(exc)) from None
             return await tx.save_step(workspace_id, saved_id, body, table_id, parent_id, bool(old))
 
     async def history(self, user, workspace_id, step_id):
         async with self._db.transaction() as tx:
             await self.access(tx, user, workspace_id)
             if not any(s['step_id'] == step_id for s in await tx.steps(workspace_id)): raise WorkspaceNotFound()
-            return {'items': await tx.step_runs(workspace_id, step_id)}
+            runs = await tx.step_runs(workspace_id, step_id)
+            for run in runs:
+                try:
+                    if run['config'].get('_is_preview') and (run['config'].get('secondary_step_id') or run['config'].get('secondary_table_id')) and not run['config'].get('_resolved_secondary_table_id'):
+                        raise SourceUnavailable()
+                    for ref in [run['input_table_id'], run.get('output_table_id'), run['config'].get('_resolved_secondary_table_id')]:
+                        if ref: await assert_source_access(tx, user, workspace_id, ref)
+                except SourceUnavailable:
+                    run.update(config={}, error='来源不可访问，历史内容已隐藏', output_table_id=None)
+            return {'items': runs}
 
     async def execute(self, user, workspace_id, step_id, preview=False, *, execution=None, batch_extract=None):
         """试跑即时返回；后台执行一次只提交一个步骤，并原子推进本轮进度。"""
@@ -133,6 +163,7 @@ class WorkspaceStepsService(WorkspaceService):
                 if not preview and not execution and step['state'] == 'completed': continue
                 parent = lookup.get(step['parent_step_id'])
                 input_id = output_table(parent, step['config'].get('parent_output_key', 'main')) if parent else step['input_table_id']
+                await assert_source_access(tx, user, workspace_id, input_id)
                 source = await tx.get_table(workspace_id, input_id)
                 if not source: raise WorkspaceInputError('输入快照已移除')
                 sample_size = 3 if step['operator'] == 'extract' else 50
@@ -143,6 +174,7 @@ class WorkspaceStepsService(WorkspaceService):
                         from .workspace_operators import extended_transform
                         secondary_step = lookup.get(step['config'].get('secondary_step_id'))
                         secondary_id = output_table(secondary_step, step['config'].get('secondary_output_key', 'main')) if secondary_step else step['config'].get('secondary_table_id')
+                        await assert_source_access(tx, user, workspace_id, secondary_id)
                         other = await tx.get_table(workspace_id, secondary_id)
                         if not other: raise ValueError('第二张输入表已移除')
                         secondary = (other['schema_json'], await tx.rows(other['table_id'], 0, min(other['row_count'], 50) if preview else other['row_count']))
@@ -155,22 +187,26 @@ class WorkspaceStepsService(WorkspaceService):
                         else:
                             columns, rows = await extract(source['schema_json'], rows, step['config'], workspace['domain_id'])
                     else:
-                        columns, rows = transform(source['schema_json'], rows, step['operator'], step['config'])
+                        if step['operator'] == 'manual' and any('base_table_id' not in c for c in step['config'].get('corrections', [])):
+                            raise ValueError('旧版人工修正缺少记录身份，请打开配置核对后重新保存')
+                        columns, rows = transform(source['schema_json'], rows, step['operator'], {**step['config'], '_input_table_id': input_id})
                     outputs = build_outputs(columns, rows, step['config'])
                 except (ValueError, TypeError, KeyError) as exc:
                     if preview:
-                        await tx.record_preview(workspace_id, step, input_id, error=str(exc))
+                        await tx.record_preview(workspace_id, step, input_id, error=str(exc), secondary_id=secondary_id)
                         return {'failed': True, 'error': str(exc)}
                     await tx.record_step_run(workspace_id, step, input_id, None, str(exc), secondary_id=secondary_id)
                     if execution:
                         await tx.set_execution_status(execution['execution_id'], 'failed', str(exc))
                     return {'failed': True, 'error': str(exc), 'step_id': step['step_id']}
                 if preview:
+                    await assert_source_access(tx, user, workspace_id, input_id)
+                    if secondary_id: await assert_source_access(tx, user, workspace_id, secondary_id)
                     previews = [dict(key=o['key'], name=o['name'], columns=o['columns'], rows=o['rows'][:50],
                                      row_count=len(o['rows']), warnings=[]) for o in outputs]
                     result = {**previews[0], 'outputs': previews, 'available_columns': columns,
                               'sample_size': sample_size, 'input_total': source['row_count']}
-                    await tx.record_preview(workspace_id, step, input_id, result=result)
+                    await tx.record_preview(workspace_id, step, input_id, result=result, secondary_id=secondary_id)
                     return result
                 if execution:
                     # 锁定任务后检查取消；结果保存与进度前移作为同一次提交。
@@ -181,6 +217,8 @@ class WorkspaceStepsService(WorkspaceService):
                         await tx.set_execution_status(execution['execution_id'], 'cancelled')
                         return {'cancelled': True}
                 output_map = {o['key']: dict(table_id=str(uuid4()), name=o['name']) for o in outputs}
+                await assert_source_access(tx, user, workspace_id, input_id)
+                if secondary_id: await assert_source_access(tx, user, workspace_id, secondary_id)
                 for output in outputs:
                     output_id = output_map[output['key']]['table_id']
                     await tx.create_table(dict(table_id=output_id, workspace_id=workspace_id,

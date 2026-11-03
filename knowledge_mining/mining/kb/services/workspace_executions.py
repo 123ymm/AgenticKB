@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from .workspace_steps import WorkspaceStepsService
 from .workspace_service import WorkspaceInputError, WorkspaceNotFound
+from .workspace_source_access import assert_step_sources
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,7 @@ class WorkspaceExecutionsService(WorkspaceStepsService):
             if step_id not in lookup:
                 raise WorkspaceNotFound()
             ordered = self.ordered_steps(lookup, step_id)
+            await assert_step_sources(tx, user, workspace_id, ordered)
             fields = ('step_id', 'title', 'operator', 'config', 'version', 'parent_step_id',
                       'input_table_id', 'latest_table_id', 'latest_outputs', 'state')
             plan = [{**{key: s.get(key) for key in fields},
@@ -113,6 +115,8 @@ class WorkspaceExecutionsService(WorkspaceStepsService):
                         raise WorkspaceNotFound()
                     step = job['plan'][job['next_step']]
                     if step['reuse']:
+                        await self.access(tx, user, workspace_id)
+                        await assert_step_sources(tx, user, workspace_id, [step])
                         await tx.advance_execution(execution_id, job['plan'], job['next_step'] + 1)
                         continue
                 async def extract_batch(s, c, r, d):

@@ -124,16 +124,18 @@ def extended_transform(columns, rows, operator, config, secondary=None):
     elif operator == 'manual':
         corrections = config.get('corrections', [])
         if not corrections: raise ValueError('请填写修正记录')
-        indexed = {str(r['source_row']): r for r in rows}
+        from .workspace_manual import correction_row
         for change in corrections:
-            row, cid = indexed.get(str(change.get('source_row'))), change.get('column_id')
+            row, cid = correction_row(rows, change, config.get('_input_table_id')), change.get('column_id')
             if row is None or cid not in ids: raise ValueError('修正目标行或字段不存在')
             if not str(change.get('reason', '')).strip() or not str(change.get('evidence', '')).strip():
                 raise ValueError('人工修正必须填写原因和依据')
             if 'before' not in change or row['data'].get(cid) != change['before']:
-                raise ValueError('原值已变化，请重新核对修正记录')
+                raise ValueError('人工修正冲突：原值已变化，请重新核对修正记录；旧人工结果仍然保留')
             kind = next(c['type'] for c in columns if c['column_id'] == cid)
             row['data'][cid] = cast(change.get('value'), kind)
+            row.setdefault('_manual_changes', []).append({**change, 'source_row': row['source_row'],
+                'after': row['data'][cid]})
     else: raise ValueError('不支持的加工动作')
     names = [c['name'] for c in columns]
     if any(not n or len(n) > 200 for n in names) or len(set(names)) != len(names):

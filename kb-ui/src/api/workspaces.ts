@@ -94,6 +94,7 @@ export interface WorkspacePreview {
 }
 
 export interface WorkspaceInputTable {
+  restricted?: boolean
   table_id: string
   upload_id: string | null
   title: string
@@ -106,6 +107,35 @@ export interface WorkspaceInputTable {
   created_at: string
   source_kind?: 'excel' | 'kb'
   source_ref?: Record<string, unknown>
+}
+
+export interface WorkspaceIssue {
+  issue_key: string; kind: string; status: string; message: string
+  source_row?: number; ordinal?: number; column_id?: string; note?: string; step_id?: string
+}
+export interface WorkspaceReview {
+  review_id: string; kind: string; action: string; note: string; created_by: string; created_at: string
+  detail: Record<string, any>
+}
+export interface WorkspaceIssueReport {
+  items: WorkspaceIssue[]; total: number; open_count?: number; restricted: boolean
+  counts: Record<string, number>; reviews: WorkspaceReview[]
+}
+export interface WorkspaceLineage {
+  nodes: { table_id: string; title?: string; source_row: number; operator?: string; broken?: boolean; message?: string }[]
+  origins: { table_id: string; source_row: number; kind: string; file_name?: string; sheet_name: string; document_id?: string; document_name?: string; columns: WorkspaceColumn[]; data: Record<string, unknown> }[]
+  corrections: WorkspaceReview[]; evidence: { field: string; text: unknown }[]
+}
+export async function inspectWorkspaceTable(id: string, table: string, keys: string[], offset = 0): Promise<WorkspaceIssueReport> {
+  const params = new URLSearchParams({ offset: String(offset), limit: '100' })
+  keys.forEach(k => params.append('key_fields', k))
+  return (await client.get(`/api/workspaces/${id}/input-tables/${table}/issues?${params}`)).data
+}
+export async function getWorkspaceLineage(id: string, table: string, row: number): Promise<WorkspaceLineage> {
+  return (await client.get(`/api/workspaces/${id}/input-tables/${table}/rows/${row}/lineage`)).data
+}
+export async function reviewWorkspaceIssue(id: string, table: string, body: { issue_key: string; action: string; note: string; key_fields: string[] }) {
+  return (await client.post(`/api/workspaces/${id}/input-tables/${table}/reviews`, body)).data
 }
 
 export async function getWorkspace(workspaceId: string): Promise<Workspace> {

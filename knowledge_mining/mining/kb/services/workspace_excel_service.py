@@ -23,6 +23,7 @@ from knowledge_mining.mining.kb.services.workspace_excel_parser import (
 )
 
 logger = logging.getLogger(__name__)
+from .workspace_source_access import assert_source_access, SourceUnavailable
 _parser_limit = anyio.CapacityLimiter(2)
 
 
@@ -217,6 +218,7 @@ class WorkspaceExcelService(WorkspaceService):
         request_hash = hashlib.sha256(json.dumps([table_id, operator, config, title], sort_keys=True).encode()).hexdigest()
         async with self._db.transaction() as tx:
             await self._access(tx, user, workspace_id, write=True)
+            await assert_source_access(tx, user, workspace_id, table_id)
             if not preview:
                 existing = await tx.find_request(workspace_id, key)
                 if existing:
@@ -226,7 +228,10 @@ class WorkspaceExcelService(WorkspaceService):
                 raise WorkspaceNotFound()
             rows = await tx.rows(table_id, 0, source['row_count'])
             try:
-                columns, result = transform(source['schema_json'], rows, operator, config)
+                if operator == 'manual':
+                    from .workspace_manual import prepare_corrections
+                    config = prepare_corrections(config, source['schema_json'], rows, table_id, user['id'])
+                columns, result = transform(source['schema_json'], rows, operator, {**config, '_input_table_id': table_id})
             except (ValueError, TypeError) as exc:
                 raise WorkspaceInputError(str(exc)) from None
             if preview:
@@ -244,6 +249,7 @@ class WorkspaceExcelService(WorkspaceService):
         request_hash = hashlib.sha256(json.dumps(['rerun', table_id]).encode()).hexdigest()
         async with self._db.transaction() as tx:
             await self._access(tx, user, workspace_id, write=True)
+            await assert_source_access(tx, user, workspace_id, table_id)
             existing = await tx.find_request(workspace_id, key)
             if existing:
                 return self._retry(existing, request_hash)
@@ -267,7 +273,9 @@ class WorkspaceExcelService(WorkspaceService):
             for index, old in enumerate(reversed(chain)):
                 step = old['source_ref']['processing']
                 try:
-                    columns, rows = transform(columns, rows, step['operator'], step['config'])
+                    if step['operator'] == 'manual' and any('base_table_id' not in c for c in step['config'].get('corrections', [])):
+                        raise ValueError('旧版人工修正缺少记录身份，请核对后重新保存')
+                    columns, rows = transform(columns, rows, step['operator'], {**step['config'], '_input_table_id': parent_id})
                 except (ValueError, TypeError) as exc:
                     raise WorkspaceInputError(str(exc)) from None
                 new_id = str(uuid4())
@@ -286,7 +294,16 @@ class WorkspaceExcelService(WorkspaceService):
         async with self._db.transaction() as tx:
             await self._access(tx, user, workspace_id)
             result = await tx.list_tables(workspace_id, offset, limit)
-            result["items"] = [{**public_table(row), "file_name": row["file_name"]} for row in result["items"]]
+            items, checked = [], set()
+            for row in result['items']:
+                try:
+                    await assert_source_access(tx, user, workspace_id, row['table_id'], checked)
+                    items.append({**public_table(row), 'file_name': row['file_name']})
+                except SourceUnavailable:
+                    items.append({**public_table(row), 'title': '来源不可访问', 'file_name': None,
+                                  'source_ref': {}, 'schema_json': [], 'warnings_json': ['来源不存在或无权访问'],
+                                  'row_count': 0, 'restricted': True})
+            result['items'] = items
             return result
 
     async def table(self, user, workspace_id, table_id, *, offset=None, limit=50):
@@ -295,6 +312,7 @@ class WorkspaceExcelService(WorkspaceService):
             row = await tx.get_table(workspace_id, table_id)
             if not row:
                 raise WorkspaceNotFound()
+            await assert_source_access(tx, user, workspace_id, table_id)
             if offset is not None:
                 return {"items": await tx.rows(table_id, offset, limit), "total": row["row_count"]}
             return {**public_table(row), "file_name": row["file_name"]}

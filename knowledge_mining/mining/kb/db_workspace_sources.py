@@ -5,6 +5,7 @@ from psycopg.types.json import Jsonb
 
 from knowledge_mining.mining.kb.db_workspaces import WorkspaceDB, WorkspaceSession
 from .db_workspace_executions import WorkspaceExecutionsSession
+from .db_workspace_reviews import WorkspaceReviewsSession
 
 
 class WorkspaceSourcesDB(WorkspaceDB):
@@ -15,7 +16,7 @@ class WorkspaceSourcesDB(WorkspaceDB):
                 yield WorkspaceSourcesSession(conn)
 
 
-class WorkspaceSourcesSession(WorkspaceSession, WorkspaceExecutionsSession):
+class WorkspaceSourcesSession(WorkspaceSession, WorkspaceExecutionsSession, WorkspaceReviewsSession):
     async def delivered_step(self, workspace_id, step_id, output_key='main'):
         return await (await self._conn.execute(
             """SELECT 1 FROM kb_workspace_tables WHERE workspace_id=%s
@@ -191,6 +192,10 @@ class WorkspaceSourcesSession(WorkspaceSession, WorkspaceExecutionsSession):
                  for i, row in enumerate(rows)],
             )
         await self.touch(record["workspace_id"])
+        for row in rows:
+            for change in row.get('_manual_changes', []):
+                await self.add_review(record['workspace_id'], record['table_id'], 'correction', None,
+                    'corrected', change['reason'], change, change.get('changed_by') or record['created_by'])
         return result
 
     async def touch(self, workspace_id):

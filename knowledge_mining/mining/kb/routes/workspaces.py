@@ -11,6 +11,7 @@ from knowledge_mining.mining.kb.deps import (
     get_workspace_kb_service,
     get_workspace_service,
     get_workspace_steps_service,
+    get_workspace_reviews_service,
     get_workspace_executions_service,
     get_workspace_delivery_service,
 )
@@ -440,6 +441,38 @@ class ExecutionRequest(BaseModel):
     step_id: str = Field(min_length=1, max_length=128)
     idempotency_key: str = Field(min_length=1, max_length=128)
     mode: Literal['update', 'rerun'] = 'update'
+
+
+class ReviewRequest(BaseModel):
+    issue_key: str = Field(min_length=1, max_length=128)
+    action: Literal['ignored', 'resolved', 'reopened']
+    note: str = Field(min_length=1, max_length=2000)
+    key_fields: list[str] = Field(default_factory=list, max_length=20)
+
+
+@router.get('/{workspace_id}/input-tables/{table_id}/issues')
+async def table_issues(workspace_id: str, table_id: str, key_fields: Annotated[list[str] | None, Query()] = None,
+                       offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=200),
+                       user=Depends(current_user), svc=Depends(get_workspace_reviews_service)):
+    """检查整张表的空缺、重复、业务键冲突及加工失败，分页返回问题和审阅记录。"""
+    with _map_input_errors():
+        return await svc.inspect(user, workspace_id, table_id, key_fields, offset, limit)
+
+
+@router.get('/{workspace_id}/input-tables/{table_id}/rows/{source_row}/lineage')
+async def row_lineage(workspace_id: str, table_id: str, source_row: int,
+                      user=Depends(current_user), svc=Depends(get_workspace_reviews_service)):
+    """核验原文权限后追溯该行两侧输入、原文件、AI 依据和人工修改记录。"""
+    with _map_input_errors():
+        return await svc.lineage(user, workspace_id, table_id, source_row)
+
+
+@router.post('/{workspace_id}/input-tables/{table_id}/reviews', status_code=201)
+async def review_issue(workspace_id: str, table_id: str, body: ReviewRequest,
+                       user=Depends(current_user), svc=Depends(get_workspace_reviews_service)):
+    """追加问题核对记录；标记已核对不会更改表格值，旧记录始终保留。"""
+    with _map_input_errors():
+        return await svc.review(user, workspace_id, table_id, body.model_dump())
 
 
 @router.post('/{workspace_id}/executions', status_code=202)

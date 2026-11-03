@@ -122,6 +122,7 @@
             <div class="result-head">
               <div><h3>{{ selectedTable.title }}</h3><p>{{ selectedTable.file_name }} / {{ selectedTable.sheet_name }}</p></div>
               <span>{{ rowResult.total }} 行 · 当前显示 {{ rowResult.items.length }} 行</span>
+              <el-button size="small" @click="openIssues">依据与问题</el-button>
             </div>
             <div v-if="selectedResultStep" class="processing-chain">
               <span>本步骤输出：</span>
@@ -130,6 +131,10 @@
             <div class="table-wrap">
               <el-table :data="rowResult.items" size="small" :max-height="viewMode === 'content' ? 'calc(100vh - 280px)' : 390" empty-text="输入表没有数据行" @cell-dblclick="inspectCell">
                 <el-table-column prop="source_row" label="原行" width="70" />
+                <el-table-column label="依据 / 修正" width="150" fixed="left"><template #default="{ row }">
+                  <el-button text size="small" @click="showLineage(row.source_row)">依据</el-button>
+                  <el-button text size="small" :disabled="workspace?.status !== 'active'" @click="correctRow(row)">修正</el-button>
+                </template></el-table-column>
                 <el-table-column
                   v-for="column in selectedTable.schema_json"
                   :key="column.column_id"
@@ -228,6 +233,53 @@
         <el-table-column v-for="c in historicalPreview.columns" :key="c.column_id" :label="c.name" min-width="120"><template #default="{ row }">{{ displayCell(row.data[c.column_id]) }}</template></el-table-column>
       </el-table>
     </el-dialog>
+    <el-drawer v-model="issuesVisible" title="依据与问题" size="65%">
+      <p>检查整张结果表；空缺是待核对提示。选择业务编号等字段后，可检查同一业务键下的内容冲突。标记已核对只保存说明，不改写数据。</p>
+      <el-select v-model="issueKeys" multiple placeholder="选择业务键（可选）"><el-option v-for="c in selectedTable?.schema_json || []" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select>
+      <el-button :loading="issuesBusy" @click="issuePage = 1; loadIssues()">重新检查</el-button>
+      <el-alert v-if="reviewError" :title="reviewError" type="error" :closable="false" />
+      <p v-if="issueReport">共 {{ issueReport.total }} 项，{{ issueReport.open_count ?? issueReport.total }} 项待核对。</p>
+      <el-table :data="issueReport?.items || []" v-loading="issuesBusy">
+        <el-table-column label="类型" width="110"><template #default="{ row }">{{ issueLabels[row.kind] || row.kind }}</template></el-table-column>
+        <el-table-column prop="source_row" label="行" width="70" />
+        <el-table-column prop="message" label="问题" min-width="220" />
+        <el-table-column label="状态" width="100"><template #default="{ row }">{{ reviewLabels[row.status] || row.status }}</template></el-table-column>
+        <el-table-column label="处理" min-width="210"><template #default="{ row }">
+          <el-button v-if="row.source_row != null" text @click="showLineage(row.source_row)">依据</el-button>
+          <el-button v-if="row.ordinal != null" text :disabled="workspace?.status !== 'active'" @click="correctIssue(row)">修正</el-button>
+          <el-button v-if="!issueReport?.restricted && workspace?.status === 'active'" text :disabled="issuesBusy" @click="markIssue(row)">{{ row.status === 'open' ? '核对说明' : '重新打开' }}</el-button>
+        </template></el-table-column>
+      </el-table>
+      <el-pagination v-model:current-page="issuePage" :page-size="100" :total="issueReport?.total || 0" layout="prev, pager, next" @current-change="loadIssues" />
+      <h3>审阅与人工修改记录（最近 100 条）</h3>
+      <el-table :data="issueReport?.reviews || []">
+        <el-table-column prop="created_at" label="时间" min-width="160" />
+        <el-table-column prop="created_by" label="操作人" />
+        <el-table-column label="操作"><template #default="{ row }">{{ reviewLabels[row.action] }}</template></el-table-column>
+        <el-table-column prop="note" label="说明" min-width="180" />
+      </el-table>
+    </el-drawer>
+    <el-drawer v-model="lineageVisible" title="这一行的依据与修改记录" size="60%" append-to-body>
+      <el-alert v-if="lineageError" :title="lineageError" type="error" :closable="false" />
+      <div v-loading="lineageBusy">
+        <h3>来源链</h3>
+        <p v-for="(node, index) in lineageData?.nodes || []" :key="index">{{ node.title || '引用缺失' }} · 第 {{ node.source_row }} 行 {{ node.operator ? '· ' + node.operator : '' }} <b v-if="node.broken">{{ node.message || '引用已断开' }}</b></p>
+        <h3>原始资料快照</h3>
+        <section v-for="origin in lineageData?.origins || []" :key="origin.table_id + ':' + origin.source_row">
+          <b>{{ origin.document_name || origin.file_name }} · {{ origin.sheet_name }} · 第 {{ origin.source_row }} 行</b>
+          <p>以下为导入时保存的内容；不代表原文件的最新版本。</p>
+          <el-descriptions :column="1" border><el-descriptions-item v-for="c in origin.columns" :key="c.column_id" :label="c.name"><span style="white-space: pre-wrap; overflow-wrap: anywhere">{{ displayCell(origin.data[c.column_id]) }}</span></el-descriptions-item></el-descriptions>
+        </section>
+        <h3>AI 抽取依据</h3>
+        <p v-for="e in lineageData?.evidence || []" :key="e.field"><b>{{ e.field }}：</b>{{ displayCell(e.text) }}</p>
+        <h3>人工修改记录</h3>
+        <div v-for="r in lineageData?.corrections || []" :key="r.review_id">
+          <p>{{ r.created_by }} · {{ r.created_at }} · {{ r.detail.column_id }}</p>
+          <p>原值：{{ displayCell(r.detail.before) }} → 人工值：{{ displayCell(r.detail.after) }}</p>
+          <p>原因：{{ r.note }}；依据：{{ r.detail.evidence }}</p>
+        </div>
+      </div>
+    </el-drawer>
     <Teleport to="#workspace-step-config" :disabled="!configMounted"><section v-if="processingVisible" class="inline-step-config">
       <p>第一输入：{{ processingInput?.title }}。</p>
       <el-form label-position="top" :disabled="workspace?.status !== 'active' || processingBusy">
@@ -306,6 +358,8 @@
           <el-input v-model="extraConfig.value" placeholder="新值" />
           <el-input v-model="extraConfig.reason" placeholder="修改原因（必填）" />
           <el-input v-model="extraConfig.evidence" placeholder="依据：原文片段、文件路径或说明（必填）" />
+          <el-select v-model="extraConfig.identity_fields" multiple placeholder="用于识别同一记录的字段（默认核对其他全部字段）"><el-option v-for="c in (processingInput?.schema_json || []).filter(c => c.column_id !== processingField)" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select>
+          <p>更新资料时按识别字段寻找同一记录，再核对原值。记录缺失、不唯一或原值变化时停止，保留旧人工结果；重新保存表示已核对当前输入。</p>
         </template>
         <el-divider>输出结果表</el-divider>
         <p>每个输出可保留不同字段并独立去重。留空字段选择表示保留全部字段；先试跑可获得新增字段。</p>
@@ -428,6 +482,7 @@ import type { UploadRequestOptions } from 'element-plus'
 import { ArrowLeft, Delete, Document, Files, FolderOpened, Grid, Link, Plus, Refresh, UploadFilled } from '@element-plus/icons-vue'
 import { apiErrorDetail } from '@/api/proxyClient'
 import { rerunWorkspaceChain } from '@/api/workspaces'
+import { inspectWorkspaceTable, getWorkspaceLineage, reviewWorkspaceIssue, type WorkspaceIssue, type WorkspaceIssueReport, type WorkspaceLineage } from '@/api/workspaces'
 import { listWorkspaceExecutions, submitWorkspaceExecution, controlWorkspaceExecution, type WorkspaceExecution } from '@/api/workspaces'
 import { deliverWorkspaceResult, type WorkspaceDelivery } from '@/api/workspaces'
 import { listWorkspaceSteps, saveWorkspaceStep, executeWorkspaceStep, workspaceStepRuns, type WorkspaceStep } from '@/api/workspaces'
@@ -441,6 +496,54 @@ import {
 } from '@/api/workspaces'
 
 const props = defineProps<{ workspaceId: string }>()
+const issuesVisible = ref(false), issuesBusy = ref(false), issuePage = ref(1), issueKeys = ref<string[]>([])
+const issueReport = ref<WorkspaceIssueReport>(), reviewError = ref('')
+const lineageVisible = ref(false), lineageBusy = ref(false), lineageError = ref(''), lineageData = ref<WorkspaceLineage>()
+const issueLabels: Record<string, string> = { missing: '空缺', duplicate: '重复', conflict: '业务键冲突', execution_failed: '加工失败', source_unavailable: '引用或权限异常', import_warning: '导入问题' }
+const reviewLabels: Record<string, string> = { open: '待核对', resolved: '已核对', ignored: '已忽略', reopened: '重新打开', corrected: '人工修正' }
+async function openIssues() { issuesVisible.value = true; issuePage.value = 1; await loadIssues() }
+async function loadIssues() {
+  const id = selectedId.value
+  if (!id) return
+  issuesBusy.value = true; reviewError.value = ''
+  try { const result = await inspectWorkspaceTable(props.workspaceId, id, issueKeys.value, (issuePage.value - 1) * 100); if (id === selectedId.value) issueReport.value = result }
+  catch (cause) { reviewError.value = await friendlyError(cause) }
+  finally { issuesBusy.value = false }
+}
+async function showLineage(row: number) {
+  lineageVisible.value = true; lineageBusy.value = true; lineageData.value = undefined; lineageError.value = ''
+  try { lineageData.value = await getWorkspaceLineage(props.workspaceId, selectedId.value, row) }
+  catch (cause) { lineageError.value = await friendlyError(cause) }
+  finally { lineageBusy.value = false }
+}
+async function markIssue(issue: WorkspaceIssue) {
+  const id = selectedId.value
+  let note: string
+  try { note = (await ElMessageBox.prompt('填写核对说明。此操作保留原数据，实际改值请使用人工修正。', '问题核对', { inputValidator: v => !!v?.trim() || '请填写说明' })).value }
+  catch { return }
+  issuesBusy.value = true
+  try {
+    await reviewWorkspaceIssue(props.workspaceId, id, { issue_key: issue.issue_key, action: issue.status === 'open' ? 'resolved' : 'reopened', note, key_fields: issueKeys.value })
+    await loadIssues()
+  } catch (cause) { reviewError.value = await friendlyError(cause) }
+  finally { issuesBusy.value = false }
+}
+async function correctRow(row: WorkspaceInputRow, column?: string) {
+  if (!await allowSelection()) return
+  issuesVisible.value = false; openProcessing(); processingOperator.value = 'manual'
+  await nextTick()
+  processingField.value = column || selectedTable.value?.schema_json[0]?.column_id || ''
+  extraConfig.value = { ...extraConfig.value, row: row.source_row, value: row.data[processingField.value], reason: '', evidence: '', identity_fields: [] }
+  processingTitle.value = `${selectedTable.value?.title} · 人工修正`
+  cleanConfig = ''
+}
+async function correctIssue(issue: WorkspaceIssue) {
+  if (issue.ordinal == null) return
+  resultPage.value = Math.floor(issue.ordinal / 100) + 1
+  await loadResultPage()
+  const row = rowResult.value.items.find(r => r.source_row === issue.source_row)
+  if (row) await correctRow(row, issue.column_id)
+}
 const viewMode = ref<'flow' | 'content'>('flow'), configMounted = ref(false)
 const processingInput = ref<WorkspaceInputTable>(), processingInputRows = ref<WorkspaceInputRow[]>([])
 const cellVisible = ref(false), cellText = ref('')
@@ -545,7 +648,7 @@ function configuredOperator() {
     const row = processingInputRows.value.find(r => r.source_row === extraConfig.value.row)
     config.corrections = [{ source_row: extraConfig.value.row, column_id: processingField.value,
       before: row?.data[processingField.value] ?? null, value: extraConfig.value.value,
-      reason: extraConfig.value.reason, evidence: extraConfig.value.evidence }]
+      reason: extraConfig.value.reason, evidence: extraConfig.value.evidence, identity_fields: extraConfig.value.identity_fields || [] }]
   }
   config.outputs = outputDefinitions.value
   config.secondary_output_key = config.secondary_output_key || 'main'
