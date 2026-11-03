@@ -32,10 +32,10 @@ class WorkspaceDeliveryService(WorkspaceStepsService):
                     raise WorkspaceInputError('此结果已由其他用户交付，请联系交付人查看草稿')
                 return {'artifact_id': delivery['artifact_id'], 'already_delivered': True}
             step_id = source['source_ref'].get('processing', {}).get('step_id')
-            if step_id and await tx.delivered_step(workspace_id, step_id):
+            if step_id and await tx.delivered_step(workspace_id, step_id, source['source_ref'].get('processing', {}).get('output_key', 'main')):
                 raise WorkspaceInputError('此加工步骤已交付制品；更新已有制品的能力尚未开放，请前往原制品处理')
             steps = self.states(await tx.steps(workspace_id))
-            if any(s['latest_table_id'] == table_id and s['state'] != 'completed' for s in steps):
+            if any((s['latest_table_id'] == table_id or any(o['table_id'] == table_id for o in (s.get('latest_outputs') or {}).values())) and s['state'] != 'completed' for s in steps):
                 raise WorkspaceInputError('当前结果待更新，请先更新加工步骤')
             rows = await tx.rows(table_id, 0, source['row_count'])
             columns, rows = prepare_delivery(source, rows)

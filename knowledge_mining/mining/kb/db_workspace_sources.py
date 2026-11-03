@@ -15,11 +15,12 @@ class WorkspaceSourcesDB(WorkspaceDB):
 
 
 class WorkspaceSourcesSession(WorkspaceSession):
-    async def delivered_step(self, workspace_id, step_id):
+    async def delivered_step(self, workspace_id, step_id, output_key='main'):
         return await (await self._conn.execute(
             """SELECT 1 FROM kb_workspace_tables WHERE workspace_id=%s
             AND source_ref->'processing'->>'step_id'=%s
-            AND source_ref ? 'artifact_delivery' LIMIT 1""", (workspace_id, step_id),
+            AND COALESCE(source_ref->'processing'->>'output_key','main')=%s
+            AND source_ref ? 'artifact_delivery' LIMIT 1""", (workspace_id, step_id, output_key),
         )).fetchone()
 
     async def create_artifact_draft(self, workspace_id, source, columns, rows, title, user_id):
@@ -60,7 +61,8 @@ class WorkspaceSourcesSession(WorkspaceSession):
     async def steps(self, workspace_id):
         return await (await self._conn.execute(
             """SELECT s.*, r.status AS last_status, r.config_version AS last_version, r.error AS last_error,
-            output.source_ref->'processing'->>'secondary_table_id' AS executed_secondary_id
+            output.source_ref->'processing'->>'secondary_table_id' AS executed_secondary_id,
+            output.source_ref->'processing'->'outputs' AS latest_outputs
             FROM kb_workspace_steps s LEFT JOIN kb_workspace_tables output ON output.table_id=s.latest_table_id
             LEFT JOIN LATERAL (
               SELECT status,config_version,error FROM kb_workspace_step_runs
@@ -72,8 +74,8 @@ class WorkspaceSourcesSession(WorkspaceSession):
     async def save_step(self, workspace_id, step_id, body, table_id, parent_id, update):
         if update:
             query = """UPDATE kb_workspace_steps SET title=%s,operator=%s,config=%s,
-                version=version+1 WHERE workspace_id=%s AND step_id=%s RETURNING *"""
-            values = (body['title'].strip(), body['operator'], Jsonb(body['config']), workspace_id, step_id)
+                input_table_id=%s,parent_step_id=%s,version=version+1 WHERE workspace_id=%s AND step_id=%s RETURNING *"""
+            values = (body['title'].strip(), body['operator'], Jsonb(body['config']), table_id, parent_id, workspace_id, step_id)
         else:
             query = """INSERT INTO kb_workspace_steps
                 (title,operator,config,workspace_id,step_id,input_table_id,parent_step_id)
@@ -89,14 +91,14 @@ class WorkspaceSourcesSession(WorkspaceSession):
             ORDER BY created_at DESC LIMIT 100""", (workspace_id, step_id),
         )).fetchall()
 
-    async def record_step_run(self, workspace_id, step, input_id, output_id, error=None, *, secondary_id=None):
+    async def record_step_run(self, workspace_id, step, input_id, output_id, error=None, *, secondary_id=None, outputs=None):
         from uuid import uuid4
         await self._conn.execute(
             """INSERT INTO kb_workspace_step_runs
             (run_id,workspace_id,step_id,config_version,config,input_table_id,output_table_id,status,error)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (str(uuid4()), workspace_id, step['step_id'], step['version'], Jsonb({
-                **step['config'], '_resolved_secondary_table_id': secondary_id}),
+                **step['config'], '_resolved_secondary_table_id': secondary_id, '_outputs': outputs or {}}),
              input_id, output_id, 'failed' if error else 'completed', error),
         )
         if output_id:
@@ -225,8 +227,10 @@ class WorkspaceSourcesSession(WorkspaceSession):
             """SELECT 1 FROM kb_workspace_steps WHERE workspace_id=%s
             AND (input_table_id=%s OR latest_table_id=%s OR config->>'secondary_table_id'=%s)
             UNION ALL SELECT 1 FROM kb_workspace_step_runs WHERE workspace_id=%s
-            AND (input_table_id=%s OR output_table_id=%s OR config->>'_resolved_secondary_table_id'=%s) LIMIT 1""",
-            (workspace_id, table_id, table_id, table_id, workspace_id, table_id, table_id, table_id),
+            AND (input_table_id=%s OR output_table_id=%s OR config->>'_resolved_secondary_table_id'=%s
+                 OR EXISTS (SELECT 1 FROM jsonb_each(COALESCE(config->'_outputs','{}'::jsonb)) o
+                            WHERE o.value->>'table_id'=%s)) LIMIT 1""",
+            (workspace_id, table_id, table_id, table_id, workspace_id, table_id, table_id, table_id, table_id),
         )).fetchone()
         if referenced: return referenced
         return await (await self._conn.execute(

@@ -19,6 +19,7 @@ export interface WorkspaceStep {
   step_id: string; title: string; operator: string; config: Record<string, any>
   version: number; input_table_id: string | null; parent_step_id: string | null
   latest_table_id: string | null; state: string
+  latest_outputs?: Record<string, { table_id: string; name: string }>
 }
 export async function listWorkspaceSteps(id: string): Promise<WorkspaceStep[]> {
   return (await client.get(`/api/workspaces/${id}/steps`)).data.items
@@ -65,6 +66,8 @@ export interface WorkspaceUpload {
 }
 
 export interface WorkspacePreview {
+  available_columns?: WorkspaceColumn[]
+  outputs?: (WorkspacePreview & { key: string; name: string })[]
   columns: WorkspaceColumn[]
   rows: WorkspaceInputRow[]
   row_count: number
