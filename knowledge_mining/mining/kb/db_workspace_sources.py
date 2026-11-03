@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from psycopg.types.json import Jsonb
 
 from knowledge_mining.mining.kb.db_workspaces import WorkspaceDB, WorkspaceSession
+from .db_workspace_executions import WorkspaceExecutionsSession
 
 
 class WorkspaceSourcesDB(WorkspaceDB):
@@ -14,7 +15,7 @@ class WorkspaceSourcesDB(WorkspaceDB):
                 yield WorkspaceSourcesSession(conn)
 
 
-class WorkspaceSourcesSession(WorkspaceSession):
+class WorkspaceSourcesSession(WorkspaceSession, WorkspaceExecutionsSession):
     async def delivered_step(self, workspace_id, step_id, output_key='main'):
         return await (await self._conn.execute(
             """SELECT 1 FROM kb_workspace_tables WHERE workspace_id=%s
@@ -66,7 +67,8 @@ class WorkspaceSourcesSession(WorkspaceSession):
             FROM kb_workspace_steps s LEFT JOIN kb_workspace_tables output ON output.table_id=s.latest_table_id
             LEFT JOIN LATERAL (
               SELECT status,config_version,error FROM kb_workspace_step_runs
-              WHERE step_id=s.step_id ORDER BY created_at DESC LIMIT 1
+              WHERE step_id=s.step_id AND COALESCE(config->>'_is_preview','false') <> 'true'
+              ORDER BY created_at DESC LIMIT 1
             ) r ON true WHERE s.workspace_id=%s ORDER BY s.created_at,s.step_id""",
             (workspace_id,),
         )).fetchall()
@@ -98,7 +100,8 @@ class WorkspaceSourcesSession(WorkspaceSession):
             (run_id,workspace_id,step_id,config_version,config,input_table_id,output_table_id,status,error)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (str(uuid4()), workspace_id, step['step_id'], step['version'], Jsonb({
-                **step['config'], '_resolved_secondary_table_id': secondary_id, '_outputs': outputs or {}}),
+                **step['config'], '_is_preview': False,
+                '_resolved_secondary_table_id': secondary_id, '_outputs': outputs or {}}),
              input_id, output_id, 'failed' if error else 'completed', error),
         )
         if output_id:
@@ -223,6 +226,8 @@ class WorkspaceSourcesSession(WorkspaceSession):
 
     async def has_processing_children(self, workspace_id, table_id):
         """仍有下游结果时保留父表，使历史链路能够完整回看。"""
+        if await self.execution_references_table(workspace_id, table_id):
+            return True
         referenced = await (await self._conn.execute(
             """SELECT 1 FROM kb_workspace_steps WHERE workspace_id=%s
             AND (input_table_id=%s OR latest_table_id=%s OR config->>'secondary_table_id'=%s)

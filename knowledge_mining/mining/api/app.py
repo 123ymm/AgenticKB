@@ -239,7 +239,13 @@ async def lifespan(app: FastAPI):
 
     logger.info("Mining API started — PostgreSQL %s:%d/%s", cfg.pg_host, cfg.pg_port, cfg.pg_dbname)
 
+    from knowledge_mining.mining.kb.services.workspace_executions import execution_worker
+    workspace_execution_task = asyncio.create_task(execution_worker(pool))
+
     yield
+
+    workspace_execution_task.cancel()
+    await asyncio.gather(workspace_execution_task, return_exceptions=True)
 
     gc_task.cancel()
     await asyncio.gather(gc_task, return_exceptions=True)

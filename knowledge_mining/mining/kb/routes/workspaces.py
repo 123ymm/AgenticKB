@@ -1,6 +1,6 @@
 """工作区 HTTP 接口：请求校验、依赖注入和业务错误翻译。"""
 from contextlib import contextmanager
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field, field_validator
@@ -11,6 +11,7 @@ from knowledge_mining.mining.kb.deps import (
     get_workspace_kb_service,
     get_workspace_service,
     get_workspace_steps_service,
+    get_workspace_executions_service,
     get_workspace_delivery_service,
 )
 from knowledge_mining.mining.kb.services.workspace_service import (
@@ -426,10 +427,40 @@ async def step_runs(workspace_id: str, step_id: str, user=Depends(current_user),
 
 
 @router.post("/{workspace_id}/steps/{step_id}/execute")
-async def execute_step(workspace_id: str, step_id: str, preview: bool = False, user=Depends(current_user), svc=Depends(get_workspace_steps_service)):
-    """试跑当前步骤，或从最早待更新步骤执行到当前步骤；失败停止后续执行。"""
+async def execute_step(workspace_id: str, step_id: str, preview: bool = False, user=Depends(current_user), svc=Depends(get_workspace_steps_service), executions=Depends(get_workspace_executions_service)):
+    """试跑即时返回；正式执行转入后台队列，返回 execution_id 供查询。"""
     with _map_input_errors():
-        return await svc.execute(user, workspace_id, step_id, preview)
+        if preview:
+            return await svc.execute(user, workspace_id, step_id, True)
+        from uuid import uuid4
+        return await executions.submit(user, workspace_id, step_id, str(uuid4()))
+
+
+class ExecutionRequest(BaseModel):
+    step_id: str = Field(min_length=1, max_length=128)
+    idempotency_key: str = Field(min_length=1, max_length=128)
+    mode: Literal['update', 'rerun'] = 'update'
+
+
+@router.post('/{workspace_id}/executions', status_code=202)
+async def submit_execution(workspace_id: str, body: ExecutionRequest, user=Depends(current_user), svc=Depends(get_workspace_executions_service)):
+    """冻结本轮配置并排队；update 复用有效结果，rerun 重做整条依赖链。"""
+    with _map_input_errors():
+        return await svc.submit(user, workspace_id, body.step_id, body.idempotency_key, body.mode)
+
+
+@router.get('/{workspace_id}/executions')
+async def list_executions(workspace_id: str, user=Depends(current_user), svc=Depends(get_workspace_executions_service)):
+    """只读最近 100 轮执行、进度和错误；刷新页面不会重新执行算子。"""
+    with _map_input_errors():
+        return await svc.list_executions(user, workspace_id)
+
+
+@router.post('/{workspace_id}/executions/{execution_id}/{action}')
+async def control_execution(workspace_id: str, execution_id: str, action: Literal['cancel', 'retry'], user=Depends(current_user), svc=Depends(get_workspace_executions_service)):
+    """取消在批次或步骤边界生效；重试沿用本轮配置，跳过已经保存的进度。"""
+    with _map_input_errors():
+        return await svc.control(user, workspace_id, execution_id, action)
 
 
 @router.get("/{workspace_id}")

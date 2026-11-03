@@ -31,6 +31,25 @@
 
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
 
+    <el-collapse class="execution-history">
+      <el-collapse-item :title="activeExecution ? '执行中 · ' + activeExecution.next_step + '/' + activeExecution.total_steps + ' 步（点击查看）' : '执行记录（最近 100 轮）'" name="executions">
+        <p>更新到此步会复用有效结果；重跑加工链会创建新一轮执行。取消在当前批次或步骤结束后生效，继续时保留已完成进度。</p>
+        <el-table :data="executions" max-height="280">
+          <el-table-column label="提交时间" min-width="165"><template #default="{ row }">{{ new Date(row.created_at).toLocaleString() }}</template></el-table-column>
+          <el-table-column label="方式" width="80"><template #default="{ row }">{{ row.mode === 'rerun' ? '重新执行' : '更新结果' }}</template></el-table-column>
+          <el-table-column prop="target_title" label="执行到步骤" min-width="120" />
+          <el-table-column label="状态" width="100"><template #default="{ row }">{{ row.cancel_requested && ['queued', 'running'].includes(row.status) ? '正在停止' : executionLabels[row.status] }}</template></el-table-column>
+          <el-table-column label="进度" min-width="180"><template #default="{ row }">{{ row.next_step }}/{{ row.total_steps }} 步 · {{ row.completed_batches }} 个 AI 批次 · 第 {{ row.attempts }} 次尝试</template></el-table-column>
+          <el-table-column prop="error" label="错误" min-width="180" />
+          <el-table-column label="操作" min-width="180"><template #default="{ row }">
+            <el-button v-if="['queued', 'running'].includes(row.status)" text :disabled="row.cancel_requested || executionControlBusy" @click="controlExecution(row, 'cancel')">取消执行</el-button>
+            <el-button v-if="['failed', 'cancelled'].includes(row.status)" text :disabled="!!activeExecution || executionControlBusy || workspace?.status !== 'active'" @click="controlExecution(row, 'retry')">从已保存进度继续</el-button>
+            <template v-if="row.status === 'completed'"><el-button v-for="output in row.outputs || {}" :key="output.table_id" text @click="selectTable(output.table_id)">{{ output.name }}</el-button></template>
+          </template></el-table-column>
+        </el-table>
+      </el-collapse-item>
+    </el-collapse>
+
     <div class="workspace-grid" :class="{ 'content-mode': viewMode === 'content' }">
       <aside class="source-panel">
         <div class="panel-label"><span>输入来源</span><span>{{ inputTables.length }}</span></div>
@@ -194,14 +213,19 @@
       <el-table :data="stepHistory">
         <el-table-column prop="created_at" label="时间" min-width="180" />
         <el-table-column prop="config_version" label="配置版本" />
+        <el-table-column label="类型"><template #default="{ row }">{{ row.config?._is_preview ? '样本试跑' : '正式执行' }}</template></el-table-column>
         <el-table-column prop="status" label="状态" />
         <el-table-column prop="error" label="错误" />
         <el-table-column label="结果"><template #default="{ row }">
+          <el-button v-if="row.config?._preview_result" @click="historicalPreview = row.config._preview_result">查看试跑</el-button>
           <template v-if="row.config?._outputs && Object.keys(row.config._outputs).length">
             <el-button v-for="(output, key) in row.config._outputs" :key="key" @click="selectTable(output.table_id); stepHistoryVisible = false">{{ output.name }}</el-button>
           </template>
           <el-button v-else-if="row.output_table_id" @click="selectTable(row.output_table_id); stepHistoryVisible = false">查看快照</el-button>
         </template></el-table-column>
+      </el-table>
+      <el-table v-if="historicalPreview" :data="historicalPreview.rows" max-height="300">
+        <el-table-column v-for="c in historicalPreview.columns" :key="c.column_id" :label="c.name" min-width="120"><template #default="{ row }">{{ displayCell(row.data[c.column_id]) }}</template></el-table-column>
       </el-table>
     </el-dialog>
     <Teleport to="#workspace-step-config" :disabled="!configMounted"><section v-if="processingVisible" class="inline-step-config">
@@ -297,8 +321,8 @@
       </el-form>
       <el-alert v-if="processingError" :title="processingError" type="error" :closable="false" />
       <template v-if="processingPreview">
-        <el-button v-for="output in processingPreview.outputs || []" :key="output.key" @click="processingPreview = { ...output, outputs: processingPreview?.outputs }">{{ output.name }} · {{ output.row_count }} 行</el-button>
-        <p>试跑结果：{{ processingPreview.row_count }} 行（显示前 50 行）</p>
+        <el-button v-for="output in processingPreview.outputs || []" :key="output.key" @click="processingPreview = { ...processingPreview, ...output }">{{ output.name }} · {{ output.row_count }} 行</el-button>
+        <p>试跑使用前 {{ processingPreview.sample_size || 50 }} 行输入，原表共 {{ processingPreview.input_total ?? '—' }} 行；样本结果 {{ processingPreview.row_count }} 行（显示前 50 行）。多表加工的第二张表也仅取前 50 行，正式结果以完整输入为准。</p>
         <el-table :data="processingPreview.rows" max-height="300"><el-table-column v-for="c in processingPreview.columns" :key="c.column_id" :label="c.name" min-width="120"><template #default="{ row }">{{ displayCell(row.data[c.column_id]) }}</template></el-table-column></el-table>
       </template>
       <div v-if="workspace?.status === 'active'" class="config-actions"><el-button :loading="processingBusy" @click="saveStepOnly">保存步骤配置</el-button><el-button :loading="processingBusy" @click="processSelected(true)">试跑预览</el-button><el-button type="primary" :loading="processingBusy" @click="processSelected(false)">执行并保存结果</el-button></div>
@@ -397,13 +421,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, markRaw, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, markRaw, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { UploadRequestOptions } from 'element-plus'
 import { ArrowLeft, Delete, Document, Files, FolderOpened, Grid, Link, Plus, Refresh, UploadFilled } from '@element-plus/icons-vue'
 import { apiErrorDetail } from '@/api/proxyClient'
 import { rerunWorkspaceChain } from '@/api/workspaces'
+import { listWorkspaceExecutions, submitWorkspaceExecution, controlWorkspaceExecution, type WorkspaceExecution } from '@/api/workspaces'
 import { deliverWorkspaceResult, type WorkspaceDelivery } from '@/api/workspaces'
 import { listWorkspaceSteps, saveWorkspaceStep, executeWorkspaceStep, workspaceStepRuns, type WorkspaceStep } from '@/api/workspaces'
 import {
@@ -543,6 +568,7 @@ const stepExecuting = ref(false), stepHistoryVisible = ref(false), stepHistory =
 const stepStateLabels: Record<string, string> = { unexecuted: '未执行', pending: '配置已修改，待执行', stale: '上游已变化，待更新', completed: '已完成', failed: '执行失败，请查看历史' }
 async function refreshSteps() { steps.value = await listWorkspaceSteps(props.workspaceId) }
 async function showStepHistory(step: WorkspaceStep) {
+  historicalPreview.value = null
   try { stepHistory.value = await workspaceStepRuns(props.workspaceId, step.step_id); stepHistoryVisible.value = true }
   catch (cause) { error.value = await friendlyError(cause) }
 }
@@ -575,6 +601,8 @@ async function editStep(step: WorkspaceStep, showResult = true) {
   await nextTick(); cleanConfig = configSignature()
 }
 async function saveConfiguredStep() {
+  // 已保存的配置无需再次增加版本，避免试跑后正式执行把有效结果误标为过期。
+  if (editingStep.value && cleanConfig && configSignature() === cleanConfig) return editingStep.value
   const parent = stepForTable(processingInput.value?.table_id || '')
   const config = configuredOperator()
   if (parent) config.parent_output_key = stepOutputs(parent).find(o => o.table_id === processingInput.value?.table_id)?.key || 'main'
@@ -593,13 +621,45 @@ async function saveStepOnly() {
   catch (cause) { processingError.value = await friendlyError(cause) }
   finally { processingBusy.value = false }
 }
-async function executeStep(step: WorkspaceStep) {
+const executions = ref<WorkspaceExecution[]>([]), executionControlBusy = ref(false)
+const historicalPreview = ref<WorkspacePreview | null>(null)
+const activeExecution = computed(() => executions.value.find(r => ['queued', 'running'].includes(r.status)))
+const executionLabels: Record<string, string> = { queued: '等待执行', running: '执行中', completed: '已完成', failed: '失败', cancelled: '已取消' }
+let executionTimer: ReturnType<typeof setTimeout> | undefined
+let executionDisposed = false
+async function refreshExecutions() {
+  const previous = executions.value
+  executions.value = await listWorkspaceExecutions(props.workspaceId)
+  if (previous.some(p => ['queued', 'running'].includes(p.status) && executions.value.some(n => n.execution_id === p.execution_id && !['queued', 'running'].includes(n.status)))) {
+    await loadTables()
+  }
+}
+async function pollExecutions() {
+  try { await refreshExecutions() }
+  catch (cause) { error.value = await friendlyError(cause) }
+  finally { if (!executionDisposed) executionTimer = setTimeout(pollExecutions, 2500) }
+}
+async function controlExecution(row: WorkspaceExecution, action: 'cancel' | 'retry') {
+  executionControlBusy.value = true
+  try { await controlWorkspaceExecution(props.workspaceId, row.execution_id, action); await refreshExecutions() }
+  catch (cause) { error.value = await friendlyError(cause) }
+  finally { executionControlBusy.value = false }
+}
+const executionKeys = new Map<string, string>()
+async function queueExecution(step: WorkspaceStep, mode: 'update' | 'rerun') {
+  const request = `${step.step_id}:${step.version}:${mode}`
+  const key = executionKeys.get(request) || newKey()
+  executionKeys.set(request, key)
+  await submitWorkspaceExecution(props.workspaceId, step.step_id, mode, key)
+  executionKeys.delete(request)
+  await refreshExecutions()
+  ElMessage.success('已提交后台执行，可在执行记录中查看进度和结果')
+}
+async function executeStep(step: WorkspaceStep, mode: 'update' | 'rerun' = 'update') {
+  if (stepExecuting.value) return
   stepExecuting.value = true; error.value = ''
   try {
-    const result = await executeWorkspaceStep(props.workspaceId, step.step_id)
-    await loadTables()
-    if (result.failed) { error.value = result.error; return }
-    if (result.table_id) await selectTable(result.table_id)
+    await queueExecution(step, mode)
   } catch (cause) { error.value = await friendlyError(cause) }
   finally { stepExecuting.value = false }
 }
@@ -608,7 +668,7 @@ const rerunning = ref(false)
 const rerunKeys = new Map<string, string>()
 async function rerunSelectedChain() {
   const currentStep = stepForTable(selectedId.value)
-  if (currentStep) { await executeStep(currentStep); return }
+  if (currentStep) { await executeStep(currentStep, 'rerun'); return }
   const tableId = selectedId.value
   if (!tableId || rerunning.value) return
   try { await ElMessageBox.confirm('将从原始输入快照重新执行这条加工链，并保留所有旧结果。', '重跑加工链') }
@@ -684,17 +744,15 @@ async function processSelected(trial: boolean) {
   try {
     if (trial) {
       const step = await saveConfiguredStep()
-      processingPreview.value = await executeWorkspaceStep(props.workspaceId, step.step_id, true)
+      const trialResult = await executeWorkspaceStep(props.workspaceId, step.step_id, true)
+      if (trialResult.failed) { processingError.value = trialResult.error; return }
+      processingPreview.value = trialResult
       outputColumns.value = processingPreview.value?.available_columns || processingPreview.value?.columns || []
       return
     }
     if (!trial) {
       const step = await saveConfiguredStep()
-      const executed = await executeWorkspaceStep(props.workspaceId, step.step_id)
-      await loadTables()
-      if (executed.failed) { processingError.value = executed.error; return }
-      processingVisible.value = false
-      await selectTable(executed.table_id)
+      await queueExecution(step, 'update')
       return
     }
   } catch (cause) { processingError.value = await friendlyError(cause) }
@@ -899,6 +957,8 @@ function warningText(warnings: string[]): string {
 }
 
 onMounted(() => { configMounted.value = true; void loadWorkspace() })
+onMounted(() => { void pollExecutions() })
+onUnmounted(() => { executionDisposed = true; if (executionTimer) clearTimeout(executionTimer) })
 </script>
 
 <style scoped>

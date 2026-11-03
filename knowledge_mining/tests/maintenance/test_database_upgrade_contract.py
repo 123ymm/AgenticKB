@@ -61,8 +61,8 @@ def _database(dbname: str) -> dict[str, object]:
 def test_convergence_contract_has_exact_retired_table_set() -> None:
     assert set(RETIRED_TABLES) == EXPECTED_RETIRED_TABLES
     assert len(RETIRED_TABLES) == 22
-    assert EXPECTED_FORMAL_TABLES == 66
-    assert EXPECTED_PHYSICAL_TABLES == 67
+    assert EXPECTED_FORMAL_TABLES == 68
+    assert EXPECTED_PHYSICAL_TABLES == 69
     assert CURRENT_SCHEMA_VERSION
 
 

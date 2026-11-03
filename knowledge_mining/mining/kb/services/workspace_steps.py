@@ -116,23 +116,27 @@ class WorkspaceStepsService(WorkspaceService):
             if not any(s['step_id'] == step_id for s in await tx.steps(workspace_id)): raise WorkspaceNotFound()
             return {'items': await tx.step_runs(workspace_id, step_id)}
 
-    async def execute(self, user, workspace_id, step_id, preview=False):
+    async def execute(self, user, workspace_id, step_id, preview=False, *, execution=None, batch_extract=None):
+        """试跑即时返回；后台执行一次只提交一个步骤，并原子推进本轮进度。"""
         async with self._db.transaction() as tx:
             await self.access(tx, user, workspace_id, True)
-            steps = self.states(await tx.steps(workspace_id))
+            steps = execution['plan'] if execution else self.states(await tx.steps(workspace_id))
             lookup = {s['step_id']: s for s in steps}
             if step_id not in lookup: raise WorkspaceNotFound()
             chain = self.ordered_steps(lookup, step_id)
+            if execution:
+                chain = [lookup[step_id]]
             if preview and any(s['state'] != 'completed' for s in chain[:-1]):
                 raise WorkspaceInputError('请先更新上游步骤后再试跑')
             for step in chain:
                 if preview and step['step_id'] != step_id: continue
-                if not preview and step['state'] == 'completed': continue
+                if not preview and not execution and step['state'] == 'completed': continue
                 parent = lookup.get(step['parent_step_id'])
                 input_id = output_table(parent, step['config'].get('parent_output_key', 'main')) if parent else step['input_table_id']
                 source = await tx.get_table(workspace_id, input_id)
                 if not source: raise WorkspaceInputError('输入快照已移除')
-                rows = await tx.rows(input_id, 0, source['row_count'])
+                sample_size = 3 if step['operator'] == 'extract' else 50
+                rows = await tx.rows(input_id, 0, min(source['row_count'], sample_size) if preview else source['row_count'])
                 secondary_id = None
                 try:
                     if step['operator'] in {'merge', 'join'}:
@@ -141,23 +145,41 @@ class WorkspaceStepsService(WorkspaceService):
                         secondary_id = output_table(secondary_step, step['config'].get('secondary_output_key', 'main')) if secondary_step else step['config'].get('secondary_table_id')
                         other = await tx.get_table(workspace_id, secondary_id)
                         if not other: raise ValueError('第二张输入表已移除')
-                        secondary = (other['schema_json'], await tx.rows(other['table_id'], 0, other['row_count']))
+                        secondary = (other['schema_json'], await tx.rows(other['table_id'], 0, min(other['row_count'], 50) if preview else other['row_count']))
                         columns, rows = extended_transform(source['schema_json'], rows, step['operator'], step['config'], secondary)
                     elif step['operator'] == 'extract':
                         from .workspace_ai import extract
                         workspace = await self._workspace(tx, user, workspace_id)
-                        columns, rows = await extract(source['schema_json'], rows[:3] if preview else rows, step['config'], workspace['domain_id'])
+                        if batch_extract:
+                            columns, rows = await batch_extract(step, source['schema_json'], rows, workspace['domain_id'])
+                        else:
+                            columns, rows = await extract(source['schema_json'], rows, step['config'], workspace['domain_id'])
                     else:
                         columns, rows = transform(source['schema_json'], rows, step['operator'], step['config'])
                     outputs = build_outputs(columns, rows, step['config'])
                 except (ValueError, TypeError, KeyError) as exc:
-                    if preview: raise WorkspaceInputError(str(exc)) from None
+                    if preview:
+                        await tx.record_preview(workspace_id, step, input_id, error=str(exc))
+                        return {'failed': True, 'error': str(exc)}
                     await tx.record_step_run(workspace_id, step, input_id, None, str(exc), secondary_id=secondary_id)
+                    if execution:
+                        await tx.set_execution_status(execution['execution_id'], 'failed', str(exc))
                     return {'failed': True, 'error': str(exc), 'step_id': step['step_id']}
                 if preview:
                     previews = [dict(key=o['key'], name=o['name'], columns=o['columns'], rows=o['rows'][:50],
                                      row_count=len(o['rows']), warnings=[]) for o in outputs]
-                    return {**previews[0], 'outputs': previews, 'available_columns': columns}
+                    result = {**previews[0], 'outputs': previews, 'available_columns': columns,
+                              'sample_size': sample_size, 'input_total': source['row_count']}
+                    await tx.record_preview(workspace_id, step, input_id, result=result)
+                    return result
+                if execution:
+                    # 锁定任务后检查取消；结果保存与进度前移作为同一次提交。
+                    current = await tx.execution(workspace_id, execution['execution_id'], lock=True)
+                    if current['next_step'] != execution['next_step'] or current['status'] != 'running':
+                        raise WorkspaceInputError('执行进度已变化，请刷新执行记录')
+                    if current['cancel_requested']:
+                        await tx.set_execution_status(execution['execution_id'], 'cancelled')
+                        return {'cancelled': True}
                 output_map = {o['key']: dict(table_id=str(uuid4()), name=o['name']) for o in outputs}
                 for output in outputs:
                     output_id = output_map[output['key']]['table_id']
@@ -165,6 +187,7 @@ class WorkspaceStepsService(WorkspaceService):
                         upload_id=source['upload_id'], source_kind=source['source_kind'],
                         source_ref={**source['source_ref'], 'processing': {
                             'parent_table_id': input_id, 'step_id': step['step_id'],
+                            'execution_id': execution['execution_id'] if execution else None,
                             'operator': step['operator'], 'config': step['config'],
                             'secondary_table_id': secondary_id, 'outputs': output_map, 'output_key': output['key'],
                             'row_sources': {str(r['source_row']): r['_sources'] for r in output['rows'] if '_sources' in r}}},
@@ -175,4 +198,6 @@ class WorkspaceStepsService(WorkspaceService):
                 await tx.record_step_run(workspace_id, step, input_id, output_id, secondary_id=secondary_id, outputs=output_map)
                 step['latest_table_id'] = output_id
                 step['latest_outputs'] = output_map
+                if execution:
+                    await tx.advance_execution(execution['execution_id'], steps, execution['next_step'] + 1)
             return {'table_id': lookup[step_id]['latest_table_id'], 'outputs': lookup[step_id].get('latest_outputs', {})}

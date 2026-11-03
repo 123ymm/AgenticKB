@@ -44,6 +44,13 @@ async def get_workspace_steps_service(request: Request):
     return WorkspaceStepsService(WorkspaceSourcesDB(request.app.state.pg_pool))
 
 
+async def get_workspace_executions_service(request: Request):
+    """执行编排与步骤服务共用连接池，任务生命周期由应用后台 worker 管理。"""
+    from knowledge_mining.mining.kb.db_workspace_sources import WorkspaceSourcesDB
+    from knowledge_mining.mining.kb.services.workspace_executions import WorkspaceExecutionsService
+    return WorkspaceExecutionsService(WorkspaceSourcesDB(request.app.state.pg_pool))
+
+
 async def get_workspace_delivery_service(request: Request):
     from knowledge_mining.mining.kb.db_workspace_sources import WorkspaceSourcesDB
     from knowledge_mining.mining.kb.services.workspace_delivery import WorkspaceDeliveryService

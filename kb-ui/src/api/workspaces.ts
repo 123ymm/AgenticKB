@@ -35,6 +35,23 @@ export async function workspaceStepRuns(id: string, stepId: string) {
   return (await client.get(`/api/workspaces/${id}/steps/${stepId}/runs`)).data.items
 }
 
+export interface WorkspaceExecution {
+  execution_id: string; target_step_id: string; target_title: string; mode: 'update' | 'rerun'
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  next_step: number; total_steps: number; completed_batches: number; attempts: number
+  cancel_requested: boolean; error?: string; created_at: string
+  outputs?: Record<string, { table_id: string; name: string }>
+}
+export async function listWorkspaceExecutions(id: string): Promise<WorkspaceExecution[]> {
+  return (await client.get(`/api/workspaces/${id}/executions`)).data.items
+}
+export async function submitWorkspaceExecution(id: string, stepId: string, mode: 'update' | 'rerun', key: string) {
+  return (await client.post(`/api/workspaces/${id}/executions`, { step_id: stepId, mode, idempotency_key: key })).data
+}
+export async function controlWorkspaceExecution(id: string, executionId: string, action: 'cancel' | 'retry') {
+  return (await client.post(`/api/workspaces/${id}/executions/${executionId}/${action}`)).data
+}
+
 export interface Workspace {
   workspace_id: string
   domain_id: string
@@ -66,6 +83,8 @@ export interface WorkspaceUpload {
 }
 
 export interface WorkspacePreview {
+  sample_size?: number
+  input_total?: number
   available_columns?: WorkspaceColumn[]
   outputs?: (WorkspacePreview & { key: string; name: string })[]
   columns: WorkspaceColumn[]
