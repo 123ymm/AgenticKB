@@ -26,6 +26,7 @@
         <button :class="{ active: viewMode === 'content' }" :aria-pressed="viewMode === 'content'" @click="viewMode = 'content'">内容视图</button>
       </div>
       <span>{{ inputTables.length }} 个输入 · {{ steps.length }} 个加工步骤</span>
+      <el-button text @click="inspectorVisible = !inspectorVisible">{{ inspectorVisible ? '收起配置' : '显示配置' }}</el-button>
       <el-button text :loading="loadingTables" @click="loadTables"><el-icon><Refresh /></el-icon>刷新</el-button>
     </div>
 
@@ -50,7 +51,7 @@
       </el-collapse-item>
     </el-collapse>
 
-    <div class="workspace-grid" :class="{ 'content-mode': viewMode === 'content' }">
+    <div class="workspace-grid" :class="{ 'content-mode': viewMode === 'content', 'inspector-hidden': !inspectorVisible }">
       <aside class="source-panel">
         <div class="panel-label"><span>输入来源</span><span>{{ inputTables.length }}</span></div>
         <button
@@ -68,55 +69,34 @@
         </button>
 
         <div class="panel-divider" />
-        <div class="panel-label">加工步骤</div>
-        <div v-for="step in steps" :key="step.step_id" class="step-card">
-          <button class="step-select" :class="{ active: editingStep?.step_id === step.step_id }" @click="editStep(step)">{{ step.title }}</button><small>{{ stepStateLabels[step.state] }}</small>
-          <el-button size="small" :disabled="workspace?.status !== 'active' || processingBusy" @click="editStep(step)">配置</el-button>
-          <el-button size="small" :disabled="workspace?.status !== 'active' || stepExecuting" @click="executeStep(step)">更新到此步</el-button>
-          <small>输入：{{ inputLabel(step) }}</small>
-          <el-button v-for="output in stepOutputs(step)" :key="output.key" size="small" @click="selectTable(output.table_id)">{{ output.name }}</el-button>
-          <el-button size="small" @click="showStepHistory(step)">历史</el-button>
-        </div>
-        <el-button :disabled="!selectedTable || workspace?.status !== 'active'" @click="openProcessing">添加加工动作</el-button>
         <div class="panel-label"><span>加工结果</span><span>{{ tables.filter(t => t.source_ref?.processing).length }}</span></div>
         <button v-for="table in processedTables" :key="table.table_id" class="source-item" :class="{ selected: selectedId === table.table_id }" @click="selectTable(table.table_id)">
           <span><b>{{ table.title }}</b><small>{{ table.row_count }} 行 · {{ new Date(table.created_at).toLocaleString() }}</small></span>
         </button>
-        <p v-if="!processedTables.length" class="side-empty">选择输入表，添加加工动作后保存结果。</p>
+        <p v-if="!processedTables.length" class="side-empty">暂无加工结果</p>
+        <el-button text :disabled="!selectedTable || workspace?.status !== 'active'" @click="openProcessing">＋ 添加加工节点</el-button>
       </aside>
 
       <main class="workspace-main">
-        <div v-if="viewMode === 'flow'" class="workflow-overview">
-          <h3>资料加工流程</h3>
-          <div class="flow-cards">
-            <button v-for="table in inputTables" :key="table.table_id" class="flow-card" :class="{ active: selectedId === table.table_id }" @click="selectTable(table.table_id)">资料来源<br /><b>{{ table.title }}</b></button>
-            <article v-for="step in steps" :key="step.step_id" class="flow-card" :class="{ active: editingStep?.step_id === step.step_id }">
-              <small>{{ inputLabel(step) }} →</small>
-              <button class="step-select" @click="editStep(step)">{{ step.title }}</button>
-              <small>{{ stepStateLabels[step.state] }}</small>
-              <el-button v-for="output in stepOutputs(step)" :key="output.key" size="small" @click="selectTable(output.table_id)">{{ output.name }} →</el-button>
-            </article>
-          </div>
+        <div v-if="viewMode === 'flow' && inputTables.length" class="flow-area">
+          <div class="flow-toolbar"><span>连线表示数据依赖 · 点击节点查看配置，点击输出查看结果</span><el-button size="small" :disabled="!selectedTable || workspace?.status !== 'active'" @click="openProcessing">添加节点</el-button></div>
+          <VueFlow :nodes="workspaceNodes" :edges="workspaceEdges" :nodes-draggable="false" :nodes-connectable="false" :fit-view-on-init="true" class="workspace-flow">
+            <template #node-workspace="{ data }">
+              <div class="workspace-node" :class="{ active: data.active }" @click="data.select()">
+                <Handle v-if="data.isStep" type="target" :position="Position.Left" />
+                <div class="workspace-node-head"><b>{{ data.title }}</b><small>{{ data.status }}</small></div>
+                <div v-if="data.input" class="workspace-node-input">{{ data.input }}</div>
+                <button v-for="output in data.outputs" :key="output.id" class="workspace-node-output" @click.stop="selectTable(output.id)">{{ output.name }} <span>{{ output.count }}</span></button>
+                <Handle type="source" :position="Position.Right" />
+              </div>
+            </template>
+            <Background :gap="18" /><Controls />
+          </VueFlow>
         </div>
         <template v-if="selectedTable">
-          <div class="canvas-top">
-            <span>输入节点</span><b>{{ selectedTable.title }}</b>
-              <span class="spacer" />
-            <el-tag size="small" effect="plain">{{ selectedTable.source_kind === 'kb' ? '知识库目录' : 'Excel' }}</el-tag>
-          </div>
-          <div v-if="viewMode === 'flow'" class="canvas">
-            <div v-if="lineage.length > 1" class="processing-chain">
-              <template v-for="(item, index) in lineage" :key="item.table_id">
-                <span v-if="index">→</span><el-button :type="item.table_id === selectedId ? 'primary' : 'default'" @click="selectTable(item.table_id)">{{ item.title }}</el-button>
-              </template>
-            </div>
-            <section class="source-node">
-              <div class="node-icon"><el-icon><Document /></el-icon></div>
-              <div><b>{{ selectedTable.title }}</b><small>{{ selectedTable.file_name }} / {{ selectedTable.sheet_name }}</small></div>
-              <span class="node-count">{{ selectedTable.row_count }}</span>
-            </section>
-          </div>
           <section class="result-panel">
+            <button class="preview-toggle" @click="previewVisible = !previewVisible">{{ previewVisible ? '收起数据预览' : '展开数据预览' }}</button>
+            <div v-show="previewVisible || viewMode === 'content'">
             <el-alert v-if="selectedResultStep && selectedResultStep.state !== 'completed'" type="warning" :closable="false"
               :title="stepStateLabels[selectedResultStep.state] + '；当前显示上次保存的结果，请点击“更新到此步”。'" />
             <div class="result-head">
@@ -147,9 +127,10 @@
               </el-table>
               <el-pagination v-model:current-page="resultPage" :page-size="100" :total="rowResult.total" layout="prev, pager, next" @current-change="loadResultPage" />
             </div>
+            </div>
           </section>
         </template>
-        <div v-else class="empty-canvas">
+        <div v-else-if="!inputTables.length" class="empty-canvas">
           <div class="empty-card">
             <el-icon><Files /></el-icon>
             <h3>{{ editingStep ? '此步骤尚未产生结果' : '把资料带进工作区' }}</h3>
@@ -161,8 +142,115 @@
         </div>
       </main>
 
-      <aside class="inspector">
-        <div id="workspace-step-config" />
+      <aside v-show="inspectorVisible" class="inspector">
+        <section v-if="processingVisible" class="inline-step-config">
+      <div v-if="editingStep" class="step-actions">
+        <div class="step-eyebrow">加工节点 <span class="step-status">{{ stepStateLabels[editingStep.state] }}</span></div>
+        <h3 :title="editingStep.title">{{ editingStep.title }}</h3>
+        <div><el-button size="small" :disabled="workspace?.status !== 'active' || stepExecuting" @click="executeStep(editingStep)">更新到此步</el-button><el-button size="small" @click="showStepHistory(editingStep)">运行历史</el-button></div>
+        <el-button v-for="output in stepOutputs(editingStep)" :key="output.key" text @click="selectTable(output.table_id)">查看{{ output.name }}</el-button>
+      </div>
+      <el-form label-position="top" :disabled="workspace?.status !== 'active' || processingBusy">
+        <el-form-item label="输入表"><el-select :model-value="processingInput?.table_id" @change="changeProcessingInput"><el-option v-for="table in tables" :key="table.table_id" :label="table.title" :value="table.table_id" /></el-select></el-form-item>
+        <el-form-item label="结果名称"><el-input v-model="processingTitle" maxlength="100" /></el-form-item>
+        <el-form-item label="加工动作"><el-select v-model="processingOperator" @change="processingPreview = null">
+          <el-option label="筛选数据" value="filter" /><el-option label="选择列 / 删除列" value="select" />
+          <el-option label="字段改名" value="rename" /><el-option label="去重（保留第一条）" value="deduplicate" />
+          <el-option label="统一字段与类型" value="normalize" /><el-option label="合并两张表" value="merge" />
+          <el-option label="关联两张表" value="join" /><el-option label="拆出章节" value="sections" />
+          <el-option label="章节展开成列" value="expand" /><el-option label="AI 提取字段" value="extract" />
+          <el-option label="人工修正" value="manual" />
+        </el-select></el-form-item>
+        <template v-if="processingOperator === 'filter'">
+          <div class="filter-group"><div class="filter-heading">筛选条件 <small>仅保留符合条件的数据</small></div>
+          <el-select v-model="processingField" placeholder="选择字段"><el-option v-for="c in processingInput?.schema_json" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select>
+          <el-select v-model="processingCondition"><el-option label="等于" value="eq" /><el-option label="包含" value="contains" /><el-option label="为空" value="empty" /><el-option label="非空" value="not_empty" /><el-option label="大于" value="gt" /><el-option label="大于等于" value="gte" /><el-option label="小于" value="lt" /><el-option label="小于等于" value="lte" /></el-select>
+          <el-input v-model="processingValue" placeholder="输入筛选值" />
+          </div>
+        </template>
+        <template v-else-if="processingOperator === 'rename'">
+          <el-form-item v-for="c in processingInput?.schema_json" :key="c.column_id" :label="c.name"><el-input v-model="processingNames[c.column_id]" /></el-form-item>
+        </template>
+        <el-checkbox-group v-else-if="['select', 'deduplicate'].includes(processingOperator)" v-model="processingColumns"><el-checkbox v-for="c in processingInput?.schema_json" :key="c.column_id" :value="c.column_id">{{ c.name }}</el-checkbox></el-checkbox-group>
+        <template v-else-if="processingOperator === 'normalize'">
+          <el-form-item v-for="mapping in extraConfig.mappings" :key="mapping.column_id" :label="mapping.column_id">
+            <el-input v-model="mapping.name" placeholder="统一后的字段名" />
+            <el-select v-model="mapping.type"><el-option v-for="t in ['text','number','date','bool']" :key="t" :label="typeLabel(t)" :value="t" /></el-select>
+            <el-checkbox v-model="mapping.trim">去除首尾空白</el-checkbox>
+          </el-form-item>
+        </template>
+        <template v-else-if="['merge','join'].includes(processingOperator)">
+          <el-form-item label="第二输入绑定方式">
+            <el-radio-group v-model="secondaryBinding" @change="changeSecondaryBinding">
+              <el-radio value="snapshot">固定快照</el-radio><el-radio value="step">加工步骤（跟随最新结果）</el-radio>
+            </el-radio-group>
+          </el-form-item>
+          <el-form-item v-if="secondaryBinding === 'snapshot'" label="第二张表"><el-select v-model="extraConfig.secondary_table_id">
+            <el-option v-for="t in tables.filter(t => t.table_id !== selectedId)" :key="t.table_id" :label="t.title" :value="t.table_id" />
+          </el-select></el-form-item>
+          <el-form-item v-else label="第二输入步骤"><el-select v-model="extraConfig.secondary_step_id">
+            <el-option v-for="s in steps.filter(s => s.step_id !== editingStep?.step_id)" :key="s.step_id" :label="s.title + ' · ' + stepStateLabels[s.state]" :value="s.step_id" />
+          </el-select>
+            <el-select v-model="extraConfig.secondary_output_key" placeholder="选择该步骤的输出">
+              <el-option v-for="output in configuredOutputs(extraConfig.secondary_step_id)" :key="output.key" :label="output.name" :value="output.key" />
+            </el-select>
+            <p>执行时先更新依赖步骤，再使用它的最新结果。未产生结果的步骤需先执行一次，才能选择字段。</p>
+          </el-form-item>
+          <template v-if="processingOperator === 'merge'">
+            <el-form-item v-for="c in processingInput?.schema_json" :key="c.column_id" :label="'右表哪一列对应：' + c.name">
+              <el-select v-model="extraConfig.mapping[c.column_id]" clearable placeholder="不映射则为空"><el-option v-for="r in secondaryColumns" :key="r.column_id" :label="r.name" :value="r.column_id" /></el-select>
+            </el-form-item>
+          </template>
+          <template v-else>
+            <el-form-item label="左表关联字段"><el-select v-model="extraConfig.left_key"><el-option v-for="c in processingInput?.schema_json" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select></el-form-item>
+            <el-form-item label="右表关联字段"><el-select v-model="extraConfig.right_key"><el-option v-for="c in secondaryColumns" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select></el-form-item>
+            <el-select v-model="extraConfig.mode"><el-option label="左关联：保留全部左表记录" value="left" /><el-option label="内关联：仅保留匹配记录" value="inner" /></el-select>
+            <p>按值精确匹配；重复键生成多条结果，空值不匹配。</p>
+          </template>
+        </template>
+        <template v-else-if="['sections','expand','extract'].includes(processingOperator)">
+          <el-form-item label="正文列"><el-select v-model="processingField"><el-option v-for="c in processingInput?.schema_json" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select></el-form-item>
+          <template v-if="processingOperator !== 'extract'">
+            <el-form-item label="拆分到几级标题（Markdown）"><el-input-number v-model="extraConfig.level" :min="1" :max="6" /></el-form-item>
+            <el-input v-if="processingOperator === 'expand'" v-model="extraText" placeholder="要展开的章节标题，用逗号分隔" />
+          </template>
+          <template v-else>
+            <el-input v-model="extraText" placeholder="抽取字段，用逗号分隔，例如：型号,功率,分类" />
+            <el-input v-model="extraConfig.prompt" type="textarea" placeholder="补充抽取要求" />
+            <p>使用平台模型；试跑最多 3 行，正式执行最多 100 行、10 万字符。每个抽取字段附带原文依据列。</p>
+          </template>
+        </template>
+        <template v-else-if="processingOperator === 'manual'">
+          <p>修改当前显示页的一处单元格；可继续添加人工修正步骤。</p>
+          <el-select v-model="extraConfig.row" placeholder="选择行"><el-option v-for="r in processingInputRows" :key="r.source_row" :label="'第 ' + r.source_row + ' 行'" :value="r.source_row" /></el-select>
+          <el-select v-model="processingField" placeholder="选择字段"><el-option v-for="c in processingInput?.schema_json" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select>
+          <p>原值：{{ displayCell(processingInputRows.find(r => r.source_row === extraConfig.row)?.data[processingField]) }}</p>
+          <el-input v-model="extraConfig.value" placeholder="新值" />
+          <el-input v-model="extraConfig.reason" placeholder="修改原因（必填）" />
+          <el-input v-model="extraConfig.evidence" placeholder="依据：原文片段、文件路径或说明（必填）" />
+          <el-select v-model="extraConfig.identity_fields" multiple placeholder="用于识别同一记录的字段（默认核对其他全部字段）"><el-option v-for="c in (processingInput?.schema_json || []).filter(c => c.column_id !== processingField)" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select>
+          <p>更新资料时按识别字段寻找同一记录，再核对原值。记录缺失、不唯一或原值变化时停止，保留旧人工结果；重新保存表示已核对当前输入。</p>
+        </template>
+        <el-divider>输出结果表</el-divider>
+        <p>每个输出可保留不同字段并独立去重。留空字段选择表示保留全部字段；先试跑可获得新增字段。</p>
+        <div v-for="(output, index) in outputDefinitions" :key="output.key" class="step-card">
+          <el-input v-model="output.name" placeholder="结果表名称" maxlength="100" />
+          <el-select v-model="output.columns" multiple clearable placeholder="保留字段（默认全部）">
+            <el-option v-for="column in outputColumns" :key="column.column_id" :label="column.name" :value="column.column_id" />
+          </el-select>
+          <el-checkbox v-model="output.deduplicate">按输出字段去重</el-checkbox>
+          <el-button :disabled="outputDefinitions.length === 1" @click="outputDefinitions.splice(index, 1)">移除此输出</el-button>
+        </div>
+        <el-button :disabled="outputDefinitions.length >= 8" @click="outputDefinitions.push({ key: newKey(), name: '结果表' + (outputDefinitions.length + 1), columns: [], deduplicate: false })">添加输出表</el-button>
+      </el-form>
+      <el-alert v-if="processingError" :title="processingError" type="error" :closable="false" />
+      <template v-if="processingPreview">
+        <el-button v-for="output in processingPreview.outputs || []" :key="output.key" @click="processingPreview = { ...processingPreview, ...output }">{{ output.name }} · {{ output.row_count }} 行</el-button>
+        <p>试跑使用前 {{ processingPreview.sample_size || 50 }} 行输入，原表共 {{ processingPreview.input_total ?? '—' }} 行；样本结果 {{ processingPreview.row_count }} 行（显示前 50 行）。多表加工的第二张表也仅取前 50 行，正式结果以完整输入为准。</p>
+        <el-table :data="processingPreview.rows" max-height="300"><el-table-column v-for="c in processingPreview.columns" :key="c.column_id" :label="c.name" min-width="120"><template #default="{ row }">{{ displayCell(row.data[c.column_id]) }}</template></el-table-column></el-table>
+      </template>
+      <div v-if="workspace?.status === 'active'" class="config-actions"><el-button :loading="processingBusy" @click="saveStepOnly">保存步骤配置</el-button><el-button :loading="processingBusy" @click="processSelected(true)">试跑预览</el-button><el-button type="primary" :loading="processingBusy" @click="processSelected(false)">执行并保存结果</el-button></div>
+    </section>
         <template v-if="selectedTable && !processingVisible">
           <div class="inspector-head"><span class="type-tag">输入来源</span><h3>{{ selectedTable.title }}</h3><p>{{ selectedTable.source_kind === 'kb' ? '知识库目录' : 'Excel / CSV' }}</p></div>
           <div class="inspector-tabs"><button class="active">配置</button><button>来源</button></div>
@@ -280,107 +368,7 @@
         </div>
       </div>
     </el-drawer>
-    <Teleport to="#workspace-step-config" :disabled="!configMounted"><section v-if="processingVisible" class="inline-step-config">
-      <p>第一输入：{{ processingInput?.title }}。</p>
-      <el-form label-position="top" :disabled="workspace?.status !== 'active' || processingBusy">
-        <el-form-item label="输入表"><el-select :model-value="processingInput?.table_id" @change="changeProcessingInput"><el-option v-for="table in tables" :key="table.table_id" :label="table.title" :value="table.table_id" /></el-select></el-form-item>
-        <el-form-item label="结果名称"><el-input v-model="processingTitle" maxlength="100" /></el-form-item>
-        <el-form-item label="加工动作"><el-select v-model="processingOperator" @change="processingPreview = null">
-          <el-option label="筛选数据" value="filter" /><el-option label="选择列 / 删除列" value="select" />
-          <el-option label="字段改名" value="rename" /><el-option label="去重（保留第一条）" value="deduplicate" />
-          <el-option label="统一字段与类型" value="normalize" /><el-option label="合并两张表" value="merge" />
-          <el-option label="关联两张表" value="join" /><el-option label="拆出章节" value="sections" />
-          <el-option label="章节展开成列" value="expand" /><el-option label="AI 提取字段" value="extract" />
-          <el-option label="人工修正" value="manual" />
-        </el-select></el-form-item>
-        <template v-if="processingOperator === 'filter'">
-          <el-select v-model="processingField" placeholder="字段"><el-option v-for="c in processingInput?.schema_json" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select>
-          <el-select v-model="processingCondition"><el-option label="等于" value="eq" /><el-option label="包含" value="contains" /><el-option label="为空" value="empty" /><el-option label="非空" value="not_empty" /><el-option label="大于" value="gt" /><el-option label="大于等于" value="gte" /><el-option label="小于" value="lt" /><el-option label="小于等于" value="lte" /></el-select>
-          <el-input v-model="processingValue" placeholder="筛选值" />
-        </template>
-        <template v-else-if="processingOperator === 'rename'">
-          <el-form-item v-for="c in processingInput?.schema_json" :key="c.column_id" :label="c.name"><el-input v-model="processingNames[c.column_id]" /></el-form-item>
-        </template>
-        <el-checkbox-group v-else-if="['select', 'deduplicate'].includes(processingOperator)" v-model="processingColumns"><el-checkbox v-for="c in processingInput?.schema_json" :key="c.column_id" :value="c.column_id">{{ c.name }}</el-checkbox></el-checkbox-group>
-        <template v-else-if="processingOperator === 'normalize'">
-          <el-form-item v-for="mapping in extraConfig.mappings" :key="mapping.column_id" :label="mapping.column_id">
-            <el-input v-model="mapping.name" placeholder="统一后的字段名" />
-            <el-select v-model="mapping.type"><el-option v-for="t in ['text','number','date','bool']" :key="t" :label="typeLabel(t)" :value="t" /></el-select>
-            <el-checkbox v-model="mapping.trim">去除首尾空白</el-checkbox>
-          </el-form-item>
-        </template>
-        <template v-else-if="['merge','join'].includes(processingOperator)">
-          <el-form-item label="第二输入绑定方式">
-            <el-radio-group v-model="secondaryBinding" @change="changeSecondaryBinding">
-              <el-radio value="snapshot">固定快照</el-radio><el-radio value="step">加工步骤（跟随最新结果）</el-radio>
-            </el-radio-group>
-          </el-form-item>
-          <el-form-item v-if="secondaryBinding === 'snapshot'" label="第二张表"><el-select v-model="extraConfig.secondary_table_id">
-            <el-option v-for="t in tables.filter(t => t.table_id !== selectedId)" :key="t.table_id" :label="t.title" :value="t.table_id" />
-          </el-select></el-form-item>
-          <el-form-item v-else label="第二输入步骤"><el-select v-model="extraConfig.secondary_step_id">
-            <el-option v-for="s in steps.filter(s => s.step_id !== editingStep?.step_id)" :key="s.step_id" :label="s.title + ' · ' + stepStateLabels[s.state]" :value="s.step_id" />
-          </el-select>
-            <el-select v-model="extraConfig.secondary_output_key" placeholder="选择该步骤的输出">
-              <el-option v-for="output in configuredOutputs(extraConfig.secondary_step_id)" :key="output.key" :label="output.name" :value="output.key" />
-            </el-select>
-            <p>执行时先更新依赖步骤，再使用它的最新结果。未产生结果的步骤需先执行一次，才能选择字段。</p>
-          </el-form-item>
-          <template v-if="processingOperator === 'merge'">
-            <el-form-item v-for="c in processingInput?.schema_json" :key="c.column_id" :label="'右表哪一列对应：' + c.name">
-              <el-select v-model="extraConfig.mapping[c.column_id]" clearable placeholder="不映射则为空"><el-option v-for="r in secondaryColumns" :key="r.column_id" :label="r.name" :value="r.column_id" /></el-select>
-            </el-form-item>
-          </template>
-          <template v-else>
-            <el-form-item label="左表关联字段"><el-select v-model="extraConfig.left_key"><el-option v-for="c in processingInput?.schema_json" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select></el-form-item>
-            <el-form-item label="右表关联字段"><el-select v-model="extraConfig.right_key"><el-option v-for="c in secondaryColumns" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select></el-form-item>
-            <el-select v-model="extraConfig.mode"><el-option label="左关联：保留全部左表记录" value="left" /><el-option label="内关联：仅保留匹配记录" value="inner" /></el-select>
-            <p>按值精确匹配；重复键生成多条结果，空值不匹配。</p>
-          </template>
-        </template>
-        <template v-else-if="['sections','expand','extract'].includes(processingOperator)">
-          <el-form-item label="正文列"><el-select v-model="processingField"><el-option v-for="c in processingInput?.schema_json" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select></el-form-item>
-          <template v-if="processingOperator !== 'extract'">
-            <el-form-item label="拆分到几级标题（Markdown）"><el-input-number v-model="extraConfig.level" :min="1" :max="6" /></el-form-item>
-            <el-input v-if="processingOperator === 'expand'" v-model="extraText" placeholder="要展开的章节标题，用逗号分隔" />
-          </template>
-          <template v-else>
-            <el-input v-model="extraText" placeholder="抽取字段，用逗号分隔，例如：型号,功率,分类" />
-            <el-input v-model="extraConfig.prompt" type="textarea" placeholder="补充抽取要求" />
-            <p>使用平台模型；试跑最多 3 行，正式执行最多 100 行、10 万字符。每个抽取字段附带原文依据列。</p>
-          </template>
-        </template>
-        <template v-else-if="processingOperator === 'manual'">
-          <p>修改当前显示页的一处单元格；可继续添加人工修正步骤。</p>
-          <el-select v-model="extraConfig.row" placeholder="选择行"><el-option v-for="r in processingInputRows" :key="r.source_row" :label="'第 ' + r.source_row + ' 行'" :value="r.source_row" /></el-select>
-          <el-select v-model="processingField" placeholder="选择字段"><el-option v-for="c in processingInput?.schema_json" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select>
-          <p>原值：{{ displayCell(processingInputRows.find(r => r.source_row === extraConfig.row)?.data[processingField]) }}</p>
-          <el-input v-model="extraConfig.value" placeholder="新值" />
-          <el-input v-model="extraConfig.reason" placeholder="修改原因（必填）" />
-          <el-input v-model="extraConfig.evidence" placeholder="依据：原文片段、文件路径或说明（必填）" />
-          <el-select v-model="extraConfig.identity_fields" multiple placeholder="用于识别同一记录的字段（默认核对其他全部字段）"><el-option v-for="c in (processingInput?.schema_json || []).filter(c => c.column_id !== processingField)" :key="c.column_id" :label="c.name" :value="c.column_id" /></el-select>
-          <p>更新资料时按识别字段寻找同一记录，再核对原值。记录缺失、不唯一或原值变化时停止，保留旧人工结果；重新保存表示已核对当前输入。</p>
-        </template>
-        <el-divider>输出结果表</el-divider>
-        <p>每个输出可保留不同字段并独立去重。留空字段选择表示保留全部字段；先试跑可获得新增字段。</p>
-        <div v-for="(output, index) in outputDefinitions" :key="output.key" class="step-card">
-          <el-input v-model="output.name" placeholder="结果表名称" maxlength="100" />
-          <el-select v-model="output.columns" multiple clearable placeholder="保留字段（默认全部）">
-            <el-option v-for="column in outputColumns" :key="column.column_id" :label="column.name" :value="column.column_id" />
-          </el-select>
-          <el-checkbox v-model="output.deduplicate">按输出字段去重</el-checkbox>
-          <el-button :disabled="outputDefinitions.length === 1" @click="outputDefinitions.splice(index, 1)">移除此输出</el-button>
-        </div>
-        <el-button :disabled="outputDefinitions.length >= 8" @click="outputDefinitions.push({ key: newKey(), name: '结果表' + (outputDefinitions.length + 1), columns: [], deduplicate: false })">添加输出表</el-button>
-      </el-form>
-      <el-alert v-if="processingError" :title="processingError" type="error" :closable="false" />
-      <template v-if="processingPreview">
-        <el-button v-for="output in processingPreview.outputs || []" :key="output.key" @click="processingPreview = { ...processingPreview, ...output }">{{ output.name }} · {{ output.row_count }} 行</el-button>
-        <p>试跑使用前 {{ processingPreview.sample_size || 50 }} 行输入，原表共 {{ processingPreview.input_total ?? '—' }} 行；样本结果 {{ processingPreview.row_count }} 行（显示前 50 行）。多表加工的第二张表也仅取前 50 行，正式结果以完整输入为准。</p>
-        <el-table :data="processingPreview.rows" max-height="300"><el-table-column v-for="c in processingPreview.columns" :key="c.column_id" :label="c.name" min-width="120"><template #default="{ row }">{{ displayCell(row.data[c.column_id]) }}</template></el-table-column></el-table>
-      </template>
-      <div v-if="workspace?.status === 'active'" class="config-actions"><el-button :loading="processingBusy" @click="saveStepOnly">保存步骤配置</el-button><el-button :loading="processingBusy" @click="processSelected(true)">试跑预览</el-button><el-button type="primary" :loading="processingBusy" @click="processSelected(false)">执行并保存结果</el-button></div>
-    </section></Teleport>
+
     <el-dialog v-model="sourceVisible" title="接入输入资料" width="760px" :close-on-click-modal="false" @closed="resetImport">
       <div class="source-choices">
         <button
@@ -477,9 +465,15 @@
 <script setup lang="ts">
 import { computed, markRaw, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { VueFlow, Handle, Position } from '@vue-flow/core'
+import { Background } from '@vue-flow/background'
+import { Controls } from '@vue-flow/controls'
+import '@vue-flow/core/dist/style.css'
+import '@vue-flow/core/dist/theme-default.css'
+import '@vue-flow/controls/dist/style.css'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { UploadRequestOptions } from 'element-plus'
-import { ArrowLeft, Delete, Document, Files, FolderOpened, Grid, Link, Plus, Refresh, UploadFilled } from '@element-plus/icons-vue'
+import { ArrowLeft, Delete, Files, FolderOpened, Grid, Link, Plus, Refresh, UploadFilled } from '@element-plus/icons-vue'
 import { apiErrorDetail } from '@/api/proxyClient'
 import { rerunWorkspaceChain } from '@/api/workspaces'
 import { inspectWorkspaceTable, getWorkspaceLineage, reviewWorkspaceIssue, type WorkspaceIssue, type WorkspaceIssueReport, type WorkspaceLineage } from '@/api/workspaces'
@@ -544,7 +538,8 @@ async function correctIssue(issue: WorkspaceIssue) {
   const row = rowResult.value.items.find(r => r.source_row === issue.source_row)
   if (row) await correctRow(row, issue.column_id)
 }
-const viewMode = ref<'flow' | 'content'>('flow'), configMounted = ref(false)
+const viewMode = ref<'flow' | 'content'>('flow')
+const inspectorVisible = ref(true), previewVisible = ref(false)
 const processingInput = ref<WorkspaceInputTable>(), processingInputRows = ref<WorkspaceInputRow[]>([])
 const cellVisible = ref(false), cellText = ref('')
 let configRequest = 0
@@ -611,6 +606,20 @@ function stepOutputs(step: WorkspaceStep) {
   return step.latest_outputs ? Object.entries(step.latest_outputs).map(([key, o]) => ({ key, ...o }))
     : step.latest_table_id ? [{ key: 'main', name: '结果表', table_id: step.latest_table_id }] : []
 }
+const workspaceNodes = computed(() => {
+  const depths = new Map<string, number>()
+  const nodes: any[] = inputTables.value.map((table, i) => ({ id: `input-${table.table_id}`, type: 'workspace', position: { x: 40, y: 40 + i * 210 }, data: { title: table.title, status: '输入来源', active: selectedId.value === table.table_id && !processingVisible.value, select: () => selectTable(table.table_id), outputs: [{ id: table.table_id, name: table.sheet_name || '输入表', count: table.row_count }] } }))
+  steps.value.forEach((step, i) => {
+    const depth = step.parent_step_id ? (depths.get(step.parent_step_id) ?? 0) + 1 : 1
+    depths.set(step.step_id, depth)
+    nodes.push({ id: `step-${step.step_id}`, type: 'workspace', position: { x: 40 + depth * 340, y: 40 + i * 210 }, data: { isStep: true, title: step.title, status: stepStateLabels[step.state], input: inputLabel(step), active: editingStep.value?.step_id === step.step_id && processingVisible.value, select: () => editStep(step), outputs: stepOutputs(step).map(o => ({ id: o.table_id, name: o.name, count: tables.value.find(t => t.table_id === o.table_id)?.row_count ?? '' })) } })
+  })
+  return nodes
+})
+const workspaceEdges = computed(() => steps.value.flatMap(step => {
+  const source = step.parent_step_id ? `step-${step.parent_step_id}` : step.input_table_id ? `input-${step.input_table_id}` : ''
+  return source && workspaceNodes.value.some(node => node.id === source) ? [{ id: `edge-${step.step_id}`, source, target: `step-${step.step_id}`, type: 'smoothstep' }] : []
+}))
 function configuredOutputs(id: string) {
   return steps.value.find(s => s.step_id === id)?.config.outputs || [{ key: 'main', name: '结果表' }]
 }
@@ -689,7 +698,7 @@ async function editStep(step: WorkspaceStep, showResult = true) {
   const expectedSelection = selectedId.value
   if (!await changeProcessingInput(input)) return
   if (selectedId.value !== expectedSelection) return
-  processingVisible.value = true; processingError.value = ''; processingPreview.value = null; editingStep.value = step
+  inspectorVisible.value = true; processingVisible.value = true; processingError.value = ''; processingPreview.value = null; editingStep.value = step
   outputColumns.value = processingInput.value?.schema_json || []
   processingTitle.value = step.title; processingOperator.value = step.operator
   outputDefinitions.value = JSON.parse(JSON.stringify(step.config.outputs || [{ key: 'main', name: '结果表', columns: [], deduplicate: false }]))
@@ -791,16 +800,6 @@ type Processing = { parent_table_id: string; operator: string; config: { columns
 function processingOf(table: WorkspaceInputTable): Processing | undefined { return table.source_ref?.processing as Processing | undefined }
 const inputTables = computed(() => tables.value.filter(t => !processingOf(t)))
 const processedTables = computed(() => tables.value.filter(t => processingOf(t)))
-const lineage = computed(() => {
-  const chain: WorkspaceInputTable[] = [], seen = new Set<string>()
-  let item = selectedTable.value
-  while (item && !seen.has(item.table_id)) {
-    chain.unshift(item); seen.add(item.table_id)
-    const parent = processingOf(item)?.parent_table_id
-    item = tables.value.find(t => t.table_id === parent)
-  }
-  return chain
-})
 async function loadResultPage() {
   const id = selectedId.value
   try {
@@ -1059,13 +1058,50 @@ function warningText(warnings: string[]): string {
   return warnings.map(code => labels[code] ?? code).join('；')
 }
 
-onMounted(() => { configMounted.value = true; void loadWorkspace() })
+onMounted(() => { void loadWorkspace() })
 onMounted(() => { void pollExecutions() })
 onUnmounted(() => { executionDisposed = true; if (executionTimer) clearTimeout(executionTimer) })
 </script>
 
 <style scoped>
-.workspace-grid { grid-template-columns: 190px minmax(0, 1fr) 370px !important; }
+.flow-area { min-width:0; }
+.flow-toolbar { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 16px; color:var(--kb-text-tertiary); font-size:12px; }
+.workspace-flow { height: min(65vh, 650px); min-height:420px; background:var(--kb-bg-page); }
+.workspace-node { width:230px; border:1px solid var(--kb-border); border-radius:10px; background:var(--kb-bg-card); box-shadow:0 4px 16px rgba(15,23,42,.08); cursor:pointer; overflow:visible; }
+.workspace-node.active { border-color:var(--kb-accent); }
+.workspace-node-head { padding:14px; }
+.workspace-node-head b, .workspace-node-head small { display:block; overflow-wrap:anywhere; }
+.workspace-node-head small { margin-top:5px; color:var(--kb-text-tertiary); }
+.workspace-node-input { padding:8px 14px; color:var(--kb-text-tertiary); border-top:1px solid var(--kb-border); font-size:11px; }
+.workspace-node-output { display:flex; justify-content:space-between; width:100%; padding:10px 14px; border:0; border-top:1px solid var(--kb-border); background:transparent; color:var(--kb-accent); text-align:left; cursor:pointer; }
+
+.workspace-grid { grid-template-columns: 170px minmax(0, 1fr) 320px !important; }
+.workspace-grid.inspector-hidden { grid-template-columns: 170px minmax(0, 1fr) !important; }
+.preview-toggle { width: 100%; padding: 9px 16px; border: 0; color: var(--kb-accent); background: var(--kb-bg-card); text-align: left; cursor: pointer; }
+.workflow-overview { overflow: auto; max-height: 38vh; }
+.flow-cards { flex-wrap: nowrap !important; width: max-content; min-width: 100%; }
+.flow-card { flex: 0 0 190px; }
+.canvas { min-height: 42vh !important; max-height: 65vh; overflow: auto; }
+.canvas .source-node { min-width: 280px; }
+.inspector { max-height: 70vh; overflow: auto; }
+/* 节点配置面板 */
+.inspector { background: #fff; }
+.inline-step-config { padding: 22px 20px 12px !important; font-family: "Microsoft YaHei", "PingFang SC", sans-serif; color: #24334b; }
+.step-actions { padding-bottom: 18px !important; margin-bottom: 22px !important; }
+.step-eyebrow { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px; color:#8391a6; font-size:12px; font-weight:500; }
+.step-status { color:#27836e; background:#eaf7f2; border-radius:12px; padding:3px 9px; font-size:11px; }
+.step-actions h3 { margin:0 0 15px !important; font-size:16px !important; line-height:1.45; font-weight:600; letter-spacing:.1px; }
+.step-actions :deep(.el-button) { border-radius:6px; }
+.step-actions > .el-button { margin:8px 0 0; padding-left:0; color:#3d78d8; }
+.inline-step-config :deep(.el-form-item) { margin-bottom:18px; }
+.inline-step-config :deep(.el-form-item__label) { padding:0 0 7px; line-height:1.4; color:#53647d; font-size:12px; font-weight:600; }
+.inline-step-config :deep(.el-input__wrapper), .inline-step-config :deep(.el-select__wrapper) { min-height:36px; border-radius:6px; }
+.filter-group { display:grid; gap:9px; margin:4px 0 20px; padding:14px; border:1px solid #e5ebf3; border-radius:8px; background:#f8fafc; }
+.filter-heading { color:#40516b; font-size:12px; font-weight:600; }
+.filter-heading small { display:block; margin-top:4px; color:#98a4b6; font-size:11px; font-weight:400; }
+.config-actions { gap:8px !important; padding:14px 0 4px !important; border-top:1px solid #e9eef4; }
+.config-actions :deep(.el-button) { margin:0; }
+.config-actions :deep(.el-button--primary) { width:100%; }
 .content-mode .canvas-top { display: none; }
 .inline-step-config { padding: 16px; max-height: calc(100vh - 180px); overflow: auto; }
 .inline-step-config .el-select { width: 100%; }
@@ -1078,6 +1114,13 @@ onUnmounted(() => { executionDisposed = true; if (executionTimer) clearTimeout(e
 .step-select { border: 0; background: transparent; color: var(--kb-accent); cursor: pointer; text-align: left; }
 .full-cell { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 65vh; overflow: auto; line-height: 1.8; }
 @media(max-width: 1100px) { .workspace-grid { grid-template-columns: 150px minmax(0,1fr) !important; } }
+.step-list-item { display:flex; width:100%; align-items:center; justify-content:space-between; gap:6px; padding:9px 8px; border:0; border-radius:6px; background:transparent; color:var(--kb-text-primary); text-align:left; cursor:pointer; }
+.step-list-item:hover, .step-list-item.selected { background:var(--kb-accent-soft); color:var(--kb-accent); }
+.step-list-item span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.step-list-item small { flex:none; color:var(--kb-text-tertiary); font-size:10px; }
+.step-actions { padding-bottom:14px; margin-bottom:14px; border-bottom:1px solid var(--kb-border); }
+.step-actions h3 { margin:0 0 5px; font-size:14px; overflow-wrap:anywhere; }
+.step-actions > span { display:block; margin-bottom:10px; color:var(--kb-text-tertiary); font-size:11px; }
 .step-card { margin: 10px 0; padding: 8px; border: 1px solid var(--kb-border); border-radius: 6px; }
 .step-card b,.step-card small { display: block; margin-bottom: 7px; }
 .step-card small { color: var(--kb-text-secondary); }
