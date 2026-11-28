@@ -166,7 +166,7 @@ const props = defineProps<{
   expectedUpdatedAt?: string
 }>()
 
-const emit = defineEmits<{ changed: [] }>()
+const emit = defineEmits<{ changed: []; 'state-changed': [state: string] }>()
 
 const api = useArtifactsApi()
 const kbApi = useKbApi()
@@ -192,6 +192,7 @@ const confirming = ref(false)
 const cancelling = ref(false)
 
 const state = computed(() => String(status.value?.state ?? ''))
+watch(state, value => emit('state-changed', value))
 const isTerminal = computed(() => TERMINAL.has(state.value))
 const anyDirty = computed(() => sources.value.some(s => s.dirty === true))
 const activeStep = computed(() => {

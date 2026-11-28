@@ -40,6 +40,7 @@ from knowledge_mining.mining.kb.routes.artifacts import (
 )
 from knowledge_mining.mining.kb.services.artifact_service import ArtifactError
 from knowledge_mining.mining.kb.services.wiki_compile_service import MAX_UNITS
+from knowledge_mining.mining.kb.wiki_schema import WikiKey, WikiSchema
 
 router = APIRouter(prefix="/api/artifacts", tags=["wiki-artifacts"])
 
@@ -54,8 +55,7 @@ class WikiPagePut(BaseModel):
     path 键不同 = 改名流（63号 §3.1：改名=新页+旧页删，服务不自动迁移）。
     """
     title: str = Field(min_length=1, max_length=200)
-    page_type: Literal["topic", "contradiction", "open_question", "glossary"] \
-        = "topic"
+    page_type: WikiKey = "topic"
     frontmatter: dict[str, Any] = Field(default_factory=dict)
     body_md: str = ""
     page_key: str | None = Field(default=None, min_length=1, max_length=200)
@@ -67,6 +67,11 @@ class WikiPagePut(BaseModel):
 
 class WikiPageDeleteReq(BaseModel):
     expected_updated_at: str | None = None
+
+
+class WikiSchemaPut(BaseModel):
+    schema_json: WikiSchema
+    expected_updated_at: str = Field(min_length=1)
 
 
 class WikiSourcePut(BaseModel):
@@ -162,6 +167,7 @@ _WIKI_HTTP_STATUS: dict[str, int] = {
     "invalid_compile_state": 409,
     "invalid_page_key": 422,
     "invalid_page_type": 422,
+    "invalid_wiki_schema": 422,
     "invalid_frontmatter": 422,
     "invalid_title": 422,
     "invalid_scope": 422,
@@ -238,6 +244,36 @@ def _decode_hex(page_key_hex: str) -> str:
 
 
 # --------------------------------------------------------------- endpoints
+
+@router.get("/{artifact_id}/wiki/schema")
+async def get_schema(
+    artifact_id: str,
+    draft: bool = Query(default=False),
+    revision: int | None = Query(default=None, ge=1),
+    user: dict[str, Any] = Depends(current_user),
+    svc: Any = Depends(get_wiki_service),
+):
+    try:
+        return await svc.schema(user, artifact_id, draft=draft, revision=revision)
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.put("/{artifact_id}/wiki/schema")
+async def put_schema(
+    artifact_id: str,
+    body: WikiSchemaPut,
+    user: dict[str, Any] = Depends(current_user),
+    svc: Any = Depends(get_wiki_service),
+):
+    try:
+        return await svc.save_schema(
+            user, artifact_id, body.schema_json,
+            expected_updated_at=body.expected_updated_at,
+        )
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
 
 @router.get("/{artifact_id}/wiki/toc")
 async def get_toc(

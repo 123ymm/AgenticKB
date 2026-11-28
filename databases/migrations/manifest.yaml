@@ -63,3 +63,7 @@ migrations:
     path: core/20261116_012_kb_workspaces.sql
     mode: online_expand
     checksum: 23b850288210072dd2ef21a78d95050a1e6e465d742d4f415e7602d00521be89
+  - id: core/20261128_013_kb_wiki_draft_schemas
+    path: core/20261128_013_kb_wiki_draft_schemas.sql
+    mode: online_expand
+    checksum: 77eb47f6b19ae1e84b5cc0858578b4c185159fb77a80f53aec1bfea2178f3405

@@ -100,6 +100,34 @@ async def _token(env) -> str:
 
 # ------------------------------------------------------------ 页面 CRUD
 
+async def test_schema_registers_and_reuses_custom_page_type(env):
+    url = f"/api/artifacts/{WID}/wiki/schema"
+    response = await env.client.get(url, params={"draft": True})
+    assert response.status_code == 200
+    draft = response.json()
+    schema = draft["schema"]
+    schema["page_types"].append({"key": "faq", "name": "故障问答", "blocks": [
+        {"key": "question", "name": "问题", "required": True},
+    ]})
+    payload = {"schema_json": schema, "expected_updated_at": draft["updated_at"]}
+    response = await env.client.put(url, json=payload)
+    assert response.status_code == 200
+    for title in ("问答一", "问答二"):
+        response = await env.client.put(
+            f"/api/artifacts/{WID}/wiki/page/{_hex(title)}",
+            json={"title": title, "page_type": "faq", "body_md": "# " + title},
+        )
+        assert response.status_code == 200
+        assert response.json()["page_type"] == "faq"
+    response = await env.client.get(url, params={"draft": True})
+    assert response.json()["schema"]["page_types"][-1]["key"] == "faq"
+    response = await env.client.put(url, json=payload)
+    assert response.status_code == 409
+    env.holder["user"] = _user("u-viewer")
+    response = await env.client.get(url, params={"draft": True})
+    assert response.status_code == 403
+
+
 async def test_page_crud_roundtrip_hex_chinese(env):
     """PUT 新建（page_key 缺省后端归一）→ GET hex 往返中文键 → PUT 更新 →
     DELETE → 404。"""
@@ -249,9 +277,14 @@ async def test_put_validation_422_loc(env):
 
     r = await env.client.put(
         f"/api/artifacts/{WID}/wiki/page/{_hex('x')}",
-        json={"title": "t", "page_type": "dashboard"})
+        json={"title": "t", "page_type": "Bad type"})
     assert r.status_code == 422
     assert r.json()["detail"][0]["loc"] == ["body", "page_type"]
+
+    r = await env.client.put(
+        f"/api/artifacts/{WID}/wiki/page/{_hex('x')}",
+        json={"title": "t", "page_type": "unregistered"})
+    assert r.status_code == 422 and "invalid_page_type" in r.text
 
     r = await env.client.put(
         f"/api/artifacts/{WID}/wiki/page/zz-not-hex",

@@ -189,6 +189,11 @@ def _map_error(exc: ArtifactError) -> HTTPException:
         return HTTPException(409, {"code": "stale_artifact",
                                    "message": "制品已被他人修改，请刷新后重试"})
     if isinstance(exc, InvalidOperation):
+        if str(exc) == "compile_in_progress":
+            return HTTPException(409, {
+                "code": "compile_in_progress",
+                "message": "请先结束本轮 Wiki 编译",
+            })
         if str(exc) == "artifact_not_deprecated":
             return HTTPException(409, {
                 "code": "artifact_not_deprecated",
@@ -202,7 +207,7 @@ def _map_error(exc: ArtifactError) -> HTTPException:
             detail = str(exc).split(":", 1)[1] if ":" in str(exc) else ""
             return HTTPException(409, {
                 "code": "publish_validation_failed",
-                "message": "发布校验未通过（机器页来源账/引用悬空）：" + detail,
+                "message": "Wiki 发布校验未通过：" + detail,
             })
         if str(exc) == "wiki_no_pages":
             # 63号批次2 wiki 发布门禁（rev0 零页）：状态冲突族，与

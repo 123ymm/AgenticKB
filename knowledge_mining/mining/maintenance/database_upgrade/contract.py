@@ -16,7 +16,7 @@ CURRENT_SCHEMA_VERSION = "2026.09.user-lifecycle-retrieval-v1"
 # 2026-11-10 合并 fzl194/master：整库导出与 wiki 两条分支各自用掉 010——
 # 迁移 id 含日期+表名全局唯一（双 010 保留，ledger 按整串 id 记账），合并后刷新。
 # 67号工作台 MVP：加 012（kb_workspace_* 七表）后刷新。
-CURRENT_SCHEMA_CHECKSUM = "042f05aeed937b9251f427a63932597a374f7fda75bdcc479cc4f27c4e8de34f"
+CURRENT_SCHEMA_CHECKSUM = "22682aaa63725d0104dbad70472ad4dd9f34199463b0c3a017152f8cca1e9f42"
 SCHEMA_MARKER_ID = f"schema/{CURRENT_SCHEMA_VERSION}"
 MIGRATION_LEDGER_TABLE = "cmkb_schema_migrations"
 LEGACY_COMPAT_TABLES: tuple[str, ...] = ("mcp_open_kbs", "mcp_access")
@@ -95,6 +95,7 @@ FORMAL_TABLES: frozenset[str] = frozenset({
     "kb_wiki_page_units",
     # wiki 目录草稿（66号批次1，迁移 011）：设计态 toc，发布时冻结进 revisions
     "kb_wiki_tocs",
+    "kb_wiki_draft_schemas",
     # 知识制品工作台（67号 MVP，迁移 012）：登记/成员/来源/运行/输出/绑定/导出
     "kb_workspaces",
     "kb_workspace_members",
@@ -134,6 +135,7 @@ PREVIOUS_RELEASE_TABLES: frozenset[str] = frozenset(
             "kb_wiki_page_links",
             "kb_wiki_page_units",
             "kb_wiki_tocs",
+            "kb_wiki_draft_schemas",
             # 67号工作台七表（迁移 012）本版新增，源库必然缺席，一并从上一版基线扣除
             "kb_workspaces",
             "kb_workspace_members",
@@ -178,5 +180,5 @@ RETIRED_TABLES: tuple[str, ...] = (
 if len(RETIRED_TABLES) != len(set(RETIRED_TABLES)):  # pragma: no cover - import guard
     raise RuntimeError("RETIRED_TABLES contains duplicates")
 
-if EXPECTED_FORMAL_TABLES != 73:  # pragma: no cover - import guard
-    raise RuntimeError("FORMAL_TABLES must contain exactly 73 names")
+if EXPECTED_FORMAL_TABLES != 74:  # pragma: no cover - import guard
+    raise RuntimeError("FORMAL_TABLES must contain exactly 74 names")

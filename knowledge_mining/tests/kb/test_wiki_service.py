@@ -22,6 +22,7 @@ from knowledge_mining.mining.kb.db_wiki import (
     chunk_page_for_units,
 )
 from knowledge_mining.mining.infra.llm_task_client import LlmTaskError
+from knowledge_mining.mining.kb.wiki_schema import legacy_wiki_schema, wiki_page_types
 from knowledge_mining.mining.kb.services.artifact_service import (
     ArtifactForbidden,
     ArtifactService,
@@ -79,6 +80,7 @@ class FakeWikiDB:
         self.revisions: dict[str, dict[int, dict]] = {}
         # aid -> 目录草稿行（artifact_id/toc/updated_at/updated_by）
         self.draft_tocs: dict[str, dict] = {}
+        self.schemas: dict[str, dict] = {}
 
     def _touch(self, artifact_id: str) -> None:
         self.artifacts[artifact_id]["updated_at"] = _fake_now()
@@ -93,6 +95,21 @@ class FakeWikiDB:
             raise WikiError("stale_artifact")
 
     # ---- 页面 CRUD -------------------------------------------------------
+
+    async def get_schema(self, artifact_id: str, *, draft=False, revision=None) -> dict:
+        return {
+            "schema": self.schemas.get(artifact_id) or legacy_wiki_schema(),
+            "updated_at": self.artifacts[artifact_id]["updated_at"],
+            "editable": draft and revision is None,
+            "revision": revision or 0,
+        }
+
+    async def save_schema(self, artifact_id: str, schema: dict, *, expected_updated_at, updated_by) -> dict:
+        self._assert_expected(artifact_id, expected_updated_at)
+        await self.ensure_draft(artifact_id)
+        self.schemas[artifact_id] = schema
+        self._touch(artifact_id)
+        return await self.get_schema(artifact_id, draft=True)
 
     async def count_pages(self, artifact_id: str, revision: int = 0) -> int:
         return len(self.pages.get(artifact_id, {}).get(revision, {}))
@@ -125,6 +142,9 @@ class FakeWikiDB:
         updated_by: str = "", expected_updated_at=None,
     ) -> dict:
         self._assert_expected(artifact_id, expected_updated_at)
+        schema = (await self.get_schema(artifact_id, draft=True))["schema"]
+        if page_type not in wiki_page_types(schema):
+            raise WikiError("invalid_page_type")
         row = {
             "page_key": page_key, "title": title, "page_type": page_type,
             "frontmatter": dict(frontmatter or {}), "body_md": body_md,

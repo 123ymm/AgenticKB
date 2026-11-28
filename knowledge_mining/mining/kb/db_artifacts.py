@@ -233,6 +233,10 @@ class ArtifactDB:
         async with self._pool.connection() as conn:
             async with conn.transaction():
                 await conn.execute(
+                    "SELECT artifact_id FROM kb_artifacts WHERE artifact_id = %s FOR UPDATE",
+                    (artifact_id,),
+                )
+                await conn.execute(
                     "DELETE FROM kb_table_rows WHERE artifact_id = %s",
                     (artifact_id,),
                 )
@@ -260,6 +264,10 @@ class ArtifactDB:
                 # 管线；对非 wiki 制品为空删零副作用）。
                 await conn.execute(
                     "DELETE FROM kb_wiki_tocs WHERE artifact_id = %s",
+                    (artifact_id,),
+                )
+                await conn.execute(
+                    "DELETE FROM kb_wiki_draft_schemas WHERE artifact_id = %s",
                     (artifact_id,),
                 )
                 await conn.execute(

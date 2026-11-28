@@ -6,6 +6,7 @@ const state = vi.hoisted(() => ({
   api: {
     listWikiPages: vi.fn(),
     getWikiPage: vi.fn(),
+    getWikiSchema: vi.fn(),
     listWikiLinks: vi.fn(),
     searchWiki: vi.fn(),
     getWikiToc: vi.fn(),
@@ -58,6 +59,9 @@ interface ReaderVm {
   startEditBody: () => void
   saveBody: () => Promise<void>
   startNewPage: () => void
+  saveProps: () => Promise<void>
+  propsForm: { title: string; pageType: string }
+  pageTypeOptions: { value: string; label: string }[]
   removePage: (meta: WikiPageMeta) => Promise<void>
   onDragStart: (key: string) => void
   moveDraggedTo: (sectionIndex: number, insertAt: number) => void
@@ -120,6 +124,7 @@ function mountReader(canWrite = false): VueWrapper {
 beforeEach(() => {
   // D03.1 信封形态：{revision, pages}（清单只消费 pages）
   state.api.listWikiPages.mockReset().mockResolvedValue({ revision: 3, pages: metaPages })
+  state.api.getWikiSchema.mockReset().mockResolvedValue(null)
   state.api.getWikiPage.mockReset().mockImplementation(
     (_id: string, key: string) => Promise.resolve(key === 'home' ? homePage : glossaryPage))
   // D03.1 信封形态：{revision, links}（侧栏只消费 links）
@@ -149,6 +154,27 @@ beforeEach(() => {
 })
 
 describe('WikiReaderPanel', () => {
+  it('loads custom types from the page revision and sends the chosen key when creating a page', async () => {
+    state.api.getWikiSchema.mockResolvedValue({
+      revision: 3, schema: {
+        schema_format_version: 1,
+        page_types: [{ key: 'topic', name: '主题页' }, { key: 'faq', name: '故障问答' }],
+      },
+    })
+    const wrapper = mountReader(true)
+    await flushPromises()
+    const vm = wrapper.vm as unknown as ReaderVm
+    expect(vm.pageTypeOptions).toContainEqual({ value: 'faq', label: '故障问答' })
+    vm.startNewPage()
+    vm.propsForm.title = '电源告警'
+    vm.propsForm.pageType = 'faq'
+    await vm.saveProps()
+    expect(state.api.upsertWikiPage).toHaveBeenCalledWith('art-1', '电源告警', expect.objectContaining({
+      page_type: 'faq',
+      title: '电源告警',
+    }))
+  })
+
   it('目录按 ordinal 排序、自动加载第一页并渲染正文（运行态 draft=false）', async () => {
     const wrapper = mountReader()
     await flushPromises()

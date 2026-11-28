@@ -42,7 +42,7 @@ public class ServingRuntimeSchemaInitializer implements DomainSchemaEnsurer {
     // 迁移 id 含日期+表名全局唯一（双 010 保留，ledger 按整串 id 记账），合并后刷新。
     // 67号工作台 MVP：加 012（kb_workspace_* 七表）后刷新。
     private static final String EXPECTED_SCHEMA_CHECKSUM =
-            "042f05aeed937b9251f427a63932597a374f7fda75bdcc479cc4f27c4e8de34f";
+            "22682aaa63725d0104dbad70472ad4dd9f34199463b0c3a017152f8cca1e9f42";
     private static final String EXPECTED_SCHEMA_MARKER =
             "schema/" + EXPECTED_SCHEMA_VERSION;
 

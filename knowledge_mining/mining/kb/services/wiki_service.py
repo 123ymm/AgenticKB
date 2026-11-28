@@ -34,6 +34,7 @@ from knowledge_mining.mining.kb.db_wiki import (
 # 直连先例——单向下依赖：db_wiki_toc → db_wiki，与本模块无环）。
 from knowledge_mining.mining.kb.db_wiki_toc import validate_toc
 from knowledge_mining.mining.kb.wiki_source_cursor import decode_cursor, encode_cursor
+from knowledge_mining.mining.kb.wiki_schema import WikiSchema, validate_wiki_schema
 # 批次3决策7：发布前确定性校验。直连 wiki_compile_pages（校验函数权威定义
 # 处——经 wiki_compile_service 转出多一层间接，审查 Minor；单向下依赖无环）。
 from knowledge_mining.mining.kb.services.wiki_compile_pages import (
@@ -55,9 +56,6 @@ from knowledge_mining.mining.kb.services.artifact_service import (
 from knowledge_mining.mining.infra.llm_task_client import LlmTaskClient, LlmTaskError
 
 logger = logging.getLogger(__name__)
-
-#: 页面类型全集（63号 §4.3）。
-PAGE_TYPES = ("topic", "contradiction", "open_question", "glossary")
 
 #: serving ref 协议前缀（同 Java ArtifactWikiSearchService.REF_PREFIX="art_"
 #: / routes/artifacts._REF_PREFIX，各自定义不 import——routes 反向 import 即环）。
@@ -466,6 +464,28 @@ class WikiService:
             return await self._design_revision(user, artifact_id, revision)
         return await self._runtime_revision(user, artifact_id)
 
+    async def schema(
+        self, user: dict[str, Any], artifact_id: str, *,
+        draft: bool = False, revision: int | None = None,
+    ) -> dict[str, Any]:
+        roles = ROLE_DESIGN if draft or revision is not None else ROLE_RUNTIME_READ
+        await self._artifacts._assert_role(user, artifact_id, *roles)
+        return await self._wdb.get_schema(artifact_id, draft=draft, revision=revision)
+
+    async def save_schema(
+        self, user: dict[str, Any], artifact_id: str, schema: WikiSchema, *,
+        expected_updated_at: str,
+    ) -> dict[str, Any]:
+        await self._artifacts._assert_role(user, artifact_id, *ROLE_DESIGN)
+        try:
+            normalized = validate_wiki_schema(schema)
+        except ValueError as exc:
+            raise WikiError(f"invalid_wiki_schema:{exc}") from None
+        return await self._wdb.save_schema(
+            artifact_id, normalized, updated_by=str(user["id"]),
+            expected_updated_at=_expected_dt(expected_updated_at),
+        )
+
     # ------------------------------------------------------ 页面写
 
     async def upsert_page(
@@ -490,7 +510,7 @@ class WikiService:
         await self._design_session(user, artifact_id, expected_updated_at)
         if not isinstance(title, str) or not title.strip():
             raise WikiError("invalid_title")
-        if page_type not in PAGE_TYPES:
+        if not isinstance(page_type, str) or not page_type:
             raise WikiError("invalid_page_type")
         if frontmatter is None:
             frontmatter = {}

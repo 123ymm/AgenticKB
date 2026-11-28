@@ -277,7 +277,7 @@
         </el-form-item>
         <el-form-item label="页面类型">
           <el-select v-model="propsForm.pageType" data-test="wiki-page-type">
-            <el-option v-for="t in PAGE_TYPES" :key="t.value" :value="t.value" :label="t.label" />
+            <el-option v-for="t in pageTypeOptions" :key="t.value" :value="t.value" :label="t.label" />
           </el-select>
         </el-form-item>
         <el-form-item v-if="propsIsNew" label="page_key（可选）">
@@ -377,18 +377,25 @@ import type {
   WikiPage,
   WikiPageMeta,
   WikiPageType,
+  WikiPageTypeDefinition,
   WikiSearchHit,
   WikiTocSnapshotResolved,
   WikiUnitSource,
 } from '@/types/artifacts'
 
-/** 四页型徽标表（63号 §4.3）。 */
-const PAGE_TYPES = [
+/** Built-in labels for a reader connected to a server without the schema endpoint. */
+const BUILTIN_PAGE_TYPES = [
   { value: 'topic', label: '主题', tag: 'primary' },
   { value: 'glossary', label: '术语', tag: 'success' },
   { value: 'contradiction', label: '矛盾', tag: 'danger' },
   { value: 'open_question', label: '开放问题', tag: 'warning' },
 ] as const
+
+const pageTypeDefinitions = ref<WikiPageTypeDefinition[] | null>(null)
+const pageTypeOptions = computed(() => pageTypeDefinitions.value?.map(definition => ({
+  value: definition.key,
+  label: definition.name,
+})) ?? BUILTIN_PAGE_TYPES)
 
 /** 专页必填 frontmatter 键（63号 §4.3，与后端 _validate_frontmatter 同表）。 */
 const REQUIRED_FM: Partial<Record<WikiPageType, string[]>> = {
@@ -549,7 +556,11 @@ const parsedFrontmatter = computed<Record<string, unknown> | null>(() => {
 })
 
 const frontmatterValid = computed(() => parsedFrontmatter.value !== null)
-const requiredKeys = computed(() => REQUIRED_FM[propsForm.value.pageType] ?? [])
+const requiredKeys = computed(() => {
+  const key = propsForm.value.pageType
+  const fields = pageTypeDefinitions.value?.find(definition => definition.key === key)?.metadata_fields
+  return fields?.filter(field => field.required).map(field => field.key) ?? REQUIRED_FM[key] ?? []
+})
 
 // ── 近邻图 option（紧凑变体：标题标签卡+类型描边；色值与图谱面板同源） ──
 
@@ -662,12 +673,18 @@ async function loadPages(): Promise<void> {
   loadFailedText.value = ''
   try {
     const draft = editable.value
-    const [envelope, linksEnv] = await Promise.all([
+    const artifactId = props.artifactId
+    const [envelope, linksEnv, schema] = await Promise.all([
       api.listWikiPages(props.artifactId, { draft }),
       api.listWikiLinks(props.artifactId, { draft }),
+      (async () => {
+        try { return await api.getWikiSchema(artifactId, { draft }) } catch { return null }
+      })(),
     ])
+    if (artifactId !== props.artifactId) return
     pages.value = envelope.pages
     allLinks.value = linksEnv.links
+    pageTypeDefinitions.value = schema && schema.revision === envelope.revision ? schema.schema.page_types : null
     await loadToc()
     const keepKey = selectedKey.value &&
       pages.value.some(p => p.page_key === selectedKey.value)
@@ -1139,7 +1156,7 @@ function toProvenanceViews(provenance: unknown): ProvenanceView[] {
 }
 
 function pageTypeMeta(pageType: WikiPageType | string) {
-  return PAGE_TYPES.find(t => t.value === pageType)
+  return pageTypeOptions.value.find(t => t.value === pageType)
 }
 
 /** 切片 ID 短显（长 UUID 截断；title 悬浮全文，点击仍传全 ID）。 */

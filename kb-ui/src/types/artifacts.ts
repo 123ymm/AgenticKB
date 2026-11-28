@@ -216,7 +216,54 @@ export interface ImportReport {
 // ── Wiki 制品（63号 §2 对象层 / §4.3 页型）──
 
 /** 页面类型全集（63号 §4.3，与后端 PAGE_TYPES 对齐）。 */
-export type WikiPageType = 'topic' | 'glossary' | 'contradiction' | 'open_question'
+export type WikiPageType = string
+
+export interface WikiBlockDefinition {
+  key: string
+  name: string
+  kind?: 'section' | 'blockquote'
+  required?: boolean
+  instruction?: string
+  example?: string
+  rules?: {
+    citation_policy?: 'per_item' | null
+    wiki_links?: 'inline' | 'list' | 'explained' | null
+    link_instruction?: string
+  }
+  children?: WikiBlockDefinition[]
+}
+
+export interface WikiPageTypeDefinition {
+  key: WikiPageType
+  name: string
+  description?: string
+  generation_instruction?: string
+  blocks?: WikiBlockDefinition[]
+  metadata_fields?: {
+    key: string
+    name: string
+    type: 'text' | 'number' | 'boolean' | 'enum'
+    required?: boolean
+    description?: string
+    instruction?: string
+    options?: string[]
+  }[]
+}
+
+export interface WikiSchemaDefinition {
+  schema_format_version: 1
+  page_types: WikiPageTypeDefinition[]
+  directory?: { generation_instruction: string }
+  compile_config?: Record<string, unknown>
+}
+
+export interface WikiSchemaEnvelope {
+  schema: WikiSchemaDefinition
+  revision: number
+  updated_at: string | null
+  editable: boolean
+  affected_pages?: { page_key: string; page_type: WikiPageType; title: string; missing_page_type: boolean }[]
+}
 /** 页面来源（63号 §3.2）：machine=编译管线产物；manual=人工编辑。 */
 export type WikiPageOrigin = 'machine' | 'manual'
 

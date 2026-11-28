@@ -118,6 +118,14 @@
             :can-write="canWrite"
             :expected-updated-at="artifact.updated_at"
             @changed="reloadAll"
+            @state-changed="wikiCompileState = $event"
+          />
+          <WikiSchemaPanel
+            v-if="canWrite"
+            :artifact-id="artifactId"
+            :artifact-updated-at="artifact.updated_at"
+            :compile-state="wikiCompileState"
+            @changed="reloadAll"
           />
           <WikiReaderPanel
             :key="`design-${artifactId}-${artifact.updated_at}`"
@@ -329,6 +337,7 @@ import ArtifactVersionsPanel from '@/components/artifacts/ArtifactVersionsPanel.
 import ArtifactPublishDialog from '@/components/artifacts/ArtifactPublishDialog.vue'
 import WikiCompilePanel from '@/components/artifacts/WikiCompilePanel.vue'
 import WikiReaderPanel from '@/components/artifacts/WikiReaderPanel.vue'
+import WikiSchemaPanel from '@/components/artifacts/WikiSchemaPanel.vue'
 import type {
   ArtifactColumn,
   ArtifactDetail,
@@ -376,6 +385,7 @@ const publishVisible = ref(false)
 // ── Q01 wiki 检索状态条 + 投影修复（66号批次5 Task 5.3）──
 
 const wikiStatus = ref<WikiStatus | null>(null)
+const wikiCompileState = ref('')
 const wikiRepairing = ref(false)
 
 const EMPTY_UNITS: WikiUnitsStatus = { total: 0, done: 0, failed: 0, pending: 0 }

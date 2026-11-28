@@ -26,11 +26,15 @@ import re
 import unicodedata
 from typing import Any
 
+from .wiki_schema import legacy_wiki_schema, wiki_page_types
+
 logger = logging.getLogger(__name__)
 
 #: diff 样例截断（counts 恒全量，added/removed/changed 各只回前 N 条；
 #: changed 的 body_md hunks 同口径截前 100 行）。
 _DIFF_SAMPLE_LIMIT = 100
+
+_SCHEMA_LOCKED_STATES = {"preparing", "generating_toc", "awaiting_toc", "writing"}
 
 #: diff changed 元素 body_md 预览长度（old/new_preview 各截前 N 字符——
 #: 长正文不全量进载荷，弹窗用 hunks 看差异、preview 看上下文）。
@@ -380,9 +384,15 @@ class WikiDB:
         update_cell 的锁+touch 同事务模式）。返回完整页行。"""
         async with self._pool.connection() as conn:
             async with conn.transaction():
-                await self._assert_expected_updated_at(
-                    conn, artifact_id, expected_updated_at,
-                )
+                art = await self._lock_wiki_artifact(conn, artifact_id)
+                if expected_updated_at is not None and art["updated_at"] != expected_updated_at:
+                    raise WikiError("stale_artifact")
+                schema, _ = await self._effective_draft_schema(conn, art)
+                if page_type not in wiki_page_types(schema):
+                    raise WikiError("invalid_page_type")
+                await self._checkout_draft(conn, art)
+                if await self._draft_schema_row(conn, artifact_id) is None:
+                    await self._write_schema(conn, artifact_id, schema, updated_by)
                 cur = await conn.execute(
                     """INSERT INTO kb_wiki_pages
                        (artifact_id, revision, page_key, title, page_type,
@@ -740,13 +750,62 @@ class WikiDB:
         None（service 翻 revision_not_found 404）；toc 字段缺失/null 由 service
         回落 flat（旧版快照——目录定版前发布的版本行无 toc，不伪装）。"""
         async with self._pool.connection() as conn:
+            return await self._revision_snapshot(conn, artifact_id, revision)
+
+    async def get_schema(
+        self, artifact_id: str, *, draft: bool = False, revision: int | None = None,
+    ) -> dict[str, Any]:
+        async with self._pool.connection() as conn:
             cur = await conn.execute(
-                """SELECT schema_json FROM kb_artifact_revisions
-                   WHERE artifact_id = %s AND revision = %s""",
-                (artifact_id, int(revision)),
+                "SELECT * FROM kb_artifacts WHERE artifact_id = %s AND kind = 'wiki' FOR SHARE",
+                (artifact_id,),
             )
-            row = await cur.fetchone()
-            return dict(row)["schema_json"] if row else None
+            art = await cur.fetchone()
+            if art is None:
+                raise WikiError("artifact_not_found")
+            current = int(art["current_revision"])
+            if draft and revision is None:
+                schema, token = await self._effective_draft_schema(conn, art)
+                state = await self._compile_state(conn, artifact_id)
+                return {"schema": schema, "updated_at": token,
+                        "revision": 0 if art["draft_open"] else current,
+                        "editable": state not in _SCHEMA_LOCKED_STATES}
+            resolved = current if revision is None else revision
+            snapshot = await self._revision_snapshot(conn, artifact_id, resolved)
+            if resolved < 1 or snapshot is None:
+                raise WikiError("revision_not_found")
+            return {"schema": self._snapshot_schema(snapshot), "updated_at": None,
+                    "revision": resolved, "editable": False}
+
+    async def save_schema(
+        self, artifact_id: str, schema: dict, *, expected_updated_at: Any, updated_by: str,
+    ) -> dict[str, Any]:
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                await self._lock_compile_start(conn, artifact_id)
+                art = await self._lock_wiki_artifact(conn, artifact_id)
+                if await self._compile_state(conn, artifact_id) in _SCHEMA_LOCKED_STATES:
+                    raise WikiError("compile_in_progress")
+                previous, token = await self._effective_draft_schema(conn, art)
+                if token != expected_updated_at:
+                    raise WikiError("stale_artifact")
+                await self._checkout_draft(conn, art)
+                old_types, new_types = wiki_page_types(previous), wiki_page_types(schema)
+                changed_types = [key for key, value in old_types.items() if new_types.get(key) != value]
+                cur = await conn.execute(
+                    """SELECT page_key, page_type, title FROM kb_wiki_pages
+                       WHERE artifact_id = %s AND revision = 0 AND page_type = ANY(%s)
+                       ORDER BY page_key""",
+                    (artifact_id, changed_types),
+                )
+                affected = [
+                    {**dict(row), "missing_page_type": row["page_type"] not in new_types}
+                    for row in await cur.fetchall()
+                ]
+                saved_at = await self._write_schema(conn, artifact_id, schema, updated_by)
+                await self._touch_in_conn(conn, artifact_id)
+                return {"schema": schema, "updated_at": saved_at, "revision": 0,
+                        "editable": True, "affected_pages": affected}
 
     async def upsert_draft_toc(
         self, artifact_id: str, toc: Any, updated_by: str = "",
@@ -782,13 +841,8 @@ class WikiDB:
         （service 层 WikiLifecycle 调 project_units——投影失败不回滚发布）。"""
         async with self._pool.connection() as conn:
             async with conn.transaction():
-                cur = await conn.execute(
-                    "SELECT * FROM kb_artifacts WHERE artifact_id = %s FOR UPDATE",
-                    (artifact_id,),
-                )
-                art = await cur.fetchone()
-                if art is None:
-                    raise WikiError("artifact_not_found")
+                await self._lock_compile_start(conn, artifact_id)
+                art = await self._lock_wiki_artifact(conn, artifact_id)
                 if expected_updated_at is not None \
                         and art["updated_at"] != expected_updated_at:
                     raise WikiError("stale_artifact")
@@ -798,6 +852,8 @@ class WikiDB:
                     raise WikiError("usage_note_required")
                 if not art["draft_open"] and int(art["current_revision"]) > 0:
                     raise WikiError("no_pending_changes")
+                if await self._compile_state(conn, artifact_id) in _SCHEMA_LOCKED_STATES | {"awaiting_clusters"}:
+                    raise WikiError("compile_in_progress")
                 cur = await conn.execute(
                     """SELECT COUNT(*) AS n FROM kb_wiki_pages
                        WHERE artifact_id = %s AND revision = 0""",
@@ -826,6 +882,11 @@ class WikiDB:
                     (artifact_id,),
                 )
                 manifest = [dict(r) for r in await cur.fetchall()]
+                schema, _ = await self._effective_draft_schema(conn, art)
+                known = wiki_page_types(schema)
+                invalid = [str(row["page_key"]) for row in manifest if row["page_type"] not in known]
+                if invalid:
+                    raise WikiError("publish_validation_failed:页面使用未定义页型 " + ", ".join(invalid[:10]))
                 # 目录定版（66号批次1）：同事务解析草稿目录→冻结进快照。方法内
                 # 导入防循环（db_wiki_toc 依赖本模块 WikiError/_json；先例=
                 # db.py 方法内 location_repository）。
@@ -863,7 +924,7 @@ class WikiDB:
                        VALUES (%s, %s, %s::jsonb, %s, %s, %s)""",
                     (artifact_id, new_rev,
                      _json({"pages": manifest, "toc": resolved_toc,
-                            "glossary": []}),
+                            "glossary": [], "wiki_schema": schema}),
                      page_count, change_summary, published_by),
                 )
                 await conn.execute(
@@ -874,6 +935,10 @@ class WikiDB:
                 await conn.execute(
                     "DELETE FROM kb_wiki_page_links"
                     " WHERE artifact_id = %s AND revision = 0",
+                    (artifact_id,),
+                )
+                await conn.execute(
+                    "DELETE FROM kb_wiki_draft_schemas WHERE artifact_id = %s",
                     (artifact_id,),
                 )
                 await conn.execute(
@@ -936,9 +1001,12 @@ class WikiDB:
         已发布快照不动）。"""
         async with self._pool.connection() as conn:
             async with conn.transaction():
-                await self._assert_expected_updated_at(
-                    conn, artifact_id, expected_updated_at,
-                )
+                await self._lock_compile_start(conn, artifact_id)
+                art = await self._lock_wiki_artifact(conn, artifact_id)
+                if expected_updated_at is not None and art["updated_at"] != expected_updated_at:
+                    raise WikiError("stale_artifact")
+                if await self._compile_state(conn, artifact_id) in _SCHEMA_LOCKED_STATES | {"awaiting_clusters"}:
+                    raise WikiError("compile_in_progress")
                 await conn.execute(
                     "DELETE FROM kb_wiki_pages"
                     " WHERE artifact_id = %s AND revision = 0",
@@ -947,6 +1015,10 @@ class WikiDB:
                 await conn.execute(
                     "DELETE FROM kb_wiki_page_links"
                     " WHERE artifact_id = %s AND revision = 0",
+                    (artifact_id,),
+                )
+                await conn.execute(
+                    "DELETE FROM kb_wiki_draft_schemas WHERE artifact_id = %s",
                     (artifact_id,),
                 )
                 cur = await conn.execute(
@@ -965,69 +1037,136 @@ class WikiDB:
                 return dict(row)
 
     async def ensure_draft(self, artifact_id: str) -> dict[str, Any]:
-        """设计态编辑统一入口（镜像 db_artifacts.ensure_draft）：draft_open=
-        FALSE 且 current>0 → checkout（rev0 清空后 current→rev0 复制
-        pages+links）再置 TRUE；FALSE 且 current=0（从未发布）直接置 TRUE
-        （rev0 即工作区）。幂等；checkout **不推进 updated_at**——rev0 是
-        current 的逐字节副本，用户可见内容未变（乐观锁令牌只随真实内容变更
-        前进）。"""
+        """Checkout the current Wiki version without advancing its artifact token."""
         async with self._pool.connection() as conn:
             async with conn.transaction():
-                cur = await conn.execute(
-                    "SELECT * FROM kb_artifacts WHERE artifact_id = %s FOR UPDATE",
+                art = await self._lock_wiki_artifact(conn, artifact_id)
+                return await self._checkout_draft(conn, art)
+
+    async def _checkout_draft(self, conn: Any, art: dict) -> dict[str, Any]:
+        artifact_id = art["artifact_id"]
+        if not art["draft_open"]:
+            if int(art["current_revision"]) > 0:
+                # checkout 前清 rev0（防御脏残留——INSERT..SELECT 撞主键）
+                await conn.execute(
+                    "DELETE FROM kb_wiki_pages"
+                    " WHERE artifact_id = %s AND revision = 0",
                     (artifact_id,),
                 )
-                art = await cur.fetchone()
-                if art is None:
-                    raise WikiError("artifact_not_found")
-                if not art["draft_open"]:
-                    if int(art["current_revision"]) > 0:
-                        # checkout 前清 rev0（防御脏残留——INSERT..SELECT 撞主键）
-                        await conn.execute(
-                            "DELETE FROM kb_wiki_pages"
-                            " WHERE artifact_id = %s AND revision = 0",
-                            (artifact_id,),
-                        )
-                        await conn.execute(
-                            "DELETE FROM kb_wiki_page_links"
-                            " WHERE artifact_id = %s AND revision = 0",
-                            (artifact_id,),
-                        )
-                        await conn.execute(
-                            """INSERT INTO kb_wiki_pages
-                               (artifact_id, revision, page_key, title,
-                                page_type, frontmatter, body_md, origin,
-                                provenance, flags, ordinal, updated_at,
-                                updated_by)
-                               SELECT artifact_id, 0, page_key, title,
-                                      page_type, frontmatter, body_md, origin,
-                                      provenance, flags, ordinal, now(), ''
-                               FROM kb_wiki_pages
-                               WHERE artifact_id = %s AND revision = %s""",
-                            (artifact_id, art["current_revision"]),
-                        )
-                        await conn.execute(
-                            """INSERT INTO kb_wiki_page_links
-                               (artifact_id, revision, from_page, to_page,
-                                anchor_text, status)
-                               SELECT artifact_id, 0, from_page, to_page,
-                                      anchor_text, status
-                               FROM kb_wiki_page_links
-                               WHERE artifact_id = %s AND revision = %s""",
-                            (artifact_id, art["current_revision"]),
-                        )
-                    cur = await conn.execute(
-                        """UPDATE kb_artifacts
-                           SET draft_open = TRUE
-                           WHERE artifact_id = %s
-                           RETURNING artifact_id, domain_id, kind, title,
-                                     description, usage_note, owner_user_id,
-                                     status, current_revision, draft_open,
-                                     created_at, updated_at""",
-                        (artifact_id,),
-                    )
-                    art = await cur.fetchone()
-                return dict(art)  # type: ignore[arg-type]
+                await conn.execute(
+                    "DELETE FROM kb_wiki_page_links"
+                    " WHERE artifact_id = %s AND revision = 0",
+                    (artifact_id,),
+                )
+                await conn.execute(
+                    """INSERT INTO kb_wiki_pages
+                       (artifact_id, revision, page_key, title,
+                        page_type, frontmatter, body_md, origin,
+                        provenance, flags, ordinal, updated_at,
+                        updated_by)
+                       SELECT artifact_id, 0, page_key, title,
+                              page_type, frontmatter, body_md, origin,
+                              provenance, flags, ordinal, now(), ''
+                       FROM kb_wiki_pages
+                       WHERE artifact_id = %s AND revision = %s""",
+                    (artifact_id, art["current_revision"]),
+                )
+                await conn.execute(
+                    """INSERT INTO kb_wiki_page_links
+                       (artifact_id, revision, from_page, to_page,
+                        anchor_text, status)
+                       SELECT artifact_id, 0, from_page, to_page,
+                              anchor_text, status
+                       FROM kb_wiki_page_links
+                       WHERE artifact_id = %s AND revision = %s""",
+                    (artifact_id, art["current_revision"]),
+                )
+                snapshot = await self._revision_snapshot(conn, artifact_id, art["current_revision"])
+                await self._write_schema(conn, artifact_id, self._snapshot_schema(snapshot), "")
+            cur = await conn.execute(
+                """UPDATE kb_artifacts
+                   SET draft_open = TRUE
+                   WHERE artifact_id = %s
+                   RETURNING artifact_id, domain_id, kind, title,
+                             description, usage_note, owner_user_id,
+                             status, current_revision, draft_open,
+                             created_at, updated_at""",
+                (artifact_id,),
+            )
+            art = await cur.fetchone()
+        return dict(art)
+
+    @staticmethod
+    async def _lock_wiki_artifact(conn: Any, artifact_id: str) -> dict:
+        cur = await conn.execute(
+            "SELECT * FROM kb_artifacts WHERE artifact_id = %s AND kind = 'wiki' FOR UPDATE",
+            (artifact_id,),
+        )
+        art = await cur.fetchone()
+        if art is None:
+            raise WikiError("artifact_not_found")
+        return art
+
+    @staticmethod
+    async def _lock_compile_start(conn: Any, artifact_id: str) -> None:
+        # Use the same lock and acquisition order as CompileInputsDB.try_start_guard.
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (artifact_id,))
+
+    @staticmethod
+    async def _compile_state(conn: Any, artifact_id: str) -> str | None:
+        cur = await conn.execute(
+            """SELECT details->>'state' AS state FROM kb_artifact_batches
+               WHERE artifact_id = %s AND channel = 'wiki_compile'
+               ORDER BY created_at DESC, batch_id DESC LIMIT 1""",
+            (artifact_id,),
+        )
+        row = await cur.fetchone()
+        return row["state"] if row else None
+
+    @staticmethod
+    async def _draft_schema_row(conn: Any, artifact_id: str) -> dict | None:
+        cur = await conn.execute(
+            "SELECT schema_json, updated_at FROM kb_wiki_draft_schemas WHERE artifact_id = %s",
+            (artifact_id,),
+        )
+        return await cur.fetchone()
+
+    @staticmethod
+    async def _revision_snapshot(conn: Any, artifact_id: str, revision: int) -> dict | None:
+        cur = await conn.execute(
+            "SELECT schema_json FROM kb_artifact_revisions WHERE artifact_id = %s AND revision = %s",
+            (artifact_id, revision),
+        )
+        row = await cur.fetchone()
+        return row["schema_json"] if row else None
+
+    @staticmethod
+    def _snapshot_schema(snapshot: dict | None) -> dict:
+        return (snapshot or {}).get("wiki_schema") or legacy_wiki_schema()
+
+    async def _effective_draft_schema(self, conn: Any, art: dict) -> tuple[dict, Any]:
+        artifact_id = art["artifact_id"]
+        if art["draft_open"]:
+            row = await self._draft_schema_row(conn, artifact_id)
+            if row is not None:
+                return row["schema_json"], row["updated_at"]
+        revision = int(art["current_revision"])
+        snapshot = await self._revision_snapshot(conn, artifact_id, revision) if revision else None
+        return self._snapshot_schema(snapshot), art["updated_at"]
+
+    @staticmethod
+    async def _write_schema(conn: Any, artifact_id: str, schema: dict, updated_by: str) -> Any:
+        cur = await conn.execute(
+            """INSERT INTO kb_wiki_draft_schemas (artifact_id, schema_json, updated_at, updated_by)
+               VALUES (%s, %s::jsonb, clock_timestamp(), %s)
+               ON CONFLICT (artifact_id) DO UPDATE SET
+                   schema_json = EXCLUDED.schema_json,
+                   updated_at = EXCLUDED.updated_at,
+                   updated_by = EXCLUDED.updated_by
+               RETURNING updated_at""",
+            (artifact_id, _json(schema), updated_by),
+        )
+        return (await cur.fetchone())["updated_at"]
 
     # ------------------------------------------------------------ 内部共用
 

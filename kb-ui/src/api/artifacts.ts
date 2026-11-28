@@ -29,6 +29,8 @@ import type {
   WikiPageType,
   WikiPagesEnvelope,
   WikiReprojectResult,
+  WikiSchemaDefinition,
+  WikiSchemaEnvelope,
   WikiSearchResult,
   WikiSource,
   WikiStatus,
@@ -398,6 +400,23 @@ export function useArtifactsApi() {
     },
 
     /** units embedding 进度（运行态信息，viewer+ 可读）。 */
+    async getWikiSchema(
+      artifactId: string, params?: { draft?: boolean; revision?: number },
+    ): Promise<WikiSchemaEnvelope> {
+      const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/schema`, { params })
+      return data
+    },
+
+    async saveWikiSchema(
+      artifactId: string, schema: WikiSchemaDefinition, expectedUpdatedAt: string,
+    ): Promise<WikiSchemaEnvelope> {
+      const { data } = await client.put(`/api/artifacts/${artifactId}/wiki/schema`, {
+        schema_json: schema,
+        expected_updated_at: expectedUpdatedAt,
+      })
+      return data
+    },
+
     async getWikiStatus(artifactId: string): Promise<WikiStatus> {
       const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/status`)
       return data

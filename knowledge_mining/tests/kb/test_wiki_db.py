@@ -16,6 +16,7 @@ import hashlib
 import os
 import uuid
 from array import array
+from pathlib import Path
 
 import pytest
 
@@ -39,6 +40,7 @@ from knowledge_mining.mining.kb.db_wiki_toc import (  # noqa: E402
     get_draft_toc,
     upsert_draft_toc,
 )
+from knowledge_mining.mining.kb.wiki_schema import legacy_wiki_schema  # noqa: E402
 
 _EMPTY_DIFF = {
     "added": [], "removed": [], "changed": [],
@@ -101,6 +103,77 @@ async def _publish_v1(adb: ArtifactDB, wdb: WikiDB, artifact_id: str,
 
 
 # ------------------------------------------------------------ 页面 CRUD
+
+async def test_custom_type_with_legacy_snapshot_checkout_and_discard(async_pool) -> None:
+    _, wdb, aid = await _make_wiki(async_pool)
+    await _publish_v1(ArtifactDB(async_pool), wdb, aid, _page("old", "旧主题页"))
+    # Reproduce a pre-013 release. A read or a new publish must not rewrite it.
+    async with async_pool.connection() as conn:
+        await conn.execute(
+            "UPDATE kb_artifact_revisions SET schema_json = schema_json - 'wiki_schema'"
+            " WHERE artifact_id = %s AND revision = 1", (aid,),
+        )
+    legacy = await wdb.get_schema(aid, revision=1)
+    assert legacy["schema"] == legacy_wiki_schema()
+    assert "wiki_schema" not in (await wdb.get_revision_snapshot(aid, 1))
+
+    draft = await wdb.get_schema(aid, draft=True)
+    faq = {"key": "faq", "name": "常见问题"}
+    custom = {**draft["schema"], "page_types": [*draft["schema"]["page_types"], faq]}
+    saved = await wdb.save_schema(aid, custom, expected_updated_at=draft["updated_at"], updated_by="editor-1")
+    assert saved["revision"] == 0
+    with pytest.raises(WikiError, match="stale_artifact"):
+        await wdb.save_schema(aid, custom, expected_updated_at=draft["updated_at"], updated_by="editor-2")
+    for page_key in ("faq-1", "faq-2"):
+        await _upsert(wdb, aid, _page(page_key, page_key, "第一行正文", page_type="faq"))
+    with pytest.raises(WikiError, match="invalid_page_type"):
+        await _upsert(wdb, aid, _page("unknown", "未知类型", page_type="typo"))
+    assert (await wdb.publish(aid))["revision"] == 2
+    assert (await wdb.get_schema(aid, revision=2))["schema"] == custom
+    assert "wiki_schema" not in (await wdb.get_revision_snapshot(aid, 1))
+
+    await wdb.ensure_draft(aid)
+    draft = await wdb.get_schema(aid, draft=True)
+    saved = await wdb.save_schema(aid, legacy_wiki_schema(), expected_updated_at=draft["updated_at"], updated_by="editor-1")
+    assert [page["page_key"] for page in saved["affected_pages"] if page["missing_page_type"]] == ["faq-1", "faq-2"]
+    assert (await wdb.get_page(aid, 0, "faq-1"))["body_md"] == "第一行正文"
+    with pytest.raises(WikiError, match="publish_validation_failed"):
+        await wdb.publish(aid)
+    await wdb.discard_draft(aid)
+    assert (await wdb.get_schema(aid, draft=True))["schema"] == custom
+    await wdb.rollback_to(aid, 1)
+    await wdb.ensure_draft(aid)
+    assert (await wdb.get_schema(aid, draft=True))["schema"] == legacy_wiki_schema()
+    assert await wdb.get_page(aid, 0, "faq-1") is None
+
+
+async def test_013_migration_keeps_existing_pages_and_release_json(async_pool) -> None:
+    from psycopg import sql
+
+    migration = (Path(__file__).resolve().parents[3] / "databases" / "migrations"
+                 / "core" / "20261128_013_kb_wiki_draft_schemas.sql")
+    schema = sql.Identifier("wiki_upgrade_" + uuid.uuid4().hex)
+    async with async_pool.connection() as conn:
+        async with conn.transaction(force_rollback=True):
+            await conn.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
+            await conn.execute(sql.SQL("SET LOCAL search_path TO {}").format(schema))
+            await conn.execute(
+                """CREATE TABLE kb_wiki_pages (
+                       page_type TEXT NOT NULL CONSTRAINT ck_wiki_pages_type
+                       CHECK (page_type IN ('topic','glossary','contradiction','open_question'))
+                   );
+                   CREATE TABLE kb_artifact_revisions (schema_json JSONB NOT NULL);
+                   INSERT INTO kb_wiki_pages VALUES ('topic');
+                   INSERT INTO kb_artifact_revisions VALUES ('{"pages":[{"page_type":"topic"}],"toc":{}}');"""
+            )
+            await conn.execute(migration.read_text(encoding="utf-8"))
+            await conn.execute("INSERT INTO kb_wiki_pages VALUES ('faq')")
+            cur = await conn.execute("SELECT page_type FROM kb_wiki_pages ORDER BY page_type")
+            assert [row["page_type"] for row in await cur.fetchall()] == ["faq", "topic"]
+            cur = await conn.execute("SELECT schema_json FROM kb_artifact_revisions")
+            assert (await cur.fetchone())["schema_json"] == {"pages": [{"page_type": "topic"}], "toc": {}}
+            cur = await conn.execute("SELECT count(*) AS n FROM kb_wiki_draft_schemas")
+            assert (await cur.fetchone())["n"] == 0
 
 async def test_page_crud_roundtrip(async_pool) -> None:
     adb, wdb, aid = await _make_wiki(async_pool)
