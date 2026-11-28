@@ -172,9 +172,14 @@ async def _run(
 
 def test_prompt_contract_stable():
     # v2：图注必须完整转述图中文字/数值（用户实测反馈），版本号随之升级
-    assert FIGCAP_PROMPT_VERSION == "vlm-figure-caption-2"
+    # v3（2026-11-28 用户定调）：取消 150 字上限——信息零丢失优先；
+    # 穷举不了覆盖结构+汇总值并说明省略；结构图用忠实总结。
+    assert FIGCAP_PROMPT_VERSION == "vlm-figure-caption-3"
     assert "转述" in FIGCAP_USER_PROMPT
     assert "数值" in FIGCAP_USER_PROMPT
+    assert "信息零丢失" in FIGCAP_USER_PROMPT
+    assert "不设上限" in FIGCAP_USER_PROMPT
+    assert "150" not in FIGCAP_USER_PROMPT
     assert build_user_prompt(None) == build_user_prompt("  ")
     assert "原始图注/表注" in build_user_prompt("图1 架构图")
 
@@ -197,7 +202,7 @@ def test_cache_key_deterministic_and_component_sensitive():
         ("parser_fingerprint", "fp2"),
         ("figure_element_id", "e2"),
         ("model", "glm-4.6v"),
-        ("prompt_version", "vlm-figure-caption-3"),
+        ("prompt_version", "vlm-figure-caption-4"),
     ]:
         changed = {**base, field_name: value}
         assert caption_cache_key(**changed) != k1, field_name
