@@ -17,6 +17,15 @@ function renderToHost(md: string): HTMLElement {
 }
 
 describe('renderWikiMarkdown', () => {
+  it('只渲染代码以外的链接和来源引用', () => {
+    const sample = '```md\n<!-- section:proof -->\n[[example]] [[src:sample]]\n```\n\n`[[inline]]` [[home|首页]]'
+    const host = renderToHost(sample)
+    expect(host.querySelector('pre')?.textContent).toContain('<!-- section:proof -->')
+    expect(host.querySelector('pre')?.textContent).toContain('[[src:sample]]')
+    expect(host.querySelector('a[data-wiki-page="example"], a[data-wiki-page="inline"], sup[data-unit-id]')).toBeNull()
+    expect(host.querySelector('a[data-wiki-page="home"]')?.textContent).toBe('首页')
+  })
+
   it('[[页面key]] 渲染为站内锚——data-wiki-page 属性 sanitize 后存活', () => {
     const host = renderToHost('见 [[home]] 页面')
     const anchor = host.querySelector('a[data-wiki-page="home"]')

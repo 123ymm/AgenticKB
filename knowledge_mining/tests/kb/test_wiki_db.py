@@ -41,6 +41,7 @@ from knowledge_mining.mining.kb.db_wiki_toc import (  # noqa: E402
     upsert_draft_toc,
 )
 from knowledge_mining.mining.kb.wiki_schema import legacy_wiki_schema  # noqa: E402
+from knowledge_mining.mining.kb.wiki_markdown import annotate_legacy_wiki_body  # noqa: E402
 
 _EMPTY_DIFF = {
     "added": [], "removed": [], "changed": [],
@@ -73,6 +74,7 @@ async def _upsert(wdb: WikiDB, artifact_id: str, page: dict,
 
 async def _make_wiki(
     async_pool, *, usage_note: str = "何时用：团队词条库",
+    default_blocks: bool = False,
 ) -> tuple[ArtifactDB, WikiDB, str]:
     """建 wiki 制品（owner + 可选 usage_note），返回 (adb, wdb, artifact_id)。"""
     kbdb = KbDB(async_pool)
@@ -87,6 +89,12 @@ async def _make_wiki(
         art = await adb.update_artifact_meta(
             art["artifact_id"], usage_note=usage_note,
         )
+    if not default_blocks:
+        draft = await wdb.get_schema(art["artifact_id"], draft=True)
+        schema = draft["schema"]
+        topic = next(item for item in schema["page_types"] if item["key"] == "topic")
+        topic["blocks"] = []
+        await wdb.save_schema(art["artifact_id"], schema, expected_updated_at=draft["updated_at"], updated_by="fixture")
     return adb, wdb, art["artifact_id"]
 
 
@@ -105,14 +113,18 @@ async def _publish_v1(adb: ArtifactDB, wdb: WikiDB, artifact_id: str,
 # ------------------------------------------------------------ 页面 CRUD
 
 async def test_custom_type_with_legacy_snapshot_checkout_and_discard(async_pool) -> None:
-    _, wdb, aid = await _make_wiki(async_pool)
-    await _publish_v1(ArtifactDB(async_pool), wdb, aid, _page("old", "旧主题页"))
+    adb, wdb, aid = await _make_wiki(async_pool, default_blocks=True)
+    raw = "# 旧主题页\n\n> 概述\n\n## 核心事实\n\n结论。\n"
+    body = annotate_legacy_wiki_body(raw, legacy_wiki_schema()["page_types"][0])
+    await _publish_v1(adb, wdb, aid, _page("old", "旧主题页", body))
     # Reproduce a pre-013 release. A read or a new publish must not rewrite it.
     async with async_pool.connection() as conn:
         await conn.execute(
             "UPDATE kb_artifact_revisions SET schema_json = schema_json - 'wiki_schema'"
             " WHERE artifact_id = %s AND revision = 1", (aid,),
         )
+        await conn.execute("UPDATE kb_wiki_pages SET body_md = %s WHERE artifact_id = %s AND revision = 1",
+                           (raw, aid))
     legacy = await wdb.get_schema(aid, revision=1)
     assert legacy["schema"] == legacy_wiki_schema()
     assert "wiki_schema" not in (await wdb.get_revision_snapshot(aid, 1))
@@ -126,11 +138,16 @@ async def test_custom_type_with_legacy_snapshot_checkout_and_discard(async_pool)
         await wdb.save_schema(aid, custom, expected_updated_at=draft["updated_at"], updated_by="editor-2")
     for page_key in ("faq-1", "faq-2"):
         await _upsert(wdb, aid, _page(page_key, page_key, "第一行正文", page_type="faq"))
-    with pytest.raises(WikiError, match="invalid_page_type"):
-        await _upsert(wdb, aid, _page("unknown", "未知类型", page_type="typo"))
+    unknown = await _upsert(wdb, aid, _page("unknown", "未知类型", page_type="typo"))
+    assert any(issue["code"] == "invalid_page_type" for issue in unknown["diagnostics"])
+    with pytest.raises(WikiError, match="publish_validation_failed"):
+        await wdb.publish(aid)
+    await wdb.delete_page(aid, "unknown")
     assert (await wdb.publish(aid))["revision"] == 2
     assert (await wdb.get_schema(aid, revision=2))["schema"] == custom
     assert "wiki_schema" not in (await wdb.get_revision_snapshot(aid, 1))
+    assert (await wdb.get_page(aid, 1, "old"))["body_md"] == raw
+    assert (await wdb.get_page(aid, 2, "old"))["body_md"] == body
 
     await wdb.ensure_draft(aid)
     draft = await wdb.get_schema(aid, draft=True)
@@ -255,7 +272,8 @@ async def test_publish_full_transaction(async_pool) -> None:
     )
     # 返回契约（66号批次1扩展）：warnings=toc 解析警示（本例无草稿行、
     # 派生无警示 → 空）
-    assert result == {"revision": 1, "page_count": 2, "warnings": []}
+    assert result["revision"] == 1 and result["page_count"] == 2
+    assert len(result["warnings"]) == 2 and all("provenance" in warning for warning in result["warnings"])
 
     rev = await adb.get_revision(aid, 1)
     assert rev is not None and rev["row_count"] == 2
@@ -1162,15 +1180,16 @@ async def test_publish_derives_toc_when_absent(async_pool) -> None:
     「手工页」节；派生无警示（warnings 空）。"""
     adb, wdb, aid = await _make_wiki(async_pool)
     await wdb.ensure_draft(aid)
-    await _upsert(wdb, aid, _page("机1", "机1", "x", ordinal=1001,
-                                  origin="machine"))
-    await _upsert(wdb, aid, _page("机2", "机2", "x", ordinal=1002,
-                                  origin="machine"))
-    await _upsert(wdb, aid, _page("机3", "机3", "x", ordinal=2001,
-                                  origin="machine"))
-    await _upsert(wdb, aid, _page(
-        "矛盾1", "矛盾1", "x", ordinal=910001, origin="machine",
-        page_type="contradiction"))
+    kbdb, kb_id = await _seed_kb(async_pool)
+    doc_id = await _add_doc(kbdb, kb_id)
+    snapshot = await _seed_build(async_pool, kb_id=kb_id, document_id=doc_id, units=1)
+    provenance = [{"kb_id": kb_id, "snapshot_id": snapshot, "unit_ids": [f"ru-{snapshot[:16]}-0"]}]
+    for key, ordinal in (("机1", 1001), ("机2", 1002), ("机3", 2001)):
+        await _upsert(wdb, aid, _page(key, key, "x", ordinal=ordinal, origin="machine", provenance=provenance))
+    special = _page("矛盾1", "矛盾1", "## 双方主张\n证据\n\n## 分析\n分析\n\n## 裁决\n待定",
+                    ordinal=910001, origin="machine", page_type="contradiction")
+    special["frontmatter"] = {"claim_a": "A", "claim_b": "B", "severity": "low"}
+    await _upsert(wdb, aid, special)
     await _upsert(wdb, aid, _page("手1", "手1", "x", ordinal=0,
                                   origin="manual"))
 
@@ -1179,7 +1198,7 @@ async def test_publish_derives_toc_when_absent(async_pool) -> None:
         aid, expected_updated_at=art["updated_at"],
         change_summary="派生目录", published_by="editor-1",
     )
-    assert result["warnings"] == []
+    assert result["warnings"] and all("provenance" in warning for warning in result["warnings"])
 
     schema = (await adb.get_revision(aid, 1))["schema_json"]
     assert schema["toc"] == {"sections": [

@@ -27,6 +27,10 @@ import unicodedata
 from typing import Any
 
 from .wiki_schema import legacy_wiki_schema, wiki_page_types
+from .wiki_markdown import annotate_legacy_wiki_body, export_wiki_markdown, wiki_references
+from .wiki_validation import (
+    provenance_ids, resolve_wiki_source_ids, wiki_diagnostic_messages, wiki_page_diagnostics, wiki_page_targets,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,9 +66,6 @@ _DIFF_FIELDS = ("title", "body_md", "frontmatter", "page_type", "origin")
 #: page_key 归一剔除的字符类补集：保留 \w（Python 默认含中文）+ CJK 区间
 #: （显式声明意图，防未来 re.ASCII 化）+ 连字符（空白折叠产物）。
 _PAGE_KEY_DROP_RE = re.compile(r"[^\w一-鿿-]")
-
-#: wiki 双链语法 ``[[目标]]`` / ``[[目标|锚文本]]``；``[[src:...]]`` 是引用标记。
-_WIKI_LINK_RE = re.compile(r"\[\[([^\[\]]+)\]\]")
 
 #: 段落边界（超长节硬切分块用）。
 _PARA_SPLIT_RE = re.compile(r"\n\s*\n")
@@ -127,26 +128,10 @@ def extract_wiki_links(body_md: str) -> list[tuple[str, str]]:
     """解析 ``[[目标]]`` / ``[[目标|锚文本]]`` → (to_key, anchor_text)。
     跳过 ``[[src:...]]``（引用标记非页面链接）；按 (to_key, anchor) 去重
     保序（边主键含 anchor_text——同目标不同锚文本是不同边）。"""
-    result: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    for m in _WIKI_LINK_RE.finditer(body_md or ""):
-        inner = m.group(1)
-        if inner.startswith("src:"):
-            continue
-        if "|" in inner:
-            to_key, _, anchor = inner.partition("|")
-        else:
-            to_key, anchor = inner, ""
-        to_key = to_key.strip()
-        anchor = anchor.strip()
-        if not to_key:
-            continue
-        pair = (to_key, anchor)
-        if pair in seen:
-            continue
-        seen.add(pair)
-        result.append(pair)
-    return result
+    return list(dict.fromkeys(
+        (target, label) for target, label, _ in wiki_references(body_md)
+        if not target.startswith("src:")
+    ))
 
 
 def compute_page_edges(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -158,28 +143,22 @@ def compute_page_edges(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     alias；两页争同一 alias 时文档序前者胜）；未命中 → to_page 原样、
     status='broken'。归一是反向链接（WHERE to_page=?）与阅读器跳转（前端按
     canonical key 找页）的正确性前提；anchor_text 保留书写原文。"""
-    resolve: dict[str, str] = {}
-    for page in pages:
-        key = str(page.get("page_key") or "")
-        if key:
-            resolve[key] = key
-    for page in pages:
-        key = str(page.get("page_key") or "")
-        frontmatter = page.get("frontmatter") or {}
-        aliases = frontmatter.get("aliases") if isinstance(frontmatter, dict) else None
-        for alias in aliases or []:
-            alias = str(alias).strip()
-            if alias and alias not in resolve:
-                resolve[alias] = key
+    resolve = wiki_page_targets(pages)
     edges: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
     for page in pages:
         from_page = str(page.get("page_key") or "")
         if not from_page:
             continue
         for to_key, anchor in extract_wiki_links(page.get("body_md") or ""):
+            canonical = resolve.get(to_key, to_key)
+            identifier = (from_page, canonical, anchor)
+            if identifier in seen:
+                continue
+            seen.add(identifier)
             edges.append({
                 "from_page": from_page,
-                "to_page": resolve.get(to_key, to_key),
+                "to_page": canonical,
                 "anchor_text": anchor,
                 "status": "valid" if to_key in resolve else "broken",
             })
@@ -244,7 +223,7 @@ def chunk_page_for_units(
     if len(body) <= _UNITS_CHUNK_LIMIT:
         return [(page_key, page_prefix + body)]
     contents: list[str] = []
-    for heading, lines in _split_sections(body):
+    for heading, lines in _split_sections(export_wiki_markdown(body)):
         # 首尾空行是标题行剥离的残留，裁掉——分块计量与键序不受位移干扰
         section_body = "\n".join(lines).strip("\n")
         section_prefix = page_prefix + (f"{heading}\n\n" if heading else "")
@@ -388,11 +367,14 @@ class WikiDB:
                 if expected_updated_at is not None and art["updated_at"] != expected_updated_at:
                     raise WikiError("stale_artifact")
                 schema, _ = await self._effective_draft_schema(conn, art)
-                if page_type not in wiki_page_types(schema):
-                    raise WikiError("invalid_page_type")
                 await self._checkout_draft(conn, art)
                 if await self._draft_schema_row(conn, artifact_id) is None:
                     await self._write_schema(conn, artifact_id, schema, updated_by)
+                definition = wiki_page_types(schema).get(page_type)
+                if origin == "machine" and definition is not None:
+                    body_md = annotate_legacy_wiki_body(body_md, definition)
+                if frontmatter is not None and "type" in frontmatter:
+                    frontmatter = {**frontmatter, "type": page_type}
                 cur = await conn.execute(
                     """INSERT INTO kb_wiki_pages
                        (artifact_id, revision, page_key, title, page_type,
@@ -426,6 +408,8 @@ class WikiDB:
                 )
                 row = dict(await cur.fetchone())  # type: ignore[arg-type]
                 await self._touch_in_conn(conn, artifact_id)
+                pages = await self._draft_pages(conn, artifact_id, only_page=page_key)
+                row["diagnostics"] = await self._diagnose_pages(conn, artifact_id, pages, schema, only_page=page_key)
                 return row
 
     async def delete_page(
@@ -434,9 +418,9 @@ class WikiDB:
         """同款单事务（锁+比对+删页+touch）；页不存在返回 False。"""
         async with self._pool.connection() as conn:
             async with conn.transaction():
-                await self._assert_expected_updated_at(
-                    conn, artifact_id, expected_updated_at,
-                )
+                art = await self._lock_wiki_artifact(conn, artifact_id)
+                if expected_updated_at is not None and art["updated_at"] != expected_updated_at:
+                    raise WikiError("stale_artifact")
                 cur = await conn.execute(
                     """DELETE FROM kb_wiki_pages
                        WHERE artifact_id = %s AND revision = 0 AND page_key = %s
@@ -468,24 +452,24 @@ class WikiDB:
                 own = [
                     e for e in edges if str(e.get("from_page")) == from_page
                 ]
-                for start in range(0, len(own), _LINK_INSERT_BATCH):
-                    chunk = own[start:start + _LINK_INSERT_BATCH]
-                    flat: list[Any] = []
-                    for edge in chunk:
-                        flat.extend([
-                            artifact_id, revision, from_page,
-                            str(edge.get("to_page")),
-                            str(edge.get("anchor_text") or ""),
-                            str(edge.get("status") or "broken"),
-                        ])
-                    await conn.execute(
-                        """INSERT INTO kb_wiki_page_links
-                           (artifact_id, revision, from_page, to_page,
-                            anchor_text, status)
-                           VALUES """
-                        + ", ".join(["(%s, %s, %s, %s, %s, %s)"] * len(chunk)),
-                        flat,
-                    )
+                await self._insert_links(conn, artifact_id, revision, own)
+
+    @staticmethod
+    async def _insert_links(conn: Any, artifact_id: str, revision: int, edges: list[dict]) -> None:
+        for start in range(0, len(edges), _LINK_INSERT_BATCH):
+            chunk = edges[start:start + _LINK_INSERT_BATCH]
+            flat = [value for edge in chunk for value in (
+                artifact_id, revision, str(edge.get("from_page")),
+                str(edge.get("to_page")), str(edge.get("anchor_text") or ""),
+                str(edge.get("status") or "broken"),
+            )]
+            await conn.execute(
+                """INSERT INTO kb_wiki_page_links
+                   (artifact_id, revision, from_page, to_page, anchor_text, status)
+                   VALUES """
+                + ", ".join(["(%s, %s, %s, %s, %s, %s)"] * len(chunk)),
+                flat,
+            )
 
     async def recompute_link_statuses(
         self, artifact_id: str, revision: int,
@@ -804,8 +788,48 @@ class WikiDB:
                 ]
                 saved_at = await self._write_schema(conn, artifact_id, schema, updated_by)
                 await self._touch_in_conn(conn, artifact_id)
+                cur = await conn.execute("SELECT updated_at FROM kb_artifacts WHERE artifact_id = %s", (artifact_id,))
                 return {"schema": schema, "updated_at": saved_at, "revision": 0,
-                        "editable": True, "affected_pages": affected}
+                        "editable": True, "affected_pages": affected,
+                        "artifact_updated_at": (await cur.fetchone())["updated_at"]}
+
+    async def draft_diagnostics(self, artifact_id: str, *, only_page: str | None = None) -> list[dict]:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM kb_artifacts WHERE artifact_id = %s AND kind = 'wiki' FOR SHARE",
+                (artifact_id,),
+            )
+            art = await cur.fetchone()
+            if art is None:
+                raise WikiError("artifact_not_found")
+            schema, _ = await self._effective_draft_schema(conn, art)
+            pages = await self._draft_pages(conn, artifact_id, only_page=only_page)
+            return await self._diagnose_pages(conn, artifact_id, pages, schema, only_page=only_page)
+
+    @staticmethod
+    async def _draft_pages(conn: Any, artifact_id: str, *, only_page: str | None = None) -> list[dict]:
+        cur = await conn.execute(
+            """SELECT page_key, title, page_type, ordinal, origin, frontmatter, provenance,
+                      CASE WHEN %s::text IS NULL OR page_key = %s THEN body_md ELSE '' END AS body_md
+               FROM kb_wiki_pages WHERE artifact_id = %s AND revision = 0
+               ORDER BY ordinal, page_key""",
+            (only_page, only_page, artifact_id),
+        )
+        return [dict(row) for row in await cur.fetchall()]
+
+    @staticmethod
+    async def _diagnose_pages(
+        conn: Any, artifact_id: str, pages: list[dict], schema: dict, *, only_page: str | None = None,
+    ) -> list[dict]:
+        referenced_units = {
+            target[4:].strip()
+            for page in pages if only_page is None or page["page_key"] == only_page
+            for target, _, _ in wiki_references(page["body_md"])
+            if target.startswith("src:")
+        }
+        referenced_units.intersection_update(provenance_ids(pages))
+        sources = await resolve_wiki_source_ids(conn, artifact_id, referenced_units)
+        return wiki_page_diagnostics(pages, schema, sources, only_page=only_page)
 
     async def upsert_draft_toc(
         self, artifact_id: str, toc: Any, updated_by: str = "",
@@ -874,19 +898,16 @@ class WikiDB:
                     {"cur": art["current_revision"], "a": artifact_id},
                 )
                 new_rev = int((await cur.fetchone())["new_rev"])  # type: ignore[index]
-                cur = await conn.execute(
-                    """SELECT page_key, title, page_type, ordinal, origin
-                       FROM kb_wiki_pages
-                       WHERE artifact_id = %s AND revision = 0
-                       ORDER BY ordinal, page_key""",
-                    (artifact_id,),
-                )
-                manifest = [dict(r) for r in await cur.fetchall()]
+                pages = await self._draft_pages(conn, artifact_id)
+                manifest = [
+                    {key: row[key] for key in ("page_key", "title", "page_type", "ordinal", "origin")}
+                    for row in pages
+                ]
                 schema, _ = await self._effective_draft_schema(conn, art)
-                known = wiki_page_types(schema)
-                invalid = [str(row["page_key"]) for row in manifest if row["page_type"] not in known]
-                if invalid:
-                    raise WikiError("publish_validation_failed:页面使用未定义页型 " + ", ".join(invalid[:10]))
+                diagnostics = await self._diagnose_pages(conn, artifact_id, pages, schema)
+                blocking = wiki_diagnostic_messages(diagnostics, "error")
+                if blocking:
+                    raise WikiError("publish_validation_failed:" + "; ".join(blocking[:10]))
                 # 目录定版（66号批次1）：同事务解析草稿目录→冻结进快照。方法内
                 # 导入防循环（db_wiki_toc 依赖本模块 WikiError/_json；先例=
                 # db.py 方法内 location_repository）。
@@ -907,16 +928,7 @@ class WikiDB:
                 )
                 # INSERT..SELECT 无 RETURNING：rowcount 才是行数（fetchval 拿不到）
                 page_count = int(cur.rowcount or 0)
-                await conn.execute(
-                    """INSERT INTO kb_wiki_page_links
-                       (artifact_id, revision, from_page, to_page, anchor_text,
-                        status)
-                       SELECT artifact_id, %(r)s, from_page, to_page,
-                              anchor_text, status
-                       FROM kb_wiki_page_links
-                       WHERE artifact_id = %(a)s AND revision = 0""",
-                    {"r": new_rev, "a": artifact_id},
-                )
+                await self._insert_links(conn, artifact_id, new_rev, compute_page_edges(pages))
                 await conn.execute(
                     """INSERT INTO kb_artifact_revisions
                        (artifact_id, revision, schema_json, row_count,
@@ -949,7 +961,7 @@ class WikiDB:
                     (new_rev, artifact_id),
                 )
         return {"revision": new_rev, "page_count": page_count,
-                "warnings": toc_warnings}
+                "warnings": wiki_diagnostic_messages(diagnostics, "warning") + toc_warnings}
 
     async def rollback_to(
         self, artifact_id: str, revision: int, *, expected_updated_at: Any = None,
@@ -1082,7 +1094,21 @@ class WikiDB:
                     (artifact_id, art["current_revision"]),
                 )
                 snapshot = await self._revision_snapshot(conn, artifact_id, art["current_revision"])
-                await self._write_schema(conn, artifact_id, self._snapshot_schema(snapshot), "")
+                schema = self._snapshot_schema(snapshot)
+                await self._write_schema(conn, artifact_id, schema, "")
+                definitions = wiki_page_types(schema)
+                for page in await self._draft_pages(conn, artifact_id):
+                    definition = definitions.get(page["page_type"])
+                    if definition is None:
+                        continue
+                    original = page["body_md"]
+                    annotated = annotate_legacy_wiki_body(original, definition)
+                    if annotated != original:
+                        await conn.execute(
+                            "UPDATE kb_wiki_pages SET body_md = %s WHERE artifact_id = %s "
+                            "AND revision = 0 AND page_key = %s",
+                            (annotated, artifact_id, page["page_key"]),
+                        )
             cur = await conn.execute(
                 """UPDATE kb_artifacts
                    SET draft_open = TRUE

@@ -37,6 +37,7 @@ vi.mock('element-plus', () => ({
 }))
 
 import WikiReaderPanel from '../WikiReaderPanel.vue'
+import WikiBodyEditor from '../WikiBodyEditor.vue'
 import WikiGraphCanvas from '../WikiGraphCanvas.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import type {
@@ -625,7 +626,7 @@ describe('WikiReaderPanel 设计态（统一视图写入口）', () => {
 
     vm.startEditBody()
     await flushPromises()
-    expect(wrapper.find('[data-test="wiki-body-editor"]').exists()).toBe(true)
+    expect(wrapper.findComponent(WikiBodyEditor).exists()).toBe(true)
 
     vm.editBody = '# 改后的正文'
     await vm.saveBody()

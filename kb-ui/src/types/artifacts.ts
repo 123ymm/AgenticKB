@@ -233,21 +233,23 @@ export interface WikiBlockDefinition {
   children?: WikiBlockDefinition[]
 }
 
+export interface WikiMetadataFieldDefinition {
+  key: string
+  name: string
+  type: 'text' | 'number' | 'boolean' | 'enum'
+  required?: boolean
+  description?: string
+  instruction?: string
+  options?: string[]
+}
+
 export interface WikiPageTypeDefinition {
   key: WikiPageType
   name: string
   description?: string
   generation_instruction?: string
   blocks?: WikiBlockDefinition[]
-  metadata_fields?: {
-    key: string
-    name: string
-    type: 'text' | 'number' | 'boolean' | 'enum'
-    required?: boolean
-    description?: string
-    instruction?: string
-    options?: string[]
-  }[]
+  metadata_fields?: WikiMetadataFieldDefinition[]
 }
 
 export interface WikiSchemaDefinition {
@@ -261,6 +263,8 @@ export interface WikiSchemaEnvelope {
   schema: WikiSchemaDefinition
   revision: number
   updated_at: string | null
+  artifact_updated_at?: string
+  system_locks?: Record<string, { block_keys: string[]; field_keys: string[] }>
   editable: boolean
   affected_pages?: { page_key: string; page_type: WikiPageType; title: string; missing_page_type: boolean }[]
 }
@@ -286,7 +290,48 @@ export interface WikiPageMeta {
 export interface WikiPage extends WikiPageMeta {
   frontmatter: Record<string, unknown>
   body_md: string
+  diagnostics?: WikiDiagnostic[]
   provenance?: unknown[] | null
+}
+
+export interface WikiDiagnostic {
+  code: string
+  severity: 'error' | 'warning'
+  message: string
+  page_key?: string
+  block_key?: string
+  field_key?: string
+  line?: number
+}
+
+export interface WikiBlockAssignment {
+  start_line: number
+  end_line: number
+  block_key: string
+}
+
+export interface WikiBodyLayout {
+  body_md: string
+  valid_structure: boolean
+  issues: WikiDiagnostic[]
+  blocks: {
+    key: string
+    path: string[]
+    parent: string
+    kind: 'section' | 'blockquote'
+    required: boolean
+    present: boolean
+    ranges: [number, number][]
+  }[]
+  segments: {
+    label: string
+    start_line: number
+    end_line: number
+    level?: number
+    path: string[]
+    kind: 'section' | 'blockquote' | 'paragraph'
+    suggested_key: string | null
+  }[]
 }
 
 /** 页面边（GET /wiki/links 信封；to_page 已按 page_key ∪ aliases

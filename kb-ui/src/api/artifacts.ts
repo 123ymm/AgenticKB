@@ -22,8 +22,11 @@ import type {
   PreviewEnvelope,
   PublishResult,
   RevisionInfo,
+  WikiBlockAssignment,
+  WikiBodyLayout,
   WikiCompileStatus,
   WikiDiffResult,
+  WikiDiagnostic,
   WikiLinksEnvelope,
   WikiPage,
   WikiPageType,
@@ -413,6 +416,32 @@ export function useArtifactsApi() {
       const { data } = await client.put(`/api/artifacts/${artifactId}/wiki/schema`, {
         schema_json: schema,
         expected_updated_at: expectedUpdatedAt,
+      })
+      return data
+    },
+
+    async getWikiBodyLayout(
+      artifactId: string, payload: {
+        body_md: string
+        page_type: WikiPageType
+        assignments?: WikiBlockAssignment[]
+        append_block?: string
+      },
+    ): Promise<WikiBodyLayout> {
+      const { data } = await client.post(`/api/artifacts/${artifactId}/wiki/body-layout`, payload)
+      return data
+    },
+
+    async getWikiDiagnostics(artifactId: string): Promise<WikiDiagnostic[]> {
+      const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/validation`)
+      return data.diagnostics
+    },
+
+    async downloadWikiMarkdown(
+      artifactId: string, pageKey: string, params: { draft?: boolean; revision?: number },
+    ): Promise<string> {
+      const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/page/${encodePageKey(pageKey)}/markdown`, {
+        params, responseType: 'text',
       })
       return data
     },

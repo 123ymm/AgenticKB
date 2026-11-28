@@ -27,7 +27,7 @@
       <el-table-column label="操作" width="145">
         <template #default="{ row }">
           <el-button link type="primary" :disabled="busy" @click="edit(row)">
-            {{ BUILTIN.has(row.key) || !view.editable ? '查看' : '编辑' }}
+            {{ !view.editable ? '查看' : '编辑' }}
           </el-button>
           <el-button v-if="!BUILTIN.has(row.key)" link type="danger" :disabled="!view.editable || busy" @click="remove(row)">
             删除
@@ -36,10 +36,10 @@
       </el-table-column>
     </el-table>
 
-    <el-dialog v-model="dialog" :title="readOnly ? '查看页型' : editingKey ? '编辑页型' : '新增页型'" width="480px" append-to-body>
+    <el-dialog v-model="dialog" :title="readOnly ? '查看页型' : editingKey ? '编辑页型' : '新增页型'" width="min(900px, 94vw)" append-to-body>
       <el-form label-position="top" @submit.prevent="saveType">
         <el-form-item label="页型名称" required>
-          <el-input v-model="form.name" maxlength="120" :disabled="readOnly || busy" data-test="wiki-type-name" />
+          <el-input v-model="form.name" maxlength="120" :disabled="readOnly || busy || BUILTIN.has(editingKey)" data-test="wiki-type-name" />
         </el-form-item>
         <el-form-item label="页型标识" required>
           <el-input v-model="form.key" placeholder="例如 faq，使用小写英文字母、数字、下划线或连字符" maxlength="64"
@@ -50,6 +50,8 @@
         </el-form-item>
         <el-alert v-if="formError" :title="formError" type="error" :closable="false" />
       </el-form>
+      <WikiSchemaStructureEditor v-if="dialog" v-model="structure" :disabled="readOnly || busy || !view?.editable"
+        :locks="baseline?.system_locks?.[editingKey]" />
       <template #footer>
         <el-button :disabled="busy" @click="dialog = false">{{ readOnly ? '关闭' : '取消' }}</el-button>
         <el-button v-if="!readOnly" type="primary" :loading="busy" data-test="wiki-type-save" @click="saveType">保存页型</el-button>
@@ -63,6 +65,7 @@ import { ref, shallowRef, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { useArtifactsApi } from '@/api/artifacts'
 import { apiErrorDetail } from '@/api/proxyClient'
+import WikiSchemaStructureEditor from './WikiSchemaStructureEditor.vue'
 import type { WikiPageTypeDefinition, WikiSchemaEnvelope } from '@/types/artifacts'
 
 const props = defineProps<{ artifactId: string; artifactUpdatedAt: string; compileState: string }>()
@@ -78,6 +81,7 @@ const dialog = ref(false)
 const readOnly = ref(false)
 const editingKey = ref('')
 const form = ref({ key: '', name: '', description: '' })
+const structure = ref<WikiPageTypeDefinition>({ key: '', name: '', blocks: [], metadata_fields: [] })
 const formError = ref('')
 const error = ref('')
 const impact = ref('')
@@ -112,8 +116,9 @@ watch(() => [props.artifactId, props.artifactUpdatedAt, props.compileState], loa
 function edit(row?: WikiPageTypeDefinition) {
   baseline.value = view.value
   editingKey.value = row?.key ?? ''
-  readOnly.value = !view.value?.editable || (row != null && BUILTIN.has(row.key))
+  readOnly.value = !view.value?.editable
   form.value = { key: row?.key ?? '', name: row?.name ?? '', description: row?.description ?? '' }
+  structure.value = row ? JSON.parse(JSON.stringify(row)) : { key: '', name: '', blocks: [], metadata_fields: [] }
   formError.value = ''
   dialog.value = true
 }
@@ -158,7 +163,7 @@ async function saveType() {
     formError.value = '该页型标识已存在。'
     return
   }
-  const definition = { ...previous, key, name, description: form.value.description.trim() }
+  const definition = { ...structure.value, key, name, description: form.value.description.trim() }
   const definitions = previous
     ? source.schema.page_types.map(item => item.key === key ? definition : item)
     : [...source.schema.page_types, definition]

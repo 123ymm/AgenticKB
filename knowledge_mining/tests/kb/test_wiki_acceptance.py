@@ -47,6 +47,9 @@ from knowledge_mining.mining.kb.db import KbDB  # noqa: E402
 from knowledge_mining.mining.kb.db_artifacts import ArtifactDB  # noqa: E402
 from knowledge_mining.mining.kb.db_compile_inputs import CompileInputsDB  # noqa: E402
 from knowledge_mining.mining.kb.db_wiki import WikiDB, WikiError  # noqa: E402
+from knowledge_mining.mining.kb.wiki_markdown import annotate_legacy_wiki_body  # noqa: E402
+from knowledge_mining.mining.kb.wiki_schema import legacy_wiki_schema  # noqa: E402
+from knowledge_mining.tests.kb.test_wiki_db import _add_doc, _seed_build, _seed_kb  # noqa: E402
 from knowledge_mining.mining.kb.services.artifact_service import (  # noqa: E402
     ArtifactService,
     InvalidOperation,
@@ -103,10 +106,20 @@ def _body(title: str, refs: tuple[str, ...] = CORPUS_UNITS) -> str:
     return "\n".join(lines)
 
 
-def _provenance(unit_ids: tuple[str, ...] = CORPUS_UNITS) -> list[dict]:
+def _provenance(env, unit_ids: tuple[str, ...] = CORPUS_UNITS) -> list[dict]:
     """真管线 provenance 口径：按 (kb_id, snapshot_id) 分组的取材账。"""
-    return [{"kb_id": "kb-1", "snapshot_id": "snap-1",
-             "unit_ids": list(unit_ids)}]
+    return [{"kb_id": env.kb_id, "snapshot_id": env.snapshot,
+             "unit_ids": [env.source_ids[unit_id] for unit_id in unit_ids]}]
+
+
+def _source_body(env, body: str) -> str:
+    for short, actual in env.source_ids.items():
+        body = body.replace(f"[[src:{short}]]", f"[[src:{actual}]]")
+    return body
+
+
+def _structured(body: str) -> str:
+    return annotate_legacy_wiki_body(body, legacy_wiki_schema()["page_types"][0])
 
 
 def _long_body(title: str) -> str:
@@ -151,12 +164,12 @@ async def _machine_page(env, aid: str, *, page_key: str, title: str,
     origin='machine' + provenance 记账 + 干净 flags。返回写入正文（快照
     比对用）。"""
     text = body if body is not None else _body(title, unit_ids)
-    await env.wdb.upsert_page(
+    row = await env.wdb.upsert_page(
         aid, page_key=page_key, title=title, page_type="topic",
         frontmatter={"type": "topic", "aliases": [title], "tags": [title]},
-        body_md=text, provenance=_provenance(unit_ids), flags={},
+        body_md=_source_body(env, text), provenance=_provenance(env, unit_ids), flags={},
         ordinal=ordinal, origin="machine", updated_by="wiki_compile")
-    return text
+    return row["body_md"]
 
 
 async def _compile_page(env, aid: str, *, page_key: str, title: str,
@@ -164,8 +177,9 @@ async def _compile_page(env, aid: str, *, page_key: str, title: str,
                         unit_ids: tuple[str, ...] = CORPUS_UNITS) -> str:
     """真编译产页路径（用例 2/3/5 例外裁定）：page_flags（真引用校验三件）
     + write_machine_page（真 origin 保护写）。返回 written/conflict。"""
-    provenance = _provenance(unit_ids)
-    flags = page_flags("topic", provenance, body, set(unit_ids))
+    provenance = _provenance(env, unit_ids)
+    body = _source_body(env, body)
+    flags = page_flags("topic", provenance, body, set(provenance[0]["unit_ids"]))
     return await write_machine_page(
         env.wdb, aid, page_key=page_key, title=title, page_type="topic",
         frontmatter={"type": "topic", "aliases": [title], "tags": [title]},
@@ -200,11 +214,17 @@ async def env(async_pool):
     wiki_svc = WikiService(art_svc, wdb, lifecycle, inputs_db=inputs)
     gen = FakeGenerationClient()
     compile_svc = CompileService(wdb, inputs, gen, wiki_svc)
+    source_db, kb_id = await _seed_kb(async_pool)
+    doc_id = await _add_doc(source_db, kb_id)
+    snapshot = await _seed_build(
+        async_pool, kb_id=kb_id, document_id=doc_id, units=len(CORPUS_UNITS))
+    source_ids = {unit: f"ru-{snapshot[:16]}-{index}" for index, unit in enumerate(CORPUS_UNITS)}
     try:
         yield SimpleNamespace(
             adb=adb, wdb=wdb, inputs=inputs, owner=owner,
             art_svc=art_svc, wiki_svc=wiki_svc, gen=gen,
             compile_svc=compile_svc,
+            kb_id=kb_id, snapshot=snapshot, source_ids=source_ids,
         )
     finally:
         await _drain_embeds()
@@ -257,7 +277,7 @@ async def test_acceptance_version_lifecycle(env):
     # 改一页（人工——§3.2 origin 翻 manual）+ 加一页（machine）→ 3 页
     await env.wiki_svc.upsert_page(
         env.owner, aid, page_key="页A", title="页A",
-        body_md=_body("页A", ("u0",)),
+        body_md=_structured(_source_body(env, _body("页A", ("u0",)))),
         expected_updated_at=await _token(env, aid))
     await _machine_page(env, aid, page_key="页C", title="页C", ordinal=1003)
 
@@ -311,7 +331,7 @@ async def test_acceptance_origin_protection(env):
                                body=body_b_v1, ordinal=1002) == "written"
 
     # 人工改页 A（WikiService——§3.2 origin 翻 manual）
-    manual_body = "> 人工定稿摘要。\n\n## 核心事实\n- 人工核查后的事实 [[src:u0]]"
+    manual_body = _source_body(env, "> 人工定稿摘要。\n\n## 核心事实\n- 人工核查后的事实 [[src:u0]]")
     page = await env.wiki_svc.upsert_page(
         env.owner, aid, page_key="页A", title="页A", body_md=manual_body,
         expected_updated_at=await _token(env, aid))
@@ -380,7 +400,7 @@ async def test_acceptance_citation_rules(env):
     bad_body = await _llm_page(env, "违规页")
 
     # 编译期 flags（真 page_flags：悬空口径=页簇成员并集）
-    provenance = _provenance()
+    provenance = _provenance(env)
     assert page_flags("topic", provenance, legal_body,
                       set(CORPUS_UNITS)) == {}            # 合法页零告警
     bad_flags = page_flags("topic", provenance, bad_body, set(CORPUS_UNITS))
@@ -453,7 +473,7 @@ async def test_acceptance_units_projection_chain(env):
     # 超长页分节：页A 正文 >2000 字 → 再发布 rev2 → 多 unit（unit_key#sN）
     await env.wiki_svc.upsert_page(
         env.owner, aid, page_key="页A", title="页A",
-        body_md=_long_body("页A"),
+        body_md=_structured(_source_body(env, _long_body("页A"))),
         expected_updated_at=await _token(env, aid))
     result = await env.art_svc.publish(
         user=env.owner, artifact_id=aid, change_summary="rev2",
@@ -497,7 +517,7 @@ async def test_acceptance_manual_edit_loop(env):
 
     # 人工改页 X：新内容 + origin 翻 manual（服务层自动 checkout rev1→rev0）
     marker = "人工修订后的可检索事实"
-    new_body = f"> 人工摘要。\n\n## 核心事实\n- {marker} [[src:u0]]"
+    new_body = _structured(_source_body(env, f"> 人工摘要。\n\n## 核心事实\n- {marker} [[src:u0]]"))
     page = await env.wiki_svc.upsert_page(
         env.owner, aid, page_key="页X", title="页X", body_md=new_body,
         expected_updated_at=await _token(env, aid))

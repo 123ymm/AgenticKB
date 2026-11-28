@@ -270,6 +270,7 @@ async def test_404_anti_probe_non_member(env):
 async def test_put_validation_422_loc(env):
     """422 定位断言：缺 title / 非法 page_type → loc=["body",字段]；非法 hex
     path → 422 invalid_page_key；专页缺必填键 → 422 invalid_frontmatter:字段。"""
+    env.wdb.schemas[WID] = (await env.wdb.get_schema(WID, draft=True))["schema"]
     r = await env.client.put(
         f"/api/artifacts/{WID}/wiki/page/{_hex('x')}", json={"body_md": "无标题"})
     assert r.status_code == 422
@@ -284,7 +285,8 @@ async def test_put_validation_422_loc(env):
     r = await env.client.put(
         f"/api/artifacts/{WID}/wiki/page/{_hex('x')}",
         json={"title": "t", "page_type": "unregistered"})
-    assert r.status_code == 422 and "invalid_page_type" in r.text
+    assert r.status_code == 200
+    assert any(issue["code"] == "invalid_page_type" for issue in r.json()["diagnostics"])
 
     r = await env.client.put(
         f"/api/artifacts/{WID}/wiki/page/zz-not-hex",
@@ -295,15 +297,15 @@ async def test_put_validation_422_loc(env):
         f"/api/artifacts/{WID}/wiki/page/{_hex('矛盾')}",
         json={"title": "矛盾页", "page_type": "contradiction",
               "frontmatter": {"claim_b": "B", "severity": "low"}})
-    assert r.status_code == 422
-    assert "invalid_frontmatter:claim_a" in r.text
+    assert r.status_code == 200
+    assert any(issue.get("field_key") == "claim_a" for issue in r.json()["diagnostics"])
 
     # glossary 缺 term 同口径
     r = await env.client.put(
         f"/api/artifacts/{WID}/wiki/page/{_hex('词条')}",
         json={"title": "词条页", "page_type": "glossary", "frontmatter": {}})
-    assert r.status_code == 422
-    assert "invalid_frontmatter:term" in r.text
+    assert r.status_code == 200
+    assert any(issue.get("field_key") == "term" for issue in r.json()["diagnostics"])
 
 
 async def test_stale_token_maps_409(env):

@@ -36,6 +36,8 @@ from typing import Any
 from knowledge_mining.mining.kb.db import KbDB
 from knowledge_mining.mining.kb.db_wiki import WikiError
 
+from knowledge_mining.mining.kb.wiki_validation import WIKI_SOURCE_OWNERSHIP
+
 logger = logging.getLogger(__name__)
 
 #: 单 kb 版「当前知识」CTE——latest 段与 kb/db.KbDB._CURRENT_SNAPSHOT_CTE
@@ -381,7 +383,7 @@ class CompileInputsDB:
         """
         async with self._pool.connection() as conn:
             cur = await conn.execute(
-                """WITH pv AS (
+                f"""WITH pv AS (
                         SELECT DISTINCT e->>'kb_id' AS kb_id,
                                         e->>'snapshot_id' AS snapshot_id
                         FROM kb_wiki_pages p
@@ -406,16 +408,7 @@ class CompileInputsDB:
                     JOIN asset_retrieval_units_v2 u
                       ON u.representation_id = %(u)s
                      AND u.snapshot_id = pv.snapshot_id
-                    WHERE EXISTS (
-                        SELECT 1 FROM asset_build_document_snapshots bs
-                        JOIN asset_builds b ON b.id = bs.build_id
-                        JOIN asset_documents d ON d.id = bs.document_id
-                         AND d.kb_id = b.kb_id AND d.deleted_at IS NULL
-                        WHERE bs.document_snapshot_id = u.snapshot_id
-                          AND b.kb_id = pv.kb_id
-                          AND b.status IN ('validated', 'published')
-                          AND bs.selection_status = 'active'
-                    )
+                    WHERE {WIKI_SOURCE_OWNERSHIP}
                     ORDER BY pv.kb_id""",
                 {"a": artifact_id, "u": unit_id,
                  "revs": [int(r) for r in (revisions or [])],

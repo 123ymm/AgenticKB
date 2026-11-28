@@ -11,7 +11,8 @@ WikiKey = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,63}$")]
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 Instruction = Annotated[str, StringConstraints(max_length=4000)]
 PositiveCount = Annotated[int, Field(gt=0, strict=True)]
-SYSTEM_METADATA = {"aliases", "tags", "type", "suggested_sources", "related_pages"}
+SYSTEM_METADATA = {"aliases", "tags", "type", "suggested_sources", "related_pages",
+                   "source_a", "source_b", "definition_source"}
 
 
 class _SchemaModel(BaseModel):
@@ -160,6 +161,16 @@ def wiki_page_types(schema: dict) -> dict[str, dict]:
     return {definition["key"]: definition for definition in schema["page_types"]}
 
 
+def wiki_system_locks() -> dict:
+    return {
+        definition["key"]: {
+            "block_keys": [block["key"] for block in definition["blocks"]],
+            "field_keys": [item["key"] for item in definition["metadata_fields"]],
+        }
+        for definition in legacy_wiki_schema()["page_types"] if definition["key"] != "topic"
+    }
+
+
 def validate_wiki_schema(value: WikiSchema) -> dict:
     result = value.model_dump(mode="json")
     if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > 256_000:
@@ -172,6 +183,13 @@ def validate_wiki_schema(value: WikiSchema) -> dict:
         if key == "topic":
             continue
         blocks = {block["key"]: block for block in definition["blocks"]}
+        system_blocks = {block["key"] for block in builtin["blocks"]}
+        pending = list(definition["blocks"])
+        while pending:
+            block = pending.pop()
+            if block["key"] not in system_blocks and block["required"]:
+                raise ValueError(f"内置专页新增的正文块须为可选：{key}/{block['key']}")
+            pending.extend(block["children"])
         for block in builtin["blocks"]:
             current = blocks.get(block["key"])
             if current is None or (current["kind"], current["required"]) != (block["kind"], True):

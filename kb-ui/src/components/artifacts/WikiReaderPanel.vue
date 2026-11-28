@@ -166,6 +166,8 @@
               {{ pageTypeMeta(page.page_type)?.label ?? page.page_type }}
             </span>
             <span class="wiki-reader__page-time">更新于 {{ formatTime(page.updated_at) }}</span>
+            <el-button v-if="!editing" size="small" plain data-test="wiki-export-md"
+              @click="exportMarkdown">导出 Markdown</el-button>
             <span v-if="canWrite && !editing" class="wiki-reader__page-actions">
               <el-button
                 size="small"
@@ -182,7 +184,11 @@
             </span>
           </div>
 
-          <!-- 编辑模式：markdown 源文 textarea；保存后整页标记人工修订 -->
+          <ul v-if="canWrite && page.diagnostics?.length" class="wiki-reader__diagnostics" data-test="wiki-page-diagnostics">
+            <li v-for="(issue, index) in page.diagnostics" :key="index" :class="{ 'is-error': issue.severity === 'error' }">
+              {{ issue.severity === 'error' ? '待修复' : '提示' }} · {{ issue.line ? '第 ' + issue.line + ' 行 · ' : '' }}{{ issue.message }}
+            </li>
+          </ul>
           <template v-if="editing">
             <div class="wiki-reader__edit-bar">
               <span class="wiki-reader__edit-addr">page_key：{{ selectedKey }} · 保存后记录为人工修订页</span>
@@ -195,13 +201,8 @@
                 @click="saveBody"
               >保存正文</el-button>
             </div>
-            <el-input
-              v-model="editBody"
-              type="textarea"
-              :rows="18"
-              class="wiki-reader__editor"
-              data-test="wiki-body-editor"
-            />
+            <WikiBodyEditor v-model="editBody" :artifact-id="artifactId" :page-type="page.page_type"
+              :defined="!!definitionFor(page.page_type)" :targets="sortedPages" :rows="16" class="wiki-reader__editor" />
           </template>
           <!-- 阅读模式（默认）：正文即排版（无内框），点击委托切页/复制切片 ID -->
           <article
@@ -270,7 +271,7 @@
     </template>
 
     <!-- 页面属性（结构化字段归口：标题/页型/序号/别名/标签/frontmatter JSON） -->
-    <el-dialog v-model="propsVisible" :title="propsIsNew ? '新建页面' : '页面属性'" width="620px">
+    <el-dialog v-model="propsVisible" :title="propsIsNew ? '新建页面' : '页面属性'" :width="propsIsNew ? 'min(850px, 94vw)' : '620px'">
       <el-form label-width="130px">
         <el-form-item label="标题">
           <el-input v-model="propsForm.title" data-test="wiki-title" />
@@ -296,9 +297,28 @@
           v-if="requiredKeys.length > 0"
           type="warning"
           :closable="false"
-          :title="`「${propsForm.pageType}」页必填 frontmatter 键：${requiredKeys.join('、')}——在下方 JSON 区填写`"
+          :title="`必填页面属性：${requiredKeys.join('、')}。可先存草稿，发布前补齐。`"
         />
-        <el-form-item label="frontmatter JSON">
+        <el-form-item v-for="field in metadataFields" :key="field.key" :label="field.name" :required="field.required">
+          <div class="wiki-reader__metadata-control">
+            <el-select v-if="field.type === 'boolean'" :model-value="booleanField(field.key)"
+              clearable placeholder="未填写" @update:model-value="(value: string) => setMetadata(field.key, value ? value === 'true' : undefined)">
+              <el-option label="是" value="true" />
+              <el-option label="否" value="false" />
+            </el-select>
+            <el-select v-else-if="field.type === 'enum'" :model-value="textField(field.key)" clearable
+              placeholder="请选择" @update:model-value="(value: string) => setMetadata(field.key, value || undefined)">
+              <el-option v-for="option in field.options" :key="option" :label="option" :value="option" />
+            </el-select>
+            <el-input-number v-else-if="field.type === 'number'" :model-value="numberField(field.key)"
+              @update:model-value="(value: number | undefined) => setMetadata(field.key, value ?? undefined)" />
+            <el-input v-else :model-value="textField(field.key)"
+              @update:model-value="(value: string) => setMetadata(field.key, value)" />
+            <small v-if="field.description">{{ field.description }}</small>
+            <small v-if="!propsIsNew && fieldIssue(field.key)" class="wiki-reader__json-error">{{ fieldIssue(field.key) }}</small>
+          </div>
+        </el-form-item>
+        <el-form-item label="高级属性 JSON">
           <el-input
             v-model="frontmatterJson"
             type="textarea"
@@ -311,6 +331,9 @@
           </p>
         </el-form-item>
       </el-form>
+      <WikiBodyEditor v-if="propsVisible && propsIsNew" v-model="newBody" :artifact-id="artifactId"
+        :page-type="propsForm.pageType" :defined="!!definitionFor(propsForm.pageType)"
+        :targets="sortedPages" :can-propose-type="!!schemaView?.editable" @propose-type="defineTypeFromOutline" />
       <template #footer>
         <el-button @click="propsVisible = false">取消</el-button>
         <el-button
@@ -370,6 +393,7 @@ import { useArtifactsApi } from '@/api/artifacts'
 import { apiErrorDetail } from '@/api/proxyClient'
 import EmptyState from '@/components/common/EmptyState.vue'
 import WikiGraphCanvas from './WikiGraphCanvas.vue'
+import WikiBodyEditor from './WikiBodyEditor.vue'
 import { extractWikiNavTarget, extractWikiSrcUnit, renderWikiMarkdown } from '@/utils/markdown'
 import { buildWikiNeighborhood } from '@/utils/wikiGraph'
 import type {
@@ -378,6 +402,8 @@ import type {
   WikiPageMeta,
   WikiPageType,
   WikiPageTypeDefinition,
+  WikiBlockDefinition,
+  WikiSchemaEnvelope,
   WikiSearchHit,
   WikiTocSnapshotResolved,
   WikiUnitSource,
@@ -392,6 +418,7 @@ const BUILTIN_PAGE_TYPES = [
 ] as const
 
 const pageTypeDefinitions = ref<WikiPageTypeDefinition[] | null>(null)
+const schemaView = ref<WikiSchemaEnvelope | null>(null)
 const pageTypeOptions = computed(() => pageTypeDefinitions.value?.map(definition => ({
   value: definition.key,
   label: definition.name,
@@ -458,6 +485,8 @@ let searchEpoch = 0
 // ── 正文编辑（设计态）──
 const editing = ref(false)
 const editBody = ref('')
+const newBody = ref('')
+let schemaWriteToken: string | undefined
 const saving = ref(false)
 
 // ── 页面属性弹窗（设计态）──
@@ -556,6 +585,28 @@ const parsedFrontmatter = computed<Record<string, unknown> | null>(() => {
 })
 
 const frontmatterValid = computed(() => parsedFrontmatter.value !== null)
+const definitionFor = (key: string) => pageTypeDefinitions.value?.find(definition => definition.key === key)
+const metadataFields = computed(() => definitionFor(propsForm.value.pageType)?.metadata_fields ?? [])
+const fieldIssue = (key: string) => page.value?.diagnostics?.find(issue => issue.field_key === key)?.message
+function textField(key: string) {
+  const value = parsedFrontmatter.value?.[key]
+  return typeof value === 'string' ? value : ''
+}
+function booleanField(key: string) {
+  const value = parsedFrontmatter.value?.[key]
+  return typeof value === 'boolean' ? String(value) : ''
+}
+function numberField(key: string) {
+  const value = parsedFrontmatter.value?.[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+function setMetadata(key: string, value: unknown) {
+  if (!parsedFrontmatter.value) return
+  const next = { ...parsedFrontmatter.value }
+  if (value === undefined) delete next[key]
+  else next[key] = value
+  frontmatterJson.value = JSON.stringify(next, null, 2)
+}
 const requiredKeys = computed(() => {
   const key = propsForm.value.pageType
   const fields = pageTypeDefinitions.value?.find(definition => definition.key === key)?.metadata_fields
@@ -684,7 +735,8 @@ async function loadPages(): Promise<void> {
     if (artifactId !== props.artifactId) return
     pages.value = envelope.pages
     allLinks.value = linksEnv.links
-    pageTypeDefinitions.value = schema && schema.revision === envelope.revision ? schema.schema.page_types : null
+    schemaView.value = schema && schema.revision === envelope.revision ? schema : null
+    pageTypeDefinitions.value = schemaView.value?.schema.page_types ?? null
     await loadToc()
     const keepKey = selectedKey.value &&
       pages.value.some(p => p.page_key === selectedKey.value)
@@ -853,12 +905,31 @@ function startEditBody(): void {
   editing.value = true
 }
 
+async function exportMarkdown() {
+  const current = page.value
+  if (!current) return
+  try {
+    const markdown = await api.downloadWikiMarkdown(props.artifactId, current.page_key, { draft: editable.value })
+    const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }))
+    try {
+      const link = document.createElement('a')
+      link.href = url
+      link.download = current.title.replace(/[\\/:*?"<>|\s]+$/g, '').replace(/[\\/:*?"<>|]/g, '-') + '.md'
+      link.click()
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
+  } catch (error) {
+    ElMessage.error(await apiErrorDetail(error))
+  }
+}
+
 /** 保存正文：整页 upsert（属性沿用当前值）——保存后后端记人工修订。 */
 async function saveBody(): Promise<void> {
   if (!page.value) return
   saving.value = true
   try {
-    await api.upsertWikiPage(props.artifactId, selectedKey.value, {
+    const saved = await api.upsertWikiPage(props.artifactId, selectedKey.value, {
       title: page.value.title,
       page_type: page.value.page_type,
       frontmatter: page.value.frontmatter ?? {},
@@ -866,7 +937,9 @@ async function saveBody(): Promise<void> {
       ordinal: page.value.ordinal,
       expected_updated_at: props.expectedUpdatedAt,
     })
-    ElMessage.success('正文已保存（人工修订页）')
+    saved.diagnostics?.some(issue => issue.severity === 'error')
+      ? ElMessage.warning('正文已暂存。请修复校验问题后再发布。')
+      : ElMessage.success('正文已保存（人工修订页）')
     editing.value = false
     emit('changed')
     await loadPages()
@@ -899,8 +972,51 @@ function startNewPage(): void {
   propsIsNew.value = true
   propsForm.value = { title: '', pageType: 'topic', pageKey: '', aliases: '', tags: '', ordinal: sortedPages.value.length + 1 }
   frontmatterJson.value = '{}'
+  newBody.value = ''
   propsVisible.value = true
 }
+
+async function defineTypeFromOutline(blocks: WikiBlockDefinition[]) {
+  const current = schemaView.value
+  if (!current?.editable || !current.updated_at || saving.value) return
+  let name: string
+  try {
+    const answer = await ElMessageBox.prompt('以 Markdown 标题生成初始正文块。保存后可在「定义页型」中继续编辑。', '新建页型', {
+      inputValidator: value => !!value?.trim() && value.trim().length <= 120 || '请输入 1–120 个字符的页型名称',
+    })
+    name = answer.value.trim()
+  } catch {
+    return
+  }
+  const occupied = new Set(current.schema.page_types.map(definition => definition.key))
+  let index = occupied.size + 1
+  while (occupied.has('custom-' + index)) index += 1
+  const key = 'custom-' + index
+  const artifactId = props.artifactId
+  saving.value = true
+  try {
+    const saved = await api.saveWikiSchema(artifactId, {
+      ...current.schema, page_types: [...current.schema.page_types, { key, name, blocks }],
+    }, current.updated_at)
+    if (artifactId !== props.artifactId) return
+    schemaWriteToken = saved.artifact_updated_at
+    schemaView.value = saved
+    pageTypeDefinitions.value = saved.schema.page_types
+    propsForm.value.pageType = key
+    ElMessage.success('页型已保存，可用新页型重新匹配正文块。')
+  } catch (error) {
+    ElMessage.error(await apiErrorDetail(error))
+  } finally {
+    saving.value = false
+  }
+}
+
+watch(propsVisible, visible => {
+  if (!visible && schemaWriteToken) {
+    schemaWriteToken = undefined
+    emit('changed')
+  }
+})
 
 async function removePage(meta: WikiPageMeta): Promise<void> {
   try {
@@ -948,7 +1064,7 @@ async function saveProps(): Promise<void> {
   }
   const prev = propsIsNew.value ? null : page.value
   const bodyMd = !prev
-    ? `# ${title}\n\n请填写知识正文。`
+    ? (newBody.value || `# ${title}\n\n请填写知识正文。`)
     : title === prev.title
       ? (prev.body_md ?? '')
       : retitleBody(prev.body_md ?? '', prev.title, title)
@@ -963,9 +1079,12 @@ async function saveProps(): Promise<void> {
       body_md: bodyMd,
       ordinal: propsForm.value.ordinal,
       ...(explicitKey ? { page_key: explicitKey } : {}),
-      expected_updated_at: props.expectedUpdatedAt,
+      expected_updated_at: schemaWriteToken ?? props.expectedUpdatedAt,
     })
-    ElMessage.success(`已保存「${saved.title}」`)
+    saved.diagnostics?.some(issue => issue.severity === 'error')
+      ? ElMessage.warning('页面已暂存。请修复校验问题后再发布。')
+      : ElMessage.success(`已保存「${saved.title}」`)
+    schemaWriteToken = undefined
     propsVisible.value = false
     emit('changed')
     await loadPages()
@@ -1355,6 +1474,9 @@ defineExpose({ reload: loadPages, selectPage, currentPageKey: computed(() => sel
 .wiki-reader__edit-addr { flex: 1; font-size: 12px; color: var(--kb-text-tertiary); }
 .wiki-reader__edit-bar .el-button + .el-button { margin-left: 0; }
 .wiki-reader__editor { margin: 0 24px 16px; }
+.wiki-reader__diagnostics { margin: 4px 24px 12px; padding-left: 18px; color: var(--el-color-warning); font-size: 13px; }
+.wiki-reader__diagnostics .is-error { color: var(--el-color-danger); }
+.wiki-reader__metadata-control { display: grid; width: 100%; gap: 4px; }
 .wiki-reader__editor :deep(textarea) { font-family: Consolas, 'Microsoft YaHei', monospace; font-size: 12.5px; line-height: 1.8; }
 
 .wiki-reader__doc { flex: 1; padding: 8px 24px 26px; overflow-wrap: anywhere; }

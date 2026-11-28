@@ -8,53 +8,25 @@ service 转出、WikiLifecycle.publish 复用——仅 kind=wiki 走该路径）
 from __future__ import annotations
 
 import logging
-import re
 from typing import Any
 
 from knowledge_mining.mining.kb.db_wiki import WikiError, normalize_page_key
+from knowledge_mining.mining.kb.wiki_markdown import wiki_references
+from knowledge_mining.mining.kb.wiki_validation import (
+    density_streak, wiki_diagnostic_messages,
+)
 
 logger = logging.getLogger(__name__)
-
-#: 密度告警阈值（63号 §4.4：连续 ≥3 事实句无引用）。
-DENSITY_STREAK = 3
 
 #: 专页数量上限（术语 30 / 待解 20——超出截断记 stats）。
 GLOSSARY_CAP = 30
 OPEN_QUESTION_CAP = 20
 
-#: 行内引用标记 ``[[src:representation_id]]``（与 db_wiki._WIKI_LINK_RE 的
-#: src 跳过口径互补——本模块专抽 src 形态做存在性校验）。
-_SRC_REF_RE = re.compile(r"\[\[src:([^\[\]]+)\]\]")
-
-
 def extract_src_refs(body_md: str) -> list[str]:
-    """抽正文行内引用 ``[[src:id]]`` → 去重保序 id 列表（存在性校验素材）。"""
-    seen: set[str] = set()
-    out: list[str] = []
-    for m in _SRC_REF_RE.finditer(body_md or ""):
-        rid = m.group(1).strip()
-        if rid and rid not in seen:
-            seen.add(rid)
-            out.append(rid)
-    return out
-
-
-def density_streak(body_md: str) -> bool:
-    """密度 lint（§4.4）：连续 ≥DENSITY_STREAK 个 ``- `` 事实行无 ``[[src:`` →
-    True。非列表非空行（标题等）打断连续段；空行不打断（markdown 同列表）。"""
-    streak = 0
-    for line in (body_md or "").split("\n"):
-        stripped = line.strip()
-        if stripped.startswith("- "):
-            if "[[src:" in stripped:
-                streak = 0
-            else:
-                streak += 1
-                if streak >= DENSITY_STREAK:
-                    return True
-        elif stripped:
-            streak = 0
-    return False
+    return list(dict.fromkeys(
+        target[4:].strip() for target, _, _ in wiki_references(body_md)
+        if target.startswith("src:")
+    ))
 
 
 def toc_validation_error(obj: Any) -> str | None:
@@ -274,57 +246,9 @@ def tags_from_label(label: str, fallback: str) -> list[str]:
 async def validate_pages_for_publish(
     wdb: Any, artifact_id: str,
 ) -> tuple[list[str], list[str]]:
-    """发布前对 rev0 全页的确定性校验（决策7；WikiLifecycle.publish 复用）。
-
-    返回 (blocking, warnings)：
-    - 任何页行内 ``[[src:]]`` 悬空（∉ 该页 provenance unit_ids ∪ 全 rev0
-      provenance 并集）→ blocking（§4.4 铁律：LLM 只复核不判存在性）。
-      **悬空口径分层（审查 F3+Minor）**：编译期（page_flags）用页簇成员
-      并集（严，与 provenance 记账同口径——跨簇引用编译期即捕获）；本函数
-      收窄到 rev0 provenance 并集——发布时拿不到编译语料/簇账，rev0 内证
-      有据即放行（err-safe 方向为放行），有意分层非不一致；
-    - machine **topic** 页 provenance 空 → blocking（机器可查来源账硬性）；
-    - manual 页 provenance 空 → warning（记录偏差：设计「硬性」降警告——批次2
-      编辑器无 provenance 录入 UI，硬阻断封死人工页发布路径；补录入 UI 后可
-      收紧）；
-    - 密度（连续 ≥3 事实句无引用）→ warning（告警不阻断）；
-    - 专页宽免：contradiction/open_question/glossary 的 machine 页不参与
-      provenance 门（来源账在 frontmatter source_a/source_b/
-      definition_source）。contradiction 页的 provenance 取双方来源页并集，
-      通常非空但来源页自身无 provenance 时可为空——一律按专页宽免处理，
-      不做非空断言。
-    """
-    blocking: list[str] = []
-    warnings: list[str] = []
-    listing = await wdb.list_pages(artifact_id, revision=0)
-    pages: list[dict[str, Any]] = []
-    for meta in listing:
-        page = await wdb.get_page(artifact_id, 0, str(meta["page_key"]))
-        if page is not None:
-            pages.append(page)
-    union_ids: set[str] = set()
-    for page in pages:
-        for entry in page.get("provenance") or []:
-            if isinstance(entry, dict):
-                union_ids.update(
-                    str(u) for u in (entry.get("unit_ids") or []))
-    for page in pages:
-        key = str(page.get("page_key") or "")
-        origin = str(page.get("origin") or "")
-        page_type = str(page.get("page_type") or "topic")
-        provenance = page.get("provenance") or []
-        body = str(page.get("body_md") or "")
-        dangling = [r for r in extract_src_refs(body) if r not in union_ids]
-        if dangling:
-            blocking.append(f"{key}: 悬空引用 {dangling[:5]}")
-        if page_type == "topic":
-            if origin == "machine" and not provenance:
-                blocking.append(f"{key}: machine 页 provenance 缺失")
-            elif origin == "manual" and not provenance:
-                warnings.append(f"{key}: 人工页未登记 provenance")
-        if density_streak(body):
-            warnings.append(f"{key}: 密度告警（连续≥3 事实句无引用）")
-    return blocking, warnings
+    """Present the shared publication diagnostics in the legacy string format."""
+    issues = await wdb.draft_diagnostics(artifact_id)
+    return wiki_diagnostic_messages(issues, "error"), wiki_diagnostic_messages(issues, "warning")
 
 
 # ------------------------------------------------- 页写与专页生成（模板）

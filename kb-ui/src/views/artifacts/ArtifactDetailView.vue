@@ -128,6 +128,7 @@
             @changed="reloadAll"
           />
           <WikiReaderPanel
+            ref="wikiDraftReader"
             :key="`design-${artifactId}-${artifact.updated_at}`"
             :artifact-id="artifactId"
             :can-write="canWrite"
@@ -314,12 +315,13 @@
       :kind="artifact?.kind"
       @published="reloadAll"
       @changed="reload"
+      @locate-wiki-page="locateWikiPage"
     />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ArrowLeft, Edit, EditPen, Reading, Timer, User } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -360,6 +362,14 @@ useDocumentTitle(() => artifact.value?.title || '知识制品')
 const loading = ref(false)
 const loadError = ref('')
 const activeTab = ref<'design' | 'runtime' | 'members' | 'versions'>('design')
+const wikiDraftReader = ref<InstanceType<typeof WikiReaderPanel> | null>(null)
+
+async function locateWikiPage(pageKey: string) {
+  activeTab.value = 'design'
+  await nextTick()
+  await wikiDraftReader.value?.selectPage(pageKey)
+  wikiDraftReader.value?.$el.scrollIntoView?.({ block: 'start' })
+}
 
 // 运行态只读行（非 draft，服务端分页）+ 运行态列（发布定格快照，懒加载）
 const runtimeRows = ref<ArtifactRow[]>([])

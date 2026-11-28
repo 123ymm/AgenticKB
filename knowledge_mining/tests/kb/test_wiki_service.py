@@ -22,7 +22,10 @@ from knowledge_mining.mining.kb.db_wiki import (
     chunk_page_for_units,
 )
 from knowledge_mining.mining.infra.llm_task_client import LlmTaskError
-from knowledge_mining.mining.kb.wiki_schema import legacy_wiki_schema, wiki_page_types
+from knowledge_mining.mining.kb.wiki_schema import legacy_wiki_schema
+from knowledge_mining.mining.kb.wiki_validation import (
+    provenance_ids, wiki_diagnostic_messages, wiki_page_diagnostics,
+)
 from knowledge_mining.mining.kb.services.artifact_service import (
     ArtifactForbidden,
     ArtifactService,
@@ -142,9 +145,6 @@ class FakeWikiDB:
         updated_by: str = "", expected_updated_at=None,
     ) -> dict:
         self._assert_expected(artifact_id, expected_updated_at)
-        schema = (await self.get_schema(artifact_id, draft=True))["schema"]
-        if page_type not in wiki_page_types(schema):
-            raise WikiError("invalid_page_type")
         row = {
             "page_key": page_key, "title": title, "page_type": page_type,
             "frontmatter": dict(frontmatter or {}), "body_md": body_md,
@@ -154,7 +154,12 @@ class FakeWikiDB:
         }
         self.pages.setdefault(artifact_id, {}).setdefault(0, {})[page_key] = row
         self._touch(artifact_id)
-        return dict(row)
+        return {**row, "diagnostics": await self.draft_diagnostics(artifact_id, only_page=page_key)}
+
+    async def draft_diagnostics(self, artifact_id: str, *, only_page: str | None = None) -> list[dict]:
+        pages = list(self.pages.get(artifact_id, {}).get(0, {}).values())
+        return wiki_page_diagnostics(pages, self.schemas.get(artifact_id),
+                                     provenance_ids(pages), only_page=only_page)
 
     async def delete_page(
         self, artifact_id: str, page_key: str, *, expected_updated_at=None,
@@ -341,6 +346,10 @@ class FakeWikiDB:
         rev0 = self.pages.get(artifact_id, {}).get(0, {})
         if not rev0:
             raise WikiError("wiki_no_pages")
+        issues = await self.draft_diagnostics(artifact_id)
+        blocking = wiki_diagnostic_messages(issues, "error")
+        if blocking:
+            raise WikiError("publish_validation_failed:" + "; ".join(blocking))
         page_revs = self.pages.get(artifact_id, {})
         new_rev = max(
             int(art["current_revision"]),
@@ -380,7 +389,7 @@ class FakeWikiDB:
         art["draft_open"] = False
         self._touch(artifact_id)
         return {"revision": new_rev, "page_count": len(rev0),
-                "warnings": toc_warnings}
+                "warnings": wiki_diagnostic_messages(issues, "warning") + toc_warnings}
 
     async def rollback_to(
         self, artifact_id: str, revision: int, *, expected_updated_at=None,
@@ -633,49 +642,20 @@ async def test_upsert_ensure_draft_opens_and_checkout():
 
 # ------------------------------------------------------- 专页 frontmatter
 
-async def test_frontmatter_validation_four_types():
-    """63号 §4.3 专页校验：contradiction（claim_a/claim_b/severity 枚举）/
-    open_question（question 以？或?结尾 + priority）/ glossary（term）；
-    topic 无强制键；page_type 非法 → invalid_page_type。"""
+async def test_draft_reports_metadata_errors_without_rejecting_the_page():
     env = _wiki_env()
+    env.wdb.schemas[WID] = legacy_wiki_schema()
+    for kind, field, values in (
+        ("contradiction", "severity", {"claim_a": "A", "claim_b": "B", "severity": "critical"}),
+        ("open_question", "question", {"question": "怎么切流", "priority": "high"}),
+        ("glossary", "term", {}),
+    ):
+        saved = await _put_page(env, title=kind, page_type=kind, frontmatter=values)
+        assert saved["frontmatter"] == values
+        assert any(issue.get("field_key") == field for issue in saved["diagnostics"])
 
-    # contradiction 正反例
-    with pytest.raises(WikiError, match="invalid_frontmatter:claim_a"):
-        await _put_page(env, title="矛盾1", page_type="contradiction",
-                        frontmatter={"claim_b": "B", "severity": "low"})
-    with pytest.raises(WikiError, match="invalid_frontmatter:severity"):
-        await _put_page(env, title="矛盾2", page_type="contradiction",
-                        frontmatter={"claim_a": "A", "claim_b": "B",
-                                     "severity": "critical"})
-    ok = await _put_page(env, title="矛盾3", page_type="contradiction",
-                         frontmatter={"claim_a": "A", "claim_b": "B",
-                                      "severity": "high"})
-    assert ok["page_type"] == "contradiction"
-
-    # open_question：question 结尾 / priority 必填
-    with pytest.raises(WikiError, match="invalid_frontmatter:question"):
-        await _put_page(env, title="问题1", page_type="open_question",
-                        frontmatter={"question": "怎么切流", "priority": "high"})
-    with pytest.raises(WikiError, match="invalid_frontmatter:priority"):
-        await _put_page(env, title="问题2", page_type="open_question",
-                        frontmatter={"question": "怎么切流？"})
-    await _put_page(env, title="问题3", page_type="open_question",
-                    frontmatter={"question": "怎么切流?", "priority": "high"})
-    await _put_page(env, title="问题4", page_type="open_question",
-                    frontmatter={"question": "夜间割接窗口？", "priority": "low"})
-
-    # glossary：term 必填
-    with pytest.raises(WikiError, match="invalid_frontmatter:term"):
-        await _put_page(env, title="词条1", page_type="glossary",
-                        frontmatter={"definition": "..."})
-    await _put_page(env, title="词条2", page_type="glossary",
-                    frontmatter={"term": "MOP", "definition": "作业程序"})
-
-    # topic：无强制键
-    await _put_page(env, title="普通页", page_type="topic", frontmatter={})
-
-    with pytest.raises(WikiError, match="invalid_page_type"):
-        await _put_page(env, title="坏类型", page_type="dashboard")
+    draft = await _put_page(env, title="坏类型", page_type="dashboard")
+    assert any(issue["code"] == "invalid_page_type" for issue in draft["diagnostics"])
 
 
 # ------------------------------------------------------- 链接全量重算

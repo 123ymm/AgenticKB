@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
 
 from knowledge_mining.mining.kb.auth import current_user
@@ -41,6 +42,7 @@ from knowledge_mining.mining.kb.routes.artifacts import (
 from knowledge_mining.mining.kb.services.artifact_service import ArtifactError
 from knowledge_mining.mining.kb.services.wiki_compile_service import MAX_UNITS
 from knowledge_mining.mining.kb.wiki_schema import WikiKey, WikiSchema
+from knowledge_mining.mining.kb.wiki_markdown import export_wiki_markdown
 
 router = APIRouter(prefix="/api/artifacts", tags=["wiki-artifacts"])
 
@@ -72,6 +74,19 @@ class WikiPageDeleteReq(BaseModel):
 class WikiSchemaPut(BaseModel):
     schema_json: WikiSchema
     expected_updated_at: str = Field(min_length=1)
+
+
+class WikiBlockAssignment(BaseModel):
+    start_line: int = Field(ge=0, strict=True)
+    end_line: int = Field(gt=0, strict=True)
+    block_key: WikiKey
+
+
+class WikiBodyLayoutRequest(BaseModel):
+    page_type: WikiKey
+    body_md: str = ""
+    assignments: list[WikiBlockAssignment] = Field(default_factory=list, max_length=256)
+    append_block: WikiKey | None = None
 
 
 class WikiSourcePut(BaseModel):
@@ -168,6 +183,7 @@ _WIKI_HTTP_STATUS: dict[str, int] = {
     "invalid_page_key": 422,
     "invalid_page_type": 422,
     "invalid_wiki_schema": 422,
+    "invalid_block_assignment": 422,
     "invalid_frontmatter": 422,
     "invalid_title": 422,
     "invalid_scope": 422,
@@ -275,6 +291,34 @@ async def put_schema(
         raise _map_error(exc) from None
 
 
+@router.post("/{artifact_id}/wiki/body-layout")
+async def body_layout(
+    artifact_id: str,
+    body: WikiBodyLayoutRequest,
+    user: dict[str, Any] = Depends(current_user),
+    svc: Any = Depends(get_wiki_service),
+):
+    try:
+        return await svc.body_layout(
+            user, artifact_id, body_md=body.body_md, page_type=body.page_type,
+            assignments=[item.model_dump() for item in body.assignments], append=body.append_block,
+        )
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.get("/{artifact_id}/wiki/validation")
+async def validate_draft(
+    artifact_id: str,
+    user: dict[str, Any] = Depends(current_user),
+    svc: Any = Depends(get_wiki_service),
+):
+    try:
+        return await svc.diagnostics(user, artifact_id)
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
 @router.get("/{artifact_id}/wiki/toc")
 async def get_toc(
     artifact_id: str,
@@ -348,6 +392,23 @@ async def get_page(
         return await svc.get_page(
             user=user, artifact_id=artifact_id, page_key=page_key,
             draft=draft, revision=revision)
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.get("/{artifact_id}/wiki/page/{page_key_hex}/markdown")
+async def download_markdown(
+    artifact_id: str,
+    page_key_hex: str,
+    draft: bool = Query(default=False),
+    revision: int | None = Query(default=None, ge=1),
+    user: dict[str, Any] = Depends(current_user),
+    svc: Any = Depends(get_wiki_service),
+) -> PlainTextResponse:
+    try:
+        page = await svc.get_page(user, artifact_id, decode_page_key(page_key_hex),
+                                  draft=draft, revision=revision)
+        return PlainTextResponse(export_wiki_markdown(page["body_md"]), media_type="text/markdown")
     except (ArtifactError, WikiError) as exc:
         raise _map_error(exc) from None
 

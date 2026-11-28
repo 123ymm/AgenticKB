@@ -8,8 +8,8 @@ Stub 钉死四方法契约）：发布事务（WikiDB 自带全部门禁）→ �
 
 WikiService：页面编辑编排。权限前置复用 ArtifactService._assert_role +
 模块级 _check_freshness + WikiDB.ensure_draft（wiki 专有 checkout）；origin
-恒 'manual'（63号 §3.2——machine 只能由批次3编译管线产生）；专页 frontmatter
-严格校验（§4.3）；每次页写后全量重算链接表（Task 1 质量审查定稿：replace-by-
+恒 'manual'（63号 §3.2——machine 只能由批次3编译管线产生）；草稿保存时
+返回校验结果；每次页写后全量重算链接表（Task 1 质量审查定稿：replace-by-
 page 模式下 alias 归一与 broken 状态才能全局一致，页量 ≤200 成本可忽略）。
 
 embedding 后置（§5.1 共享 llm_service 基建）：LlmTaskClient 是同步阻塞客户端
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 from typing import Any
 
@@ -34,11 +35,9 @@ from knowledge_mining.mining.kb.db_wiki import (
 # 直连先例——单向下依赖：db_wiki_toc → db_wiki，与本模块无环）。
 from knowledge_mining.mining.kb.db_wiki_toc import validate_toc
 from knowledge_mining.mining.kb.wiki_source_cursor import decode_cursor, encode_cursor
-from knowledge_mining.mining.kb.wiki_schema import WikiSchema, validate_wiki_schema
-# 批次3决策7：发布前确定性校验。直连 wiki_compile_pages（校验函数权威定义
-# 处——经 wiki_compile_service 转出多一层间接，审查 Minor；单向下依赖无环）。
-from knowledge_mining.mining.kb.services.wiki_compile_pages import (
-    validate_pages_for_publish,
+from knowledge_mining.mining.kb.wiki_schema import WikiSchema, validate_wiki_schema, wiki_page_types, wiki_system_locks
+from knowledge_mining.mining.kb.wiki_markdown import (
+    append_wiki_block, apply_wiki_block_assignments, wiki_body_layout,
 )
 from knowledge_mining.mining.kb.services.artifact_service import (
     ArtifactError,
@@ -178,22 +177,9 @@ class WikiLifecycle:
         self, user: dict[str, Any], art_row: dict[str, Any], *,
         change_summary: str, expected_updated_at: Any = None,
     ) -> dict[str, Any]:
-        """发布：diff 在事务前取（发布后 rev0 已清，六平键变全零）→ 批次3
-        决策7 发布校验（rev0 全页确定性校验：blocking 阻断；warnings 随响应
-        携带）→ wdb.publish 事务（门禁/GREATEST 版本号/pages+links 复制/清
-        rev0/拨指针）→ 提交后 units 投影 + embedding 异步拉起（投影失败不
-        回滚发布，只记日志）。返回 {revision, row_count=page_count, diff 三
-        计数, warnings}（表格 publish 同形——其路径不经本协作者，不受校验
-        影响）。"""
+        """先读取差异，再由发布事务校验并冻结草稿。提交后投影检索单元和拉起 embedding。"""
         artifact_id = str(art_row["artifact_id"])
         diff = await self._wdb.diff_draft_vs_current(artifact_id)
-        # 决策7：发布前校验（在事务外——失败零副作用；InvalidOperation 带
-        # 详情后缀由 routes/artifacts._map_error 特判 409）。
-        blocking, warnings = await validate_pages_for_publish(
-            self._wdb, artifact_id)
-        if blocking:
-            raise InvalidOperation(
-                "publish_validation_failed:" + "; ".join(blocking[:10]))
         try:
             result = await self._wdb.publish(
                 artifact_id, change_summary=change_summary,
@@ -219,7 +205,7 @@ class WikiLifecycle:
                 "changed_count": diff["changed_count"],
             },
             # toc 解析警示（66号批次1目录定版）并入既有校验 warnings 同构透传
-            "warnings": warnings + list(result.get("warnings") or []),
+            "warnings": list(result.get("warnings") or []),
         }
 
     async def rollback_to(
@@ -380,34 +366,6 @@ class WikiService:
         await self._wdb.ensure_draft(artifact_id)
         return artifact
 
-    @staticmethod
-    def _validate_frontmatter(page_type: str, frontmatter: dict[str, Any]) -> None:
-        """专页 frontmatter 必填键校验（63号 §4.3）：contradiction 必含
-        claim_a/claim_b/severity(∈low|medium|high)；open_question 必含
-        question(以？或?结尾)/priority；glossary 必含 term；topic 无强制键。
-        违规 → WikiError("invalid_frontmatter:字段名")。"""
-        fm = frontmatter if isinstance(frontmatter, dict) else {}
-
-        def _require(field: str) -> None:
-            value = fm.get(field)
-            if value is None or (isinstance(value, str) and not value.strip()):
-                raise WikiError(f"invalid_frontmatter:{field}")
-
-        if page_type == "contradiction":
-            _require("claim_a")
-            _require("claim_b")
-            if fm.get("severity") not in ("low", "medium", "high"):
-                raise WikiError("invalid_frontmatter:severity")
-        elif page_type == "open_question":
-            question = fm.get("question")
-            if not isinstance(question, str) or not question.strip() \
-                    or not question.rstrip().endswith(("?", "？")):
-                raise WikiError("invalid_frontmatter:question")
-            _require("priority")
-        elif page_type == "glossary":
-            _require("term")
-        # topic：无强制键
-
     async def _recompute_all_links(self, artifact_id: str) -> None:
         """全量重算 rev0 边表：get_page 拿全页（含 body_md/frontmatter——
         list_pages 是不含 body_md 的轻量清单）→ compute_page_edges（alias 归一
@@ -470,7 +428,8 @@ class WikiService:
     ) -> dict[str, Any]:
         roles = ROLE_DESIGN if draft or revision is not None else ROLE_RUNTIME_READ
         await self._artifacts._assert_role(user, artifact_id, *roles)
-        return await self._wdb.get_schema(artifact_id, draft=draft, revision=revision)
+        response = await self._wdb.get_schema(artifact_id, draft=draft, revision=revision)
+        return {**response, "system_locks": wiki_system_locks()}
 
     async def save_schema(
         self, user: dict[str, Any], artifact_id: str, schema: WikiSchema, *,
@@ -481,10 +440,32 @@ class WikiService:
             normalized = validate_wiki_schema(schema)
         except ValueError as exc:
             raise WikiError(f"invalid_wiki_schema:{exc}") from None
-        return await self._wdb.save_schema(
+        response = await self._wdb.save_schema(
             artifact_id, normalized, updated_by=str(user["id"]),
             expected_updated_at=_expected_dt(expected_updated_at),
         )
+        return {**response, "system_locks": wiki_system_locks()}
+
+    async def diagnostics(self, user: dict[str, Any], artifact_id: str) -> dict:
+        await self._artifacts._assert_role(user, artifact_id, *ROLE_DESIGN)
+        return {"diagnostics": await self._wdb.draft_diagnostics(artifact_id)}
+
+    async def body_layout(
+        self, user: dict[str, Any], artifact_id: str, *, body_md: str, page_type: str,
+        assignments: list[dict], append: str | None,
+    ) -> dict:
+        response = await self.schema(user, artifact_id, draft=True)
+        definition = wiki_page_types(response["schema"]).get(page_type)
+        if definition is None:
+            raise WikiError("invalid_page_type")
+        try:
+            if assignments:
+                body_md = apply_wiki_block_assignments(body_md, definition, assignments)
+            if append is not None:
+                body_md = append_wiki_block(body_md, definition, append)
+        except ValueError as exc:
+            raise WikiError(f"invalid_block_assignment:{exc}") from None
+        return {"body_md": body_md, **wiki_body_layout(body_md, definition)}
 
     # ------------------------------------------------------ 页面写
 
@@ -504,8 +485,8 @@ class WikiService:
           旧页）：PUT 路由的 path 键经 address_key 传入，显式 page_key 与其
           不同且新键已被其他页占用 → page_key_conflict。
         - origin 恒 'manual'（63号 §3.2——更新已有 machine 页同样翻 manual）。
-        - provenance/flags/ordinal 更新时未传 → 保留库中现值；frontmatter 必
-          传（None 视为 {}）；专页按 §4.3 严格校验。
+        - provenance/flags/ordinal 更新时未传 → 保留库中现值。frontmatter
+          缺省为 {}；符合 JSON 形状的草稿可暂存并返回校验问题。
         """
         await self._design_session(user, artifact_id, expected_updated_at)
         if not isinstance(title, str) or not title.strip():
@@ -516,7 +497,10 @@ class WikiService:
             frontmatter = {}
         if not isinstance(frontmatter, dict):
             raise WikiError("invalid_frontmatter")
-        self._validate_frontmatter(page_type, frontmatter)
+        try:
+            json.dumps(frontmatter, allow_nan=False)
+        except (TypeError, ValueError):
+            raise WikiError("invalid_frontmatter") from None
 
         if page_key is None:
             key = normalize_page_key(title)
@@ -532,7 +516,7 @@ class WikiService:
         if ordinal is None:
             ordinal = (int(existing["ordinal"]) if existing is not None
                        else await self._wdb.count_pages(artifact_id, 0) + 1)
-        await self._wdb.upsert_page(
+        page = await self._wdb.upsert_page(
             artifact_id, page_key=key, title=title.strip(),
             page_type=page_type, frontmatter=frontmatter,
             body_md=body_md or "",
@@ -546,9 +530,6 @@ class WikiService:
             expected_updated_at=_expected_dt(expected_updated_at),
         )
         await self._recompute_all_links(artifact_id)
-        page = await self._wdb.get_page(artifact_id, 0, key)
-        if page is None:   # 防御：刚写完必在（并发极端路径被删）
-            raise WikiError("page_not_found")
         return page
 
     async def delete_page(
@@ -595,6 +576,8 @@ class WikiService:
                     if rev > 0 else None)
         if page is None:
             raise WikiError("page_not_found")
+        if draft and rev == 0:
+            page["diagnostics"] = await self._wdb.draft_diagnostics(artifact_id, only_page=page_key)
         return page
 
     async def list_links(
