@@ -64,8 +64,6 @@ interface ReaderVm {
   propsForm: { title: string; pageType: string }
   pageTypeOptions: { value: string; label: string }[]
   removePage: (meta: WikiPageMeta) => Promise<void>
-  onDragStart: (key: string) => void
-  moveDraggedTo: (sectionIndex: number, insertAt: number) => void
   saveToc: () => Promise<void>
   tocDirty: boolean
 }
@@ -113,6 +111,7 @@ function mountReader(canWrite = false): VueWrapper {
     global: {
       // el-dialog 桩渲染默认+footer 插槽（Q01 溯源弹层内容可达）
       stubs: {
+        WikiDirectoryTree: false,
         ElDialog: {
           // 不硬编码 data-test——组件上的 data-test 经 attrs 透传到各自桩根
           template: '<div class="el-dialog-stub"><slot /><slot name="footer" /></div>',
@@ -615,7 +614,7 @@ describe('WikiReaderPanel 设计态（统一视图写入口）', () => {
     // 目录写入口：新建页/新增节/删除页；拖拽开启（draggable）
     expect(wrapper.find('[data-test="wiki-new-page"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="wiki-toc-add-section"]').exists()).toBe(true)
-    expect(wrapper.findAll('[data-test="wiki-reader-toc-item"]')[0].attributes('draggable')).toBe('true')
+    expect(wrapper.find('[data-node-id][draggable="true"]').exists()).toBe(true)
   })
 
   it('编辑正文：进入 markdown 编辑态 → upsert 整页（属性沿用）→ 刷新回阅读', async () => {
@@ -707,7 +706,7 @@ describe('WikiReaderPanel 设计态（统一视图写入口）', () => {
     expect(state.api.listWikiPages).toHaveBeenCalledTimes(2)   // 删除后刷新
   })
 
-  it('目录拖拽调整：拖到目标节目标位 → dirty → 保存 PUT 节构', async () => {
+  it('拖动页面到分组内，保存节点 ID 和页面键', async () => {
     state.api.getWikiToc.mockResolvedValueOnce({
       sections: [
         { section_title: '基础', page_keys: ['glossary-mop'] },
@@ -719,9 +718,15 @@ describe('WikiReaderPanel 设计态（统一视图写入口）', () => {
     await flushPromises()
     const vm = wrapper.vm as unknown as ReaderVm
 
-    // glossary-mop 从「基础」拖到「进阶」尾部（节 1，位 1）
-    vm.onDragStart('glossary-mop')
-    vm.moveDraggedTo(1, 1)
+    const moved = wrapper.get('[data-node-id="legacy-page-0-0"]')
+    const target = wrapper.get('[data-node-id="legacy-group-1"]')
+    const dragData = new Map<string, string>()
+    const dataTransfer = {
+      setData: (key: string, value: string) => dragData.set(key, value),
+      getData: (key: string) => dragData.get(key),
+    }
+    await moved.trigger('dragstart', { dataTransfer })
+    await target.trigger('drop', { dataTransfer, clientY: 0.5 })
     await flushPromises()
     expect(vm.tocDirty).toBe(true)
     expect(wrapper.find('[data-test="wiki-toc-save"]').exists()).toBe(true)
@@ -729,9 +734,13 @@ describe('WikiReaderPanel 设计态（统一视图写入口）', () => {
     await vm.saveToc()
     await flushPromises()
     expect(state.api.saveWikiToc).toHaveBeenCalledWith('art-1', {
-      sections: [
-        { section_title: '基础', page_keys: [] },
-        { section_title: '进阶', page_keys: ['home', 'glossary-mop'] },
+      format_version: 2,
+      nodes: [
+        { type: 'group', node_id: 'legacy-group-0', title: '基础', children: [] },
+        { type: 'group', node_id: 'legacy-group-1', title: '进阶', children: [
+          { type: 'page', node_id: 'legacy-page-1-0', page_key: 'home' },
+          { type: 'page', node_id: 'legacy-page-0-0', page_key: 'glossary-mop' },
+        ] },
       ],
       expected_updated_at: 'toc-tok-1',
     })

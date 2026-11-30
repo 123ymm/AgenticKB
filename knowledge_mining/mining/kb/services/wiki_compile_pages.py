@@ -263,6 +263,7 @@ async def write_machine_page(
     wdb: Any, artifact_id: str, *, page_key: str, title: str,
     page_type: str, frontmatter: dict[str, Any], body_md: str,
     provenance: list[Any], flags: dict[str, Any], ordinal: int, user: str,
+    preserve_existing: bool = False,
 ) -> str:
     """origin 保护写（§3.2）：rev0 同键 manual → 'conflict'（不碰）；否则
     machine UPSERT（覆盖旧 machine 页=重编译语义）。expected_updated_at 恒
@@ -270,13 +271,21 @@ async def write_machine_page(
     existing = await wdb.get_page(artifact_id, 0, page_key)
     if existing is not None and str(existing.get("origin") or "") == "manual":
         return "conflict"
-    await wdb.upsert_page(
-        artifact_id, page_key=page_key, title=title,
-        page_type=page_type, frontmatter=frontmatter,
-        body_md=body_md, provenance=provenance, flags=flags,
-        ordinal=ordinal, origin="machine", updated_by=user,
-        expected_updated_at=None,
-    )
+    if preserve_existing and existing is not None:
+        return "reused"
+    options = {"insert_only": True} if preserve_existing else {}
+    try:
+        await wdb.upsert_page(
+            artifact_id, page_key=page_key, title=title,
+            page_type=page_type, frontmatter=frontmatter,
+            body_md=body_md, provenance=provenance, flags=flags,
+            ordinal=ordinal, origin="machine", updated_by=user,
+            expected_updated_at=None, **options,
+        )
+    except WikiError as exc:
+        if preserve_existing and exc.code == "stale_artifact":
+            return "conflict"
+        raise
     return "written"
 
 
@@ -285,7 +294,7 @@ async def write_derived_pages(
     glossary: list[dict[str, Any]],
     open_questions: list[dict[str, Any]],
     provenance_by_key: dict[str, list[Any]],
-    written: list[dict[str, Any]],
+    written: list[dict[str, Any]], *, preserve_existing: bool = False,
 ) -> dict[str, Any]:
     """专页生成（代码模板非逐页 LLM）：contradiction（质量步）/open_question
     （质量缺口+prepare 问题合并，cap 20）/glossary（prepare 术语表，cap 30）。
@@ -335,11 +344,11 @@ async def write_derived_pages(
                 list(provenance_by_key.get(key_a) or [])
                 + list(provenance_by_key.get(key_b) or [])),
             flags={}, ordinal=_ORDINAL_CONTRADICTION + contradictions,
-            user=user,
+            user=user, preserve_existing=preserve_existing,
         )
         if outcome == "written":
             contradictions += 1
-        else:
+        elif outcome == "conflict":
             conflicts_note.append(title)
 
     # 待解页：质量缺口在前 + prepare 开放问题在后，cap 合计 20
@@ -378,10 +387,11 @@ async def write_derived_pages(
             },
             body_md=body, provenance=[], flags={},
             ordinal=_ORDINAL_OPEN_QUESTION + open_question_pages, user=user,
+            preserve_existing=preserve_existing,
         )
         if outcome == "written":
             open_question_pages += 1
-        else:
+        elif outcome == "conflict":
             conflicts_note.append(title)
 
     # 术语页：prepare 术语表逐条，cap 30
@@ -407,10 +417,11 @@ async def write_derived_pages(
             },
             body_md=body, provenance=[], flags={},
             ordinal=_ORDINAL_GLOSSARY + glossary_pages, user=user,
+            preserve_existing=preserve_existing,
         )
         if outcome == "written":
             glossary_pages += 1
-        else:
+        elif outcome == "conflict":
             conflicts_note.append(title)
 
     if conflicts_note:

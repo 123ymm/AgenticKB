@@ -354,7 +354,7 @@ class WikiDB:
         body_md: str = "", provenance: list[Any] | None = None,
         flags: dict[str, Any] | None = None, ordinal: int = 0,
         origin: str = "manual", updated_by: str = "",
-        expected_updated_at: Any = None,
+        expected_updated_at: Any = None, insert_only: bool = False,
     ) -> dict[str, Any]:
         """单事务写页（rev0=设计态工作区，revision 固定 0）：FOR UPDATE 锁 +
         expected_updated_at 全精度比对（失配 stale_artifact；None 跳过——对齐
@@ -394,6 +394,7 @@ class WikiDB:
                            ordinal = EXCLUDED.ordinal,
                            updated_at = now(),
                            updated_by = EXCLUDED.updated_by
+                       WHERE NOT %(insert_only)s
                        RETURNING page_key, title, page_type, frontmatter,
                                  body_md, origin, provenance, flags, ordinal,
                                  updated_at, updated_by""",
@@ -404,9 +405,13 @@ class WikiDB:
                         "pv": _json(provenance or []),
                         "fl": _json(flags or {}),
                         "ord": int(ordinal), "u": updated_by,
+                        "insert_only": insert_only,
                     },
                 )
-                row = dict(await cur.fetchone())  # type: ignore[arg-type]
+                saved = await cur.fetchone()
+                if saved is None:
+                    raise WikiError("stale_artifact")
+                row = dict(saved)
                 await self._touch_in_conn(conn, artifact_id)
                 pages = await self._draft_pages(conn, artifact_id, only_page=page_key)
                 row["diagnostics"] = await self._diagnose_pages(conn, artifact_id, pages, schema, only_page=page_key)
@@ -836,18 +841,28 @@ class WikiDB:
         expected_updated_at: Any = None,
         require_token_if_exists: bool = False,
     ) -> dict[str, Any]:
-        """目录草稿行写（66号批次1）：连接编排在此、写逻辑在 db_wiki_toc
-        （方法内导入防循环——先例=publish 对 resolve_toc）。编译 completed
-        钩子走 expected_updated_at=None 跳锁整体替换（编译器重编译语义：
-        新目录全量覆盖旧草稿，不与编辑令牌纠缠）。require_token_if_exists
-        语义见 db_wiki_toc.upsert_draft_toc（Task 1.4 质量审查 I-1：人工
-        PUT 传 True 把「行存在缺令牌 → 409」判定搬进锁内）。"""
-        from .db_wiki_toc import upsert_draft_toc as _upsert_toc
+        """Serialize editor saves with checkout and publication via the artifact row lock."""
+        from .db_wiki_toc import get_draft_toc, toc_page_keys, upsert_draft_toc
         async with self._pool.connection() as conn:
-            return await _upsert_toc(
-                conn, artifact_id, toc, updated_by=updated_by,
-                expected_updated_at=expected_updated_at,
-                require_token_if_exists=require_token_if_exists)
+            async with conn.transaction():
+                art = await self._lock_wiki_artifact(conn, artifact_id)
+                if require_token_if_exists:
+                    row = await get_draft_toc(conn, artifact_id) if art["draft_open"] else None
+                    if expected_updated_at != (row["updated_at"] if row else None):
+                        raise WikiError("stale_artifact")
+                    revision = 0 if art["draft_open"] else art["current_revision"]
+                    cur = await conn.execute(
+                        "SELECT page_key FROM kb_wiki_pages WHERE artifact_id = %s AND revision = %s",
+                        (artifact_id, revision),
+                    )
+                    missing = toc_page_keys(toc) - {row["page_key"] for row in await cur.fetchall()}
+                    if missing:
+                        raise WikiError("toc_unknown_page_keys:" + ",".join(sorted(missing)))
+                    await self._checkout_draft(conn, art)
+                    # This transaction holds the artifact lock across checkout and replacement.
+                    expected_updated_at = None
+                return await upsert_draft_toc(conn, artifact_id, toc, updated_by=updated_by,
+                                              expected_updated_at=expected_updated_at)
 
     async def publish(
         self, artifact_id: str, *, expected_updated_at: Any = None,
@@ -953,6 +968,7 @@ class WikiDB:
                     "DELETE FROM kb_wiki_draft_schemas WHERE artifact_id = %s",
                     (artifact_id,),
                 )
+                await conn.execute("DELETE FROM kb_wiki_tocs WHERE artifact_id = %s", (artifact_id,))
                 await conn.execute(
                     """UPDATE kb_artifacts
                        SET current_revision = %s, status = 'published',
@@ -1033,6 +1049,7 @@ class WikiDB:
                     "DELETE FROM kb_wiki_draft_schemas WHERE artifact_id = %s",
                     (artifact_id,),
                 )
+                await conn.execute("DELETE FROM kb_wiki_tocs WHERE artifact_id = %s", (artifact_id,))
                 cur = await conn.execute(
                     """UPDATE kb_artifacts
                        SET draft_open = FALSE, updated_at = now()
@@ -1058,6 +1075,7 @@ class WikiDB:
     async def _checkout_draft(self, conn: Any, art: dict) -> dict[str, Any]:
         artifact_id = art["artifact_id"]
         if not art["draft_open"]:
+            await conn.execute("DELETE FROM kb_wiki_tocs WHERE artifact_id = %s", (artifact_id,))
             if int(art["current_revision"]) > 0:
                 # checkout 前清 rev0（防御脏残留——INSERT..SELECT 撞主键）
                 await conn.execute(
@@ -1094,6 +1112,14 @@ class WikiDB:
                     (artifact_id, art["current_revision"]),
                 )
                 snapshot = await self._revision_snapshot(conn, artifact_id, art["current_revision"])
+                if snapshot and snapshot.get("toc"):
+                    from .db_wiki_toc import upsert_draft_toc, validate_toc
+                    try:
+                        saved_toc = validate_toc(snapshot["toc"])
+                    except ValueError:
+                        saved_toc = None
+                    if saved_toc is not None:
+                        await upsert_draft_toc(conn, artifact_id, saved_toc)
                 schema = self._snapshot_schema(snapshot)
                 await self._write_schema(conn, artifact_id, schema, "")
                 definitions = wiki_page_types(schema)

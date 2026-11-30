@@ -11,6 +11,10 @@
         </template>
       </div>
     </dl>
+    <div v-if="status.failed_toc_pages?.length" class="wiki-report__error">
+      <strong>以下待写页未生成，请检查素材后重新编译</strong>
+      <ul><li v-for="page in status.failed_toc_pages" :key="page.node_id">{{ page.title }}</li></ul>
+    </div>
     <div v-if="conflicts.length > 0" class="wiki-report__conflicts" data-test="wiki-compile-conflicts">
       <div class="wiki-report__conflicts-title">
         人工页冲突（机器页被跳过——请人工裁决同键页面后重编译）：
@@ -30,6 +34,7 @@ import type { WikiCompileConflict, WikiCompileStatus } from '@/types/artifacts'
  * 端点未带的键不渲染该行）。 */
 const REPORT_ROWS = [
   { key: 'pages_written', label: '写入页数' },
+  { key: 'reused_pages', label: '复用已有页' },
   { key: 'unit_count', label: '取材单元' },
   { key: 'cluster_count', label: '聚类数' },
   { key: 'embedded_ratio', label: '向量覆盖率' },

@@ -447,6 +447,44 @@ export interface WikiTocSection {
   page_hints: WikiTocPageHint[]
 }
 
+export interface WikiTocLeaf {
+  type: 'page'
+  node_id: string
+  page_key: string
+}
+
+export interface WikiCandidateLeaf extends WikiTocPageHint {
+  type: 'page'
+  node_id: string
+  page_key?: string
+}
+
+export interface WikiTocGroup<T> {
+  type: 'group'
+  node_id: string
+  title: string
+  children: WikiTreeNode<T>[]
+}
+
+export type WikiTreeNode<T> = WikiTocGroup<T> | T
+
+export interface WikiTocTree<T> {
+  format_version: 2
+  nodes: WikiTreeNode<T>[]
+}
+
+export interface WikiTocCluster {
+  cluster_id: string
+  label: string
+  members: number
+}
+
+export interface WikiCandidatePayload {
+  batch_id: string
+  toc_version: number
+  toc: WikiTocTree<WikiCandidateLeaf>
+}
+
 /** 编译状态机全集（批次3 决策1；无批时后端 404 compile_not_found）。 */
 export type WikiCompileState =
   | 'preparing' | 'awaiting_toc' | 'writing'
@@ -495,6 +533,12 @@ export interface WikiCompileStatus {
   stats?: WikiCompileStats
   conflicts?: WikiCompileConflict[]
   toc?: WikiTocSection[]
+  toc_candidate?: WikiTocTree<WikiCandidateLeaf>
+  toc_version?: number
+  toc_clusters?: WikiTocCluster[]
+  toc_page_types?: string[]
+  toc_type_labels?: Record<string, string>
+  failed_toc_pages?: { node_id: string; title: string; page_key: string }[]
   error?: string | null
 }
 
@@ -517,6 +561,8 @@ export interface WikiTocSnapshotResolved {
  * 无 toc 行 / 空目录 → {sections: [], flat: true}（平铺）。
  */
 export interface WikiTocSnapshot {
+  format_version?: 2
+  nodes?: WikiTreeNode<WikiTocLeaf>[]
   sections: WikiTocSnapshotResolved[]
   flat?: boolean
   revision?: number
@@ -529,7 +575,5 @@ export interface WikiTocSnapshot {
  * expected_updated_at 必传（缺 → 409 stale_artifact，后端锁内强制）；
  * 畸形 → 422 invalid_toc_shape；页键不在 rev0 → 422
  * toc_unknown_page_keys。页键全集唯一（跨节重复 → 422）。 */
-export interface WikiTocPutPayload {
-  sections: WikiTocSnapshotResolved[]
-  expected_updated_at?: string
-}
+export type WikiTocPutPayload = (WikiTocTree<WikiTocLeaf> | { sections: WikiTocSnapshotResolved[] })
+  & { expected_updated_at?: string }

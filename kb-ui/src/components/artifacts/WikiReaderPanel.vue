@@ -2,7 +2,7 @@
   <div class="wiki-reader" data-test="wiki-reader">
     <!-- 加载中/清单失败/未发布（current_revision=0 → 清单为空即判）——单 EmptyState，不白屏 -->
     <EmptyState
-      v-if="loading || pages.length === 0"
+      v-if="loading || !!loadFailedText || (!canWrite && pages.length === 0)"
       :text="emptyText"
       data-test="wiki-reader-empty"
     />
@@ -68,72 +68,34 @@
         </div>
 
         <div class="wiki-reader__toc-body">
-          <!-- 分节目录（编译自动分节；设计态可拖拽调整=换节/排序，保存后生效于发布） -->
-          <section
-            v-for="(group, gi) in displayGroups"
-            :key="gi"
-            class="wiki-reader__toc-group"
-            :data-test="group.title !== null ? 'wiki-reader-toc-section' : undefined"
-            @drop="editable && onDropSection(groupIndex(gi))"
-          >
-            <div v-if="groupTitle(group)" class="wiki-reader__toc-group-title">
-              <template v-if="editable && group.title !== null">
-                <el-input
-                  :model-value="group.title"
-                  size="small"
-                  class="wiki-reader__toc-group-edit"
-                  @update:model-value="(value: string) => renameSection(sectionIndex(gi), value)"
-                />
-                <span
-                  class="wiki-reader__toc-group-del"
-                  role="button"
-                  aria-label="删除本节"
-                  title="删除本节（节内页回落未分节）"
-                  @click="removeSection(sectionIndex(gi))"
-                >✕</span>
-              </template>
-              <template v-else>{{ groupTitle(group) }}（{{ group.pages.length }}）</template>
-            </div>
-            <button
-              v-for="(item, ii) in group.pages"
-              :key="item.page_key"
-              type="button"
-              class="wiki-reader__toc-item"
-              :class="{ 'is-active': item.page_key === selectedKey, 'is-dragover': dragOverKey === item.page_key }"
-              data-test="wiki-reader-toc-item"
-              :draggable="editable"
-              @click="selectPage(item.page_key)"
-              @dragstart="editable && onDragStart(item.page_key)"
-              @dragover.prevent="editable && (dragOverKey = item.page_key)"
-              @dragleave="editable && (dragOverKey = '')"
-              @drop.stop.prevent="editable && onDropItem(groupIndex(gi), ii)"
-            >
-              <span class="wiki-reader__toc-title">{{ item.title }}</span>
-              <span class="wiki-reader__toc-sub">
-                {{ pageTypeMeta(item.page_type)?.label ?? item.page_type }}{{ item.origin === 'manual' ? ' · 人工修订' : '' }}
-              </span>
-              <span
-                v-if="canWrite"
-                class="wiki-reader__toc-del"
-                role="button"
-                aria-label="删除页面"
-                title="删除页面"
-                data-test="wiki-page-delete"
-                @click.stop="removePage(item)"
-              >✕</span>
-            </button>
-            <p v-if="editable && group.pages.length === 0" class="wiki-reader__toc-empty-hint">
-              拖入页面到本节
-            </p>
-          </section>
+          <!-- @vue-generic {WikiTocLeaf} -->
+          <WikiDirectoryTree :nodes="tocNodes" :editable="editable && !tocSaving" @change="markTocDirty">
+            <template #page="{ page: leaf }">
+              <button v-if="pageByKey.get(leaf.page_key)" type="button" class="wiki-reader__toc-item"
+                :class="{ 'is-active': leaf.page_key === selectedKey }" data-test="wiki-reader-toc-item"
+                @click="selectPage(leaf.page_key)">
+                <span class="wiki-reader__toc-title">{{ pageByKey.get(leaf.page_key)?.title }}</span>
+                <span class="wiki-reader__toc-sub">
+                  {{ pageTypeMeta(pageByKey.get(leaf.page_key)!.page_type)?.label ?? pageByKey.get(leaf.page_key)!.page_type }}
+                  {{ pageByKey.get(leaf.page_key)?.origin === 'manual' ? ' · 人工修订' : '' }}
+                </span>
+              </button>
+              <button v-if="editable && !unassignedGroup?.children.some(item => item.node_id === leaf.node_id)"
+                type="button" class="wiki-reader__toc-del" aria-label="移到待归类" title="移到待归类"
+                :disabled="tocSaving" @click="moveToUnassigned(leaf)">↪</button>
+              <button v-if="editable && pageByKey.get(leaf.page_key)" type="button"
+                class="wiki-reader__toc-del" aria-label="删除页面" title="删除页面"
+                data-test="wiki-page-delete" @click="removePage(pageByKey.get(leaf.page_key)!)">✕</button>
+            </template>
+          </WikiDirectoryTree>
 
           <button
             v-if="editable"
             type="button"
             class="wiki-reader__toc-add-section"
             data-test="wiki-toc-add-section"
-            @click="addSection"
-          >＋ 新增节</button>
+            @click="addDirectoryGroup"
+          >＋ 新增分组</button>
         </div>
 
         <div v-if="canWrite" class="wiki-reader__rail-foot">
@@ -394,6 +356,8 @@ import { apiErrorDetail } from '@/api/proxyClient'
 import EmptyState from '@/components/common/EmptyState.vue'
 import WikiGraphCanvas from './WikiGraphCanvas.vue'
 import WikiBodyEditor from './WikiBodyEditor.vue'
+import WikiDirectoryTree from './WikiDirectoryTree.vue'
+import { legacyTocNodes, moveTocNode, newTocGroup, tocLeaves } from '@/utils/wikiToc'
 import { extractWikiNavTarget, extractWikiSrcUnit, renderWikiMarkdown } from '@/utils/markdown'
 import { buildWikiNeighborhood } from '@/utils/wikiGraph'
 import type {
@@ -405,7 +369,9 @@ import type {
   WikiBlockDefinition,
   WikiSchemaEnvelope,
   WikiSearchHit,
-  WikiTocSnapshotResolved,
+  WikiTocGroup,
+  WikiTocLeaf,
+  WikiTreeNode,
   WikiUnitSource,
 } from '@/types/artifacts'
 
@@ -439,12 +405,6 @@ interface ProvenanceView {
   extra: string[]
 }
 
-/** 可拖拽编辑节（设计态目录调整；口径=WikiTocDesignPanel 的 EditableSection）。 */
-interface EditableSection {
-  sectionTitle: string
-  pageKeys: string[]
-}
-
 const props = withDefaults(defineProps<{
   artifactId: string
   /** 设计态（owner/editor）：读 draft + 开写入口（编辑正文/页面属性/新建/删除/目录拖拽）。 */
@@ -466,10 +426,7 @@ const selectedKey = ref('')
 const page = ref<WikiPage | null>(null)
 /** 全量引用（近邻图数据源；draft 口径随 canWrite）。 */
 const allLinks = ref<WikiLink[]>([])
-/** 分节目录快照（运行态展示/设计态编辑起点）：null=平铺。 */
-const tocSections = ref<WikiTocSnapshotResolved[] | null>(null)
-/** 设计态目录编辑模型（拖拽调整的落地目标）。 */
-const editableSections = ref<EditableSection[]>([])
+const tocNodes = ref<WikiTreeNode<WikiTocLeaf>[]>([])
 /** 目录乐观锁令牌（GET draft 的 updated_at；PUT 携带）。 */
 let tocUpdatedAt: string | undefined
 const tocDirty = ref(false)
@@ -495,64 +452,14 @@ const propsIsNew = ref(false)
 const propsForm = ref({ title: '', pageType: 'topic' as WikiPageType, pageKey: '', aliases: '', tags: '', ordinal: 1 })
 const frontmatterJson = ref('{}')
 
-// ── 目录拖拽 ──
-let draggingKey = ''
-const dragOverKey = ref('')
-
 const editable = computed(() => props.canWrite)
 
 const sortedPages = computed(() =>
   [...pages.value].sort((a, b) => a.ordinal - b.ordinal || a.page_key.localeCompare(b.page_key)))
 
-/** 运行态分组视图：有节→节序+节内键序，未入节归「其他」；平铺→单组无标题。 */
-interface TocGroup { title: string | null; pages: WikiPageMeta[] }
-const tocGroups = computed<TocGroup[]>(() => {
-  const secs = tocSections.value
-  if (!secs || secs.length === 0) return [{ title: null, pages: sortedPages.value }]
-  const byKey = new Map(sortedPages.value.map(p => [p.page_key, p]))
-  const seen = new Set<string>()
-  const groups: TocGroup[] = []
-  for (const sec of secs) {
-    const groupPages: WikiPageMeta[] = []
-    for (const key of sec.page_keys) {
-      const meta = byKey.get(key)
-      if (meta && !seen.has(key)) {
-        seen.add(key)
-        groupPages.push(meta)
-      }
-    }
-    groups.push({ title: sec.section_title, pages: groupPages })
-  }
-  const rest = sortedPages.value.filter(p => !seen.has(p.page_key))
-  if (rest.length > 0) groups.push({ title: '其他', pages: rest })
-  return groups
-})
-
-/** 设计态分组视图：editableSections + 未分节尾组（title=null 渲染为「未分节」）。 */
-const editableGroups = computed<TocGroup[]>(() => {
-  const byKey = new Map(sortedPages.value.map(p => [p.page_key, p]))
-  const groups: TocGroup[] = editableSections.value.map(sec => ({
-    title: sec.sectionTitle,
-    pages: sec.pageKeys.map(k => byKey.get(k)).filter((p): p is WikiPageMeta => !!p),
-  }))
-  const assigned = new Set(editableSections.value.flatMap(s => s.pageKeys))
-  const rest = sortedPages.value.filter(p => !assigned.has(p.page_key))
-  groups.push({ title: null, pages: rest })
-  return groups
-})
-
-// 模板展示统一出口：设计态走 editableGroups，运行态走 tocGroups
-const displayGroups = computed(() => (editable.value ? editableGroups.value : tocGroups.value))
-
-/** 展示组索引 → 编辑节索引（未分节尾组=-1：移出所有节）。 */
-function sectionIndex(groupIdx: number): number {
-  return groupIdx < editableSections.value.length ? groupIdx : -1
-}
-
-/** 展示组索引 → 拖拽落地组标识（统一用 sectionIndex；未分节组也可作为落点）。 */
-function groupIndex(groupIdx: number): number {
-  return sectionIndex(groupIdx)
-}
+const pageByKey = computed(() => new Map(pages.value.map(item => [item.page_key, item])))
+const unassignedGroup = computed(() => tocNodes.value.find(
+  (node): node is WikiTocGroup<WikiTocLeaf> => node.type === 'group' && node.title === '待归类'))
 
 /** 正文 HTML（renderWikiMarkdown：站内双链/溯源角标标记 → marked → DOMPurify）。 */
 const pageHtml = computed(() => (page.value ? renderWikiMarkdown(page.value.body_md ?? '') : ''))
@@ -742,8 +649,8 @@ async function loadPages(): Promise<void> {
       pages.value.some(p => p.page_key === selectedKey.value)
     if (keepKey) {
       await selectPage(selectedKey.value)
-    } else if (tocGroups.value[0]?.pages[0]) {
-      await selectPage(tocGroups.value[0].pages[0].page_key)
+    } else if (tocLeaves<WikiTocLeaf>(tocNodes.value)[0]) {
+      await selectPage(tocLeaves<WikiTocLeaf>(tocNodes.value)[0].page_key)
     } else {
       selectedKey.value = ''
       page.value = null
@@ -758,109 +665,74 @@ async function loadPages(): Promise<void> {
 }
 
 /** 目录加载：运行态（draft=false）展示用；设计态（draft=true）另存编辑模型。 */
-async function loadToc(): Promise<void> {
-  try {
-    const snap = await api.getWikiToc(props.artifactId, { draft: editable.value })
-    const sections = snap.flat === true || (snap.sections ?? []).length === 0 ? null : snap.sections
-    tocSections.value = sections
-    if (editable.value) {
-      tocUpdatedAt = snap.updated_at
-      editableSections.value = (sections ?? []).map(s => ({
-        sectionTitle: s.section_title,
-        pageKeys: [...s.page_keys],
-      }))
-      resetTocBaseline()
+function visibleToc(nodes: WikiTreeNode<WikiTocLeaf>[]): WikiTreeNode<WikiTocLeaf>[] {
+  const seen = new Set<string>()
+  function visit(items: WikiTreeNode<WikiTocLeaf>[]): WikiTreeNode<WikiTocLeaf>[] {
+    const visible: WikiTreeNode<WikiTocLeaf>[] = []
+    for (const item of items) {
+      if (item.type === 'group') visible.push({ ...item, children: visit(item.children) })
+      else if (pageByKey.value.has(item.page_key) && !seen.has(item.page_key)) {
+        seen.add(item.page_key)
+        visible.push(item)
+      }
     }
-  } catch {
-    tocSections.value = null
-    if (editable.value) {
-      editableSections.value = []
-      resetTocBaseline()
-    }
+    return visible
   }
+  const tree = visit(nodes)
+  const rest = sortedPages.value.filter(meta => !seen.has(meta.page_key)).map(({ page_key }, index) => ({
+    type: 'page' as const, node_id: 'unplaced-page-' + index, page_key,
+  }))
+  if (rest.length === 0) return tree
+  if (tree.length === 0) return rest
+  return [...tree, { type: 'group', node_id: 'unplaced-group-' + rest[0].node_id,
+    title: editable.value ? '待归类' : '其他', children: rest }]
 }
 
-// ── 目录拖拽调整（设计态）──
-
-/** 归一序列化（与 PUT 载荷同形态）——dirty 对比基线。 */
-function serializeToc(): string {
-  return JSON.stringify(editableSections.value.map(s => ({
-    section_title: s.sectionTitle.trim(), page_keys: [...s.pageKeys],
-  })))
+async function loadToc(): Promise<void> {
+  const artifactId = props.artifactId
+  try {
+    const snap = await api.getWikiToc(artifactId, { draft: editable.value })
+    if (artifactId !== props.artifactId) return
+    tocNodes.value = visibleToc(snap.nodes ?? legacyTocNodes(snap.sections ?? []))
+    tocUpdatedAt = snap.updated_at
+  } catch {
+    if (artifactId !== props.artifactId) return
+    tocNodes.value = visibleToc([])
+    tocUpdatedAt = undefined
+  }
+  resetTocBaseline()
 }
 
 let tocBaseline = ''
 function resetTocBaseline(): void {
-  tocBaseline = serializeToc()
+  tocBaseline = JSON.stringify(tocNodes.value)
   tocDirty.value = false
 }
 
 function markTocDirty(): void {
-  tocDirty.value = serializeToc() !== tocBaseline
+  tocDirty.value = JSON.stringify(tocNodes.value) !== tocBaseline
 }
 
-function onDragStart(key: string): void {
-  draggingKey = key
+function addDirectoryGroup(): void {
+  tocNodes.value.push(newTocGroup<WikiTocLeaf>('新分组'))
+  markTocDirty()
 }
 
-/** 拖到某节内某页上 → 插到该页前；拖到节容器空白 → 追加到该节尾。 */
-function onDropItem(sectionIndex: number, itemIndex: number): void {
-  dragOverKey.value = ''
-  moveDraggedTo(sectionIndex, itemIndex)
-}
-
-function onDropSection(sectionIndex: number): void {
-  dragOverKey.value = ''
-  moveDraggedTo(sectionIndex, editableSections.value[sectionIndex]?.pageKeys.length ?? 0)
-}
-
-/** 移动拖拽页到目标节目标位（未分节尾组=移出所有节）。 */
-function moveDraggedTo(sectionIndex: number, insertAt: number): void {
-  if (!draggingKey) return
-  editableSections.value = editableSections.value.map(s =>
-    ({ ...s, pageKeys: s.pageKeys.filter(k => k !== draggingKey) }))
-  if (sectionIndex >= 0 && sectionIndex < editableSections.value.length) {
-    const target = editableSections.value[sectionIndex]
-    const at = Math.min(Math.max(insertAt, 0), target.pageKeys.length)
-    target.pageKeys = [...target.pageKeys.slice(0, at), draggingKey, ...target.pageKeys.slice(at)]
+function moveToUnassigned(leaf: WikiTocLeaf): void {
+  let group = unassignedGroup.value
+  if (!group) {
+    group = newTocGroup<WikiTocLeaf>('待归类')
+    tocNodes.value.push(group)
   }
-  draggingKey = ''
-  markTocDirty()
+  if (moveTocNode(tocNodes.value, leaf.node_id, group.node_id, 'inside')) markTocDirty()
 }
 
-function addSection(): void {
-  editableSections.value = [...editableSections.value, {
-    sectionTitle: `第 ${editableSections.value.length + 1} 节`,
-    pageKeys: [],
-  }]
-  markTocDirty()
-}
-
-function removeSection(index: number): void {
-  editableSections.value = editableSections.value.filter((_, i) => i !== index)
-  markTocDirty()
-}
-
-function renameSection(index: number, title: string): void {
-  editableSections.value = editableSections.value.map((s, i) =>
-    i === index ? { ...s, sectionTitle: title } : s)
-  markTocDirty()
-}
-
-/** 目录保存：全量 PUT + 乐观锁（口径=原 WikiTocDesignPanel）。 */
 async function saveToc(): Promise<void> {
-  const payload = editableSections.value.map(s => ({
-    section_title: s.sectionTitle.trim(),
-    page_keys: [...s.pageKeys],
-  }))
-  if (payload.some(s => !s.section_title)) {
-    ElMessage.warning('节名不能为空——请补全或删除空名节')
-    return
-  }
   tocSaving.value = true
   try {
     const resp = await api.saveWikiToc(props.artifactId, {
-      sections: payload,
+      format_version: 2,
+      nodes: tocNodes.value,
       ...(tocUpdatedAt ? { expected_updated_at: tocUpdatedAt } : {}),
     })
     tocUpdatedAt = resp.updated_at
@@ -1160,8 +1032,8 @@ watch(searchQuery, (value) => {
 watch(() => props.artifactId, () => {
   searchQuery.value = ''
   resetSearch()
-  tocSections.value = null
-  editableSections.value = []
+  tocNodes.value = []
+  tocUpdatedAt = undefined
 })
 
 /** 正文点击委托：双链 → 切页；溯源角标 → 复制切片 ID。 */
@@ -1244,12 +1116,6 @@ function goKb(): void {
 }
 
 // ── 视图辅助 ──
-
-/** 分组标题（未分节尾组：设计态显式标注，运行态平铺=无标题）。 */
-function groupTitle(group: TocGroup): string {
-  if (group.title === null) return editable.value ? '未分节' : ''
-  return group.title
-}
 
 /** provenance 宽松归一。 */
 function toProvenanceViews(provenance: unknown): ProvenanceView[] {
@@ -1365,31 +1231,10 @@ defineExpose({ reload: loadPages, selectPage, currentPageKey: computed(() => sel
   padding: 2px 8px 10px;
 }
 
-.wiki-reader__toc-group { display: flex; flex-direction: column; gap: 1px; min-height: 20px; padding-top: 5px; }
-.wiki-reader__toc-group-title {
-  display: flex; align-items: center; gap: 6px;
-  padding: 4px 6px 3px;
-  font-size: 12px; font-weight: 600; letter-spacing: .5px;
-  color: var(--kb-text-secondary, #64748b);
-}
-.wiki-reader__toc-group-edit { flex: 1; }
-.wiki-reader__toc-group-edit :deep(.el-input__wrapper) {
-  background: transparent; box-shadow: none; font-weight: 600; font-size: 11px;
-  padding: 0 4px; border-radius: 4px;
-}
-.wiki-reader__toc-group-edit :deep(.el-input__wrapper:focus-within) {
-  box-shadow: 0 0 0 1px var(--kb-accent, #0891b2) inset;
-}
-.wiki-reader__toc-group-del {
-  cursor: pointer; font-size: 11px; flex-shrink: 0;
-  color: var(--kb-text-tertiary, #94a3b8);
-}
-.wiki-reader__toc-group-del:hover { color: var(--el-color-danger, #f56c6c); }
-
 .wiki-reader__toc-item {
   position: relative;
-  display: flex; flex-direction: column; gap: 1px; width: 100%;
-  padding: 6px 10px; border: 1px solid transparent; border-radius: 6px;
+  display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 1px;
+  padding: 6px 8px; border: 1px solid transparent; border-radius: 6px;
   background: none; cursor: pointer; text-align: left;
 }
 .wiki-reader__toc-item:hover { background: rgba(15, 23, 42, 0.045); }
@@ -1397,28 +1242,19 @@ defineExpose({ reload: loadPages, selectPage, currentPageKey: computed(() => sel
   background: var(--kb-accent-soft, rgba(8, 145, 178, 0.08));
   box-shadow: inset 2px 0 0 var(--kb-accent, #0891b2);
 }
-.wiki-reader__toc-item.is-dragover { border-color: var(--kb-accent, #0891b2); border-style: dashed; }
-.wiki-reader__toc-item[draggable='true'] { cursor: grab; }
 .wiki-reader__toc-item.is-active .wiki-reader__toc-title {
   color: var(--kb-accent, #0891b2); font-weight: 600;
 }
 .wiki-reader__toc-title {
   font-size: 12.5px; color: var(--kb-text-primary, inherit);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  padding-right: 14px;
 }
 .wiki-reader__toc-sub { font-size: 10.5px; color: var(--kb-text-tertiary, #94a3b8); }
 .wiki-reader__toc-del {
-  position: absolute; top: 6px; right: 7px; display: none;
+  border: 0; background: none; padding: 2px; flex-shrink: 0;
   font-size: 11px; color: var(--kb-text-tertiary, #94a3b8); cursor: pointer;
 }
-.wiki-reader__toc-item:hover .wiki-reader__toc-del { display: inline-block; }
 .wiki-reader__toc-del:hover { color: var(--el-color-danger, #f56c6c); }
-.wiki-reader__toc-empty-hint {
-  margin: 0; padding: 4px 8px; font-size: 11px;
-  color: var(--kb-text-tertiary, #94a3b8); border: 1px dashed var(--kb-border, #cbd5e1);
-  border-radius: 6px; text-align: center;
-}
 .wiki-reader__toc-add-section {
   border: 1px dashed var(--kb-border, #cbd5e1); border-radius: 6px;
   background: none; padding: 4px 8px; margin-top: 5px;

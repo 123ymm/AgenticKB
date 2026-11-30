@@ -284,18 +284,20 @@ class FakeCompileInputsDB:
                     "sources": sources, "unit_total": total}
 
     async def update_batch_details(self, batch_id: str, patch: dict, *,
-                                   guard_states=None) -> bool:
+                                   guard_states=None, guard_toc_version=None) -> bool:
         details = self.batch_details.get(batch_id)
         if details is None:
             return False
         if guard_states is not None \
                 and details.get("state") not in guard_states:
             return False
+        if guard_toc_version is not None and details.get("toc_version", 0) != guard_toc_version:
+            return False
         self.batch_details[batch_id] = {**details, **patch}
         return True
 
     async def complete_batch(self, batch_id: str, patch: dict, *,
-                             row_count: int) -> bool:
+                             row_count: int, draft_toc=None) -> bool:
         details = self.batch_details.get(batch_id)
         if details is None or details.get("state") != "writing":
             return False
@@ -303,6 +305,12 @@ class FakeCompileInputsDB:
         for b in self.batches:
             if b["batch_id"] == batch_id:
                 b["row_count"] = int(row_count)
+        if draft_toc is not None:
+            from knowledge_mining.mining.kb.db_wiki_toc import merge_compiled_tree
+            aid, generated, user = draft_toc
+            prior = await self.wdb.get_draft_toc(aid)
+            await self.wdb.upsert_draft_toc(aid, merge_compiled_tree(prior["toc"] if prior else None,
+                                                                    generated), updated_by=user)
         return True
 
     async def latest_compile_batch(self, artifact_id: str) -> dict | None:
@@ -406,6 +414,7 @@ async def env():
     lifecycle = WikiLifecycle(wdb, tc)
     art_svc = ArtifactService(adb, wiki=lifecycle)
     inputs = FakeCompileInputsDB(adb.artifacts)
+    inputs.wdb = wdb
     inputs.readable = {"kb-1", "kb-2"}
     inputs.titles = {"kb-1": "云核知识库", "kb-2": "割接手册库"}
     wiki_svc = WikiService(art_svc, wdb, lifecycle, inputs_db=inputs)
@@ -498,6 +507,57 @@ def _details(batch: dict) -> dict:
 
 
 # ------------------------------------------------------------ 状态机全迁移
+
+async def test_tree_candidate_persists_edits_and_writes_selected_type(env):
+    all_units = _seed_corpus(env)
+    await _bind(env, "kb-1")
+    await _bind(env, "kb-2")
+    cid = _cluster_id(all_units)
+    schema = await env.wdb.get_schema(WID, draft=True)
+    schema["schema"]["page_types"].append({"key": "faq", "name": "常见问题", "blocks": [
+        {"key": "answer", "name": "解答", "required": True}], "metadata_fields": [
+        {"key": "question", "name": "问题", "required": True, "type": "text"}]})
+    await env.wdb.save_schema(WID, schema["schema"], expected_updated_at=schema["updated_at"], updated_by="u-alice")
+    env.gen.queue = [{"toc": {"format_version": 2, "nodes": [{"type": "group", "title": "运维", "children": [
+        {"type": "group", "title": "供电", "children": [
+            {"type": "page", "title": "排查供电", "page_type": "topic", "cluster_ids": [cid]}]}]}]},
+        "glossary": [], "open_questions": []}]
+    await _start(env)
+    await _wait_state(env, "awaiting_toc")
+    url = f"/api/artifacts/{WID}/wiki/compile"
+    saved = (await env.client.get(f"{url}/status")).json()
+    assert saved["toc_page_types"] == ["topic", "faq"]
+    assert saved["toc_clusters"][0]["cluster_id"] == cid
+    toc = saved["toc_candidate"]
+    leaf = toc["nodes"][0]["children"][0]["children"][0]
+    leaf.update(title="供电常见问题", page_type="faq", cluster_ids=[])
+    payload = {"batch_id": saved["batch_id"], "toc_version": saved["toc_version"], "toc": toc}
+    resp = await env.client.put(f"{url}/toc", json=payload)
+    assert resp.status_code == 200, resp.text
+    assert (await env.client.put(f"{url}/toc", json=payload)).status_code == 409
+    assert (await env.client.post(f"{url}/toc", json=payload)).status_code == 409
+    refreshed = (await env.client.get(f"{url}/status")).json()
+    assert refreshed["toc_candidate"] == toc
+    payload["toc_version"] = refreshed["toc_version"]
+    assert (await env.client.post(f"{url}/toc", json=payload)).status_code == 422
+    leaf["cluster_ids"] = ["other-batch"]
+    assert (await env.client.put(f"{url}/toc", json=payload)).status_code == 422
+    leaf["cluster_ids"] = [cid]
+    from knowledge_mining.mining.kb.services.wiki_compile_service import drop_prepare_cache
+    drop_prepare_cache(WID)
+    env.gen.queue = [{"body_md": "# 供电常见问题\n\n<!-- section:answer -->\n## 解答\n"
+                               "配置双电源。[[src:u0]]\n<!-- /section:answer -->",
+                      "frontmatter": {"question": "怎么配置？"}}, _QUALITY_OK]
+    resp = await env.client.post(f"{url}/toc", json=payload)
+    assert resp.status_code == 200, resp.text
+    batch = await _wait_state(env, "completed")
+    assert batch["details"]["stats"]["pages_written"] == 1
+    page = await env.wdb.get_page(WID, 0, "供电常见问题")
+    assert page["page_type"] == "faq" and page["frontmatter"]["question"] == "怎么配置？"
+    result = (await env.wdb.get_draft_toc(WID))["toc"]
+    assert result["nodes"][0]["children"][0]["children"][0] == {
+        "node_id": leaf["node_id"], "type": "page", "page_key": "供电常见问题",
+    }
 
 async def test_full_state_machine_happy_path(env):
     """start→preparing→（后台）awaiting_toc→confirm→writing→completed：stats/

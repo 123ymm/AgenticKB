@@ -426,7 +426,7 @@ class CompileInputsDB:
 
     async def update_batch_details(
         self, batch_id: str, patch: dict[str, Any],
-        *, guard_states: list[str] | None = None,
+        *, guard_states: list[str] | None = None, guard_toc_version: int | None = None,
     ) -> bool:
         """编译状态机增量合并写（批次3 决策1 铁律）：details || patch——后台
         任务 / confirm_toc / cancel 并发写者只动自己的键，禁全量覆盖（COALESCE
@@ -442,6 +442,9 @@ class CompileInputsDB:
         if guard_states is not None:
             guard = " AND details->>'state' = ANY(%(gs)s::text[])"
             params["gs"] = [str(s) for s in guard_states]
+        if guard_toc_version is not None:
+            guard += " AND COALESCE(details->>'toc_version', '0') = %(tv)s"
+            params["tv"] = str(guard_toc_version)
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 """UPDATE kb_artifact_batches
@@ -453,21 +456,36 @@ class CompileInputsDB:
 
     async def complete_batch(
         self, batch_id: str, patch: dict[str, Any], *, row_count: int,
+        draft_toc: tuple[str, dict[str, Any], str] | None = None,
     ) -> bool:
         """完结写（T3）：守卫 state='writing' + details 合并 + row_count 三者
         原子同笔——被 cancel 抢先（state 已 cancelled）则整体不落（False），
         row_count 不残留误导。守卫固定 'writing'：completed 只能从 writing
         迁入（决策1）。"""
         async with self._pool.connection() as conn:
-            cur = await conn.execute(
-                """UPDATE kb_artifact_batches
-                   SET details = COALESCE(details, '{}'::jsonb) || %(patch)s::jsonb,
-                       row_count = %(rc)s
-                   WHERE batch_id = %(b)s
-                     AND details->>'state' = 'writing'""",
-                {"patch": _json(patch), "rc": int(row_count), "b": batch_id},
-            )
-            return int(cur.rowcount or 0) > 0
+            async with conn.transaction():
+                if draft_toc is not None:
+                    artifact_id = draft_toc[0]
+                    await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (artifact_id,))
+                    await conn.execute("SELECT 1 FROM kb_artifacts WHERE artifact_id = %s FOR UPDATE",
+                                       (artifact_id,))
+                cur = await conn.execute(
+                    """UPDATE kb_artifact_batches
+                       SET details = COALESCE(details, '{}'::jsonb) || %(patch)s::jsonb,
+                           row_count = %(rc)s
+                       WHERE batch_id = %(b)s
+                         AND details->>'state' = 'writing'""",
+                    {"patch": _json(patch), "rc": int(row_count), "b": batch_id},
+                )
+                done = int(cur.rowcount or 0) > 0
+                if done and draft_toc is not None:
+                    from .db_wiki_toc import get_draft_toc, merge_compiled_tree, upsert_draft_toc
+
+                    artifact_id, generated, updated_by = draft_toc
+                    row = await get_draft_toc(conn, artifact_id)
+                    final = merge_compiled_tree(row["toc"] if row else None, generated)
+                    await upsert_draft_toc(conn, artifact_id, final, updated_by=updated_by)
+                return done
 
     async def try_start_guard(
         self, artifact_id: str, created_by: str, *, max_units: int,

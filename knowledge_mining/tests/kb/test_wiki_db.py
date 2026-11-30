@@ -38,6 +38,7 @@ from knowledge_mining.mining.kb.db_wiki import (  # noqa: E402
 )
 from knowledge_mining.mining.kb.db_wiki_toc import (  # noqa: E402
     get_draft_toc,
+    toc_view,
     upsert_draft_toc,
 )
 from knowledge_mining.mining.kb.wiki_schema import legacy_wiki_schema  # noqa: E402
@@ -111,6 +112,48 @@ async def _publish_v1(adb: ArtifactDB, wdb: WikiDB, artifact_id: str,
 
 
 # ------------------------------------------------------------ 页面 CRUD
+
+async def test_tree_toc_publish_checkout_discard_and_batch_cas(async_pool) -> None:
+    adb, wdb, aid = await _make_wiki(async_pool)
+    await _upsert(wdb, aid, _page("a", "首页", "正文"))
+    await _upsert(wdb, aid, _page("b", "进阶", "参照 [[a|首页]]"))
+    leaf = {"type": "page", "node_id": "leaf-a", "page_key": "a"}
+    nested = {"type": "group", "node_id": "inner", "title": "子分组", "children": [leaf]}
+    original = {"format_version": 2, "nodes": [
+        {"type": "group", "node_id": "outer", "title": "外层", "children": [nested]}]}
+    saved = await wdb.upsert_draft_toc(aid, original, require_token_if_exists=True)
+    assert saved["toc"] == original
+    with pytest.raises(WikiError, match="stale_artifact"):
+        await wdb.upsert_draft_toc(aid, original, require_token_if_exists=True)
+    published = await wdb.publish(aid)
+    assert "toc_appended_page_keys:b" in published["warnings"]
+    toc = (await wdb.get_revision_snapshot(aid, 1))["toc"]
+    assert toc["nodes"][0]["children"][0] == nested
+    assert toc["nodes"][1]["children"][0]["page_key"] == "b"
+    assert await wdb.get_draft_toc(aid) is None
+    await wdb.ensure_draft(aid)
+    checkout = await wdb.get_draft_toc(aid)
+    assert checkout["toc"] == toc
+
+    inputs = CompileInputsDB(async_pool)
+    owner = (await adb.get_artifact(aid))["owner_user_id"]
+    batch = await adb.create_batch(aid, channel="wiki_compile", file_name="", sheet_name="",
+                                   row_count=0, created_by=owner)
+    batch_id = batch["batch_id"]
+    assert await inputs.update_batch_details(batch_id, {"state": "awaiting_toc", "toc_version": 1})
+    assert await inputs.update_batch_details(batch_id, {"toc_version": 2},
+                                             guard_toc_version=1, guard_states=["awaiting_toc"])
+    assert not await inputs.update_batch_details(batch_id, {"state": "writing"},
+                                                 guard_toc_version=1, guard_states=["awaiting_toc"])
+    assert await inputs.update_batch_details(batch_id, {"state": "writing"},
+                                             guard_toc_version=2, guard_states=["awaiting_toc"])
+    assert await inputs.complete_batch(batch_id, {"state": "completed"}, row_count=0,
+                                       draft_toc=(aid, original, "compiler"))
+    assert (await wdb.get_draft_toc(aid))["toc"] == toc
+    await wdb.discard_draft(aid)
+    assert await wdb.get_draft_toc(aid) is None
+    assert (await wdb.get_revision_snapshot(aid, 1))["toc"] == toc
+
 
 async def test_custom_type_with_legacy_snapshot_checkout_and_discard(async_pool) -> None:
     adb, wdb, aid = await _make_wiki(async_pool, default_blocks=True)
@@ -281,9 +324,9 @@ async def test_publish_full_transaction(async_pool) -> None:
     assert [p["page_key"] for p in schema["pages"]] == ["概述", "细节"]
     assert schema["pages"][0]["origin"] == "manual"
     # 无 toc 草稿行 → 按 ordinal 派生：两页均 manual → 「手工页」节
-    assert schema["toc"] == {"sections": [
+    assert toc_view(schema["toc"])["sections"] == [
         {"section_title": "手工页", "page_keys": ["概述", "细节"]},
-    ]}
+    ]
     assert schema["glossary"] == []  # 批次3填充
     assert rev["change_summary"] == "首发" and rev["published_by"] == "editor-1"
 
@@ -1164,14 +1207,14 @@ async def test_publish_freezes_toc(async_pool) -> None:
     assert any(w.startswith("toc_appended_page_keys:页C") for w in warnings)
 
     schema = (await adb.get_revision(aid, 1))["schema_json"]
-    assert schema["toc"] == {"sections": [
+    assert toc_view(schema["toc"])["sections"] == [
         {"section_title": "节1", "page_keys": ["页A"]},  # 死键已剔
         {"section_title": "节2", "page_keys": ["页B"]},
         {"section_title": "其他", "page_keys": ["页C"]},  # 漏页尾部追加
-    ]}
-    # 草稿行发布后保留（冻结进快照 ≠ 清草稿）
+    ]
+    # 发布后从版本快照读取目录。草稿检出时再复制该版本的树。
     async with async_pool.connection() as conn:
-        assert await get_draft_toc(conn, aid) is not None
+        assert await get_draft_toc(conn, aid) is None
 
 
 async def test_publish_derives_toc_when_absent(async_pool) -> None:
@@ -1201,12 +1244,12 @@ async def test_publish_derives_toc_when_absent(async_pool) -> None:
     assert result["warnings"] and all("provenance" in warning for warning in result["warnings"])
 
     schema = (await adb.get_revision(aid, 1))["schema_json"]
-    assert schema["toc"] == {"sections": [
+    assert toc_view(schema["toc"])["sections"] == [
         {"section_title": "第1节", "page_keys": ["机1", "机2"]},
         {"section_title": "第2节", "page_keys": ["机3"]},
         {"section_title": "矛盾对照", "page_keys": ["矛盾1"]},
         {"section_title": "手工页", "page_keys": ["手1"]},
-    ]}
+    ]
 
 
 async def test_rollback_reads_old_toc(async_pool) -> None:
@@ -1238,14 +1281,14 @@ async def test_rollback_reads_old_toc(async_pool) -> None:
         change_summary="r2", published_by="e2",
     )
     r2_toc = (await adb.get_revision(aid, 2))["schema_json"]["toc"]
-    assert r2_toc["sections"][0]["section_title"] == "节B"
+    assert toc_view(r2_toc)["sections"][0]["section_title"] == "节B"
 
     art = await adb.get_artifact(aid)
     await wdb.rollback_to(aid, 1, expected_updated_at=art["updated_at"])
     r1_toc = (await adb.get_revision(aid, 1))["schema_json"]["toc"]
-    assert r1_toc == {"sections": [
+    assert toc_view(r1_toc)["sections"] == [
         {"section_title": "节A", "page_keys": ["页"]},
-    ]}
+    ]
 
 
 async def test_hard_delete_cascades_toc_row(async_pool) -> None:
@@ -1291,6 +1334,6 @@ async def test_publish_survives_malformed_toc_row(async_pool) -> None:
     assert any(w.startswith("toc_appended_page_keys:页A")
                for w in result["warnings"])
     schema = (await adb.get_revision(aid, 1))["schema_json"]
-    assert schema["toc"] == {"sections": [
+    assert toc_view(schema["toc"])["sections"] == [
         {"section_title": "其他", "page_keys": ["页A"]},
-    ]}
+    ]

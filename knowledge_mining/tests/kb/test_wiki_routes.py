@@ -699,7 +699,10 @@ async def test_toc_revision_history_and_null_fallback(env):
     assert r.status_code == 200, r.text
     assert r.json() == {
         "sections": [{"section_title": "S1", "page_keys": ["页A"]}],
-        "flat": False, "revision": 1}
+        "flat": False, "revision": 1, "format_version": 2, "nodes": r.json()["nodes"]}
+    legacy_nodes = r.json()["nodes"]
+    assert legacy_nodes[0]["title"] == "S1"
+    assert legacy_nodes[0]["children"][0]["page_key"] == "页A"
 
     r = await env.client.get(f"/api/artifacts/{WID}/wiki/toc",
                              params={"revision": 99})
@@ -714,14 +717,14 @@ async def test_toc_revision_history_and_null_fallback(env):
     assert r.status_code == 200, r.text
     assert r.json() == {
         "sections": [{"section_title": "S1", "page_keys": ["页A"]}],
-        "flat": False, "revision": 1}   # revision 视图形态（无 pages_total）
+        "flat": False, "revision": 1, "format_version": 2, "nodes": legacy_nodes}
 
     # 旧版快照回落：目录定版前发布的版本行无 toc → sections=[] flat=true
     env.wdb.revisions[WID][1]["schema_json"]["toc"] = None
     r = await env.client.get(f"/api/artifacts/{WID}/wiki/toc",
                              params={"revision": 1})
     assert r.status_code == 200, r.text
-    assert r.json() == {"sections": [], "flat": True, "revision": 1}
+    assert r.json() == {"sections": [], "flat": True, "revision": 1, "format_version": 2, "nodes": []}
 
 
 async def test_toc_put_lock_and_validation(env):

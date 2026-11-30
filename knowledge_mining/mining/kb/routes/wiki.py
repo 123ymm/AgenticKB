@@ -133,8 +133,16 @@ class WikiTocSection(BaseModel):
 class WikiCompileTocReq(BaseModel):
     """POST 目录确认：toc 为用户（前端目录树编辑后）完整版本；展开页数
     >200 → 422 too_many_pages。"""
-    toc: list[WikiTocSection]
+    toc: list[WikiTocSection] | dict[str, Any]
     expected_updated_at: str | None = None
+    batch_id: str | None = None
+    toc_version: int | None = None
+
+
+class WikiCompileTocSave(BaseModel):
+    batch_id: str
+    toc_version: int = Field(ge=1)
+    toc: dict[str, Any]
 
 
 class WikiCompileCancelReq(BaseModel):
@@ -151,7 +159,9 @@ class WikiTocPut(BaseModel):
     invalid_frontmatter 的裸 code:detail 透传）。expected_updated_at 是
     **toc 行**的乐观锁令牌（行已存在时必传，缺 → 409 stale_artifact；
     首写免令牌——铁律见 wiki_service.save_toc）。"""
-    sections: list[Any]
+    sections: list[Any] | None = None
+    format_version: int | None = None
+    nodes: list[Any] | None = None
     expected_updated_at: str | None = None
 
 
@@ -180,6 +190,7 @@ _WIKI_HTTP_STATUS: dict[str, int] = {
     "page_key_conflict": 409,
     "compile_in_progress": 409,
     "invalid_compile_state": 409,
+    "compile_material_changed": 409,
     "invalid_page_key": 422,
     "invalid_page_type": 422,
     "invalid_wiki_schema": 422,
@@ -210,6 +221,7 @@ _WIKI_MESSAGES: dict[str, str] = {
     "invalid_compile_state": "编译状态不允许该操作（如确认目录仅限 "
                              "awaiting_toc 态）",
     "compile_not_found": "该制品尚无编译批次（先启动编译）",
+    "compile_material_changed": "无法恢复该候选目录使用的素材，目录草案仍已保存，请重新编译",
     "toc_not_found": "该制品尚无已发布目录（先发布或切草稿视图编辑）",
     # 质量审查 M-2：无后缀 404 码统一走 {code,message} 信封（与 toc_not_found
     # 同面）；带细节后缀的 422 码（invalid_toc_shape/toc_unknown_page_keys）
@@ -350,7 +362,9 @@ async def put_toc(
     try:
         return await svc.save_toc(
             user=user, artifact_id=artifact_id,
-            toc={"sections": body.sections},
+            toc=(body.model_dump(include={"format_version", "nodes"})
+                 if body.nodes is not None or body.format_version is not None
+                 else {"sections": body.sections}),
             expected_updated_at=body.expected_updated_at,
         )
     except (ArtifactError, WikiError) as exc:
@@ -644,6 +658,19 @@ async def compile_status(
         raise _map_error(exc) from None
 
 
+@router.put("/{artifact_id}/wiki/compile/toc")
+async def save_compile_toc(
+    artifact_id: str,
+    body: WikiCompileTocSave,
+    user: dict[str, Any] = Depends(current_user),
+    svc: Any = Depends(get_compile_service),
+):
+    try:
+        return await svc.save_toc_candidate(user, artifact_id, **body.model_dump())
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
 @router.post("/{artifact_id}/wiki/compile/toc")
 async def confirm_toc(
     artifact_id: str,
@@ -653,10 +680,14 @@ async def confirm_toc(
 ):
     """确认（可编辑）目录 → writing。返回 {state}。"""
     try:
+        options = ({"batch_id": body.batch_id, "toc_version": body.toc_version}
+                   if isinstance(body.toc, dict) else {})
         return await svc.confirm_toc(
             user=user, artifact_id=artifact_id,
-            toc=[section.model_dump() for section in body.toc],
+            toc=body.toc if isinstance(body.toc, dict)
+            else [section.model_dump() for section in body.toc],
             expected_updated_at=body.expected_updated_at,
+            **options,
         )
     except (ArtifactError, WikiError) as exc:
         raise _map_error(exc) from None

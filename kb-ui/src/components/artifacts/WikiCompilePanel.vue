@@ -82,6 +82,19 @@
       </div>
 
       <!-- awaiting_toc：目录确认编辑器（编辑/勾选排除 → 确认进入写作） -->
+      <WikiCandidateEditor
+        v-else-if="state === 'awaiting_toc' && status?.toc_candidate"
+        :key="status.batch_id"
+        :candidate="status.toc_candidate"
+        :clusters="status.toc_clusters ?? []"
+        :page-types="status.toc_page_types ?? []"
+        :type-labels="status.toc_type_labels ?? {}"
+        :can-write="canWrite"
+        :busy="confirming || savingCandidate || cancelling"
+        @save="saveCandidate"
+        @confirm="confirmToc"
+        @cancel="cancelCompile"
+      />
       <WikiTocEditor
         v-else-if="state === 'awaiting_toc' && status?.toc"
         :key="status.batch_id"
@@ -146,9 +159,10 @@ import { apiErrorDetail } from '@/api/proxyClient'
 import { useDomainStore } from '@/stores/domain'
 import { usePolling } from '@/composables/usePolling'
 import WikiCompileReport from './WikiCompileReport.vue'
+import WikiCandidateEditor from './WikiCandidateEditor.vue'
 import WikiTocEditor from './WikiTocEditor.vue'
 import type { KbSummary } from '@/types/kb'
-import type { WikiCompileStatus, WikiSource, WikiTocSection } from '@/types/artifacts'
+import type { WikiCandidateLeaf, WikiCompileStatus, WikiSource, WikiTocSection, WikiTocTree } from '@/types/artifacts'
 
 /** 轮询周期（批次3 口径：5s）。 */
 const POLL_MS = 5000
@@ -189,6 +203,7 @@ const status = ref<WikiCompileStatus | null>(null)
 let statusEpoch = 0
 const starting = ref(false)
 const confirming = ref(false)
+const savingCandidate = ref(false)
 const cancelling = ref(false)
 
 const state = computed(() => String(status.value?.state ?? ''))
@@ -387,11 +402,37 @@ async function startCompile(): Promise<void> {
   }
 }
 
-async function confirmToc(toc: WikiTocSection[]): Promise<void> {
+async function saveCandidate(toc: WikiTocTree<WikiCandidateLeaf>): Promise<void> {
+  const current = status.value
+  if (!current?.toc_version) return
+  const artifactId = props.artifactId
+  savingCandidate.value = true
+  try {
+    const next = await api.saveWikiCandidate(artifactId, {
+      batch_id: current.batch_id, toc_version: current.toc_version, toc,
+    })
+    if (artifactId === props.artifactId && status.value?.batch_id === current.batch_id) {
+      applyStatus({ ...current, ...next })
+      ElMessage.success('目录草案已保存')
+    }
+  } catch (error) {
+    await actionFailed('保存目录草案失败', error)
+  } finally {
+    savingCandidate.value = false
+  }
+}
+
+async function confirmToc(toc: WikiTocSection[] | WikiTocTree<WikiCandidateLeaf>): Promise<void> {
+  const current = status.value
+  if (!Array.isArray(toc) && !current?.toc_version) return
   confirming.value = true
   try {
-    const res = await api.confirmToc(props.artifactId, toc, props.expectedUpdatedAt)
-    applyStatus({ ...(status.value ?? { batch_id: '' }), state: res.state })
+    const artifactId = props.artifactId
+    const payload = Array.isArray(toc) ? toc : { toc, batch_id: current!.batch_id, toc_version: current!.toc_version! }
+    const res = await api.confirmToc(artifactId, payload, props.expectedUpdatedAt)
+    if (props.artifactId === artifactId && status.value?.batch_id === current?.batch_id) {
+      applyStatus({ ...(current ?? { batch_id: '' }), state: res.state })
+    }
   } catch (error) { await actionFailed('确认目录失败', error) } finally {
     confirming.value = false
   }

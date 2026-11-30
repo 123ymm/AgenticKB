@@ -9,6 +9,7 @@ const state = vi.hoisted(() => ({
     deleteWikiSource: vi.fn(),
     startCompile: vi.fn(),
     compileStatus: vi.fn(),
+    saveWikiCandidate: vi.fn(),
     confirmToc: vi.fn(),
     cancelCompile: vi.fn(),
   },
@@ -35,9 +36,10 @@ vi.mock('element-plus', () => ({
 }))
 
 import WikiCompilePanel from '../WikiCompilePanel.vue'
+import WikiCandidateEditor from '../WikiCandidateEditor.vue'
 import WikiCompileReport from '../WikiCompileReport.vue'
 import WikiTocEditor from '../WikiTocEditor.vue'
-import type { WikiCompileStatus, WikiSource, WikiTocSection } from '@/types/artifacts'
+import type { WikiCandidateLeaf, WikiCompileStatus, WikiSource, WikiTocSection, WikiTocTree } from '@/types/artifacts'
 
 const TOKEN = '2026-10-16T08:00:00+00:00'
 
@@ -123,6 +125,36 @@ afterEach(() => {
 })
 
 describe('WikiCompilePanel', () => {
+  it('保存候选后用新令牌确认，重新打开时读取已保存的目录', async () => {
+    const candidate: WikiTocTree<WikiCandidateLeaf> = { format_version: 2, nodes: [
+      { type: 'group', node_id: 'group', title: '运维', children: [
+        { type: 'page', node_id: 'page', title: '排查', page_type: 'topic', cluster_ids: ['c1'] },
+      ] },
+    ] }
+    const updated: WikiTocTree<WikiCandidateLeaf> = { format_version: 2, nodes: [
+      { type: 'page', node_id: 'page', title: 'FAQ', page_type: 'faq', cluster_ids: ['c1', 'c2'] },
+    ] }
+    const initial = { state: 'awaiting_toc', batch_id: 'b1', toc_version: 1, toc_candidate: candidate }
+    const saved = { batch_id: 'b1', toc_version: 2, toc_candidate: updated }
+    state.api.compileStatus.mockResolvedValue(initial)
+    state.api.saveWikiCandidate.mockResolvedValueOnce(saved)
+    const wrapper = mountPanel()
+    await flush()
+    wrapper.getComponent(WikiCandidateEditor).vm.$emit('save', updated)
+    await flush()
+    expect(state.api.saveWikiCandidate).toHaveBeenCalledWith('art-1', { batch_id: 'b1', toc_version: 1, toc: updated })
+    expect(wrapper.getComponent(WikiCandidateEditor).props('candidate')).toEqual(updated)
+    wrapper.unmount()
+    state.api.compileStatus.mockResolvedValue({ ...initial, ...saved })
+    const refreshed = mountPanel()
+    await flush()
+    const editor = refreshed.getComponent(WikiCandidateEditor)
+    expect(editor.props('candidate')).toEqual(updated)
+    editor.vm.$emit('confirm', updated)
+    await flush()
+    expect(state.api.confirmToc).toHaveBeenCalledWith('art-1', { batch_id: 'b1', toc_version: 2, toc: updated }, TOKEN)
+    refreshed.unmount()
+  })
   it('渲染来源列表：目录 chips（空=全库）+ dirty 三态徽标 + 脏横幅', async () => {
     const wrapper = mountPanel()
     await flush()

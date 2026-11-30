@@ -142,9 +142,11 @@ class FakeWikiDB:
         page_type: str = "topic", frontmatter: dict | None = None,
         body_md: str = "", provenance: list | None = None,
         flags: dict | None = None, ordinal: int = 0, origin: str = "manual",
-        updated_by: str = "", expected_updated_at=None,
+        updated_by: str = "", expected_updated_at=None, insert_only: bool = False,
     ) -> dict:
         self._assert_expected(artifact_id, expected_updated_at)
+        if insert_only and page_key in self.pages.get(artifact_id, {}).get(0, {}):
+            raise WikiError("stale_artifact")
         row = {
             "page_key": page_key, "title": title, "page_type": page_type,
             "frontmatter": dict(frontmatter or {}), "body_md": body_md,
@@ -192,7 +194,7 @@ class FakeWikiDB:
         self, artifact_id: str, toc, updated_by: str = "",
         expected_updated_at=None, require_token_if_exists: bool = False,
     ) -> dict:
-        from knowledge_mining.mining.kb.db_wiki_toc import validate_toc
+        from knowledge_mining.mining.kb.db_wiki_toc import toc_page_keys, validate_toc
         # 先形态校验再 stale 比对——对齐真实现次序（审查 I-2：畸形 422
         # 优先于 stale 409，校验失败不占行锁）。require_token_if_exists 判定
         # 次序同真实现锁内（缺令牌 409 先于令牌失配 409——I-1：fake 无真
@@ -202,6 +204,14 @@ class FakeWikiDB:
         if row is not None:
             if require_token_if_exists and expected_updated_at is None:
                 raise WikiError("stale_artifact")
+        if require_token_if_exists:
+            art = self.artifacts[artifact_id]
+            rev = 0 if art["draft_open"] else int(art["current_revision"])
+            pages = await self.list_pages(artifact_id, revision=rev)
+            missing = toc_page_keys(normalized) - {page["page_key"] for page in pages}
+            if missing:
+                raise WikiError("toc_unknown_page_keys:" + ",".join(sorted(missing)))
+            await self.ensure_draft(artifact_id)
             if expected_updated_at is not None \
                     and row["updated_at"] != expected_updated_at:
                 raise WikiError("stale_artifact")

@@ -37,10 +37,14 @@ import type {
   WikiSearchResult,
   WikiSource,
   WikiStatus,
+  WikiCandidateLeaf,
+  WikiCandidatePayload,
+  WikiTocLeaf,
   WikiTocPutPayload,
   WikiTocSection,
   WikiTocSnapshot,
   WikiTocSnapshotResolved,
+  WikiTocTree,
   WikiUnitSource,
 } from '@/types/artifacts'
 
@@ -513,7 +517,7 @@ export function useArtifactsApi() {
       updated_at: string
       updated_by: string
       /** 后端 RETURNING 附带的归一形态目录（可选消费）。 */
-      toc?: { sections: WikiTocSnapshotResolved[] }
+      toc?: WikiTocTree<WikiTocLeaf> | { sections: WikiTocSnapshotResolved[] }
     }> {
       const { data } = await client.put(`/api/artifacts/${artifactId}/wiki/toc`, payload)
       return data
@@ -568,11 +572,20 @@ export function useArtifactsApi() {
 
     /** 确认（可编辑）目录 → writing（展开页数 >200 后端 422 too_many_pages）。 */
     async confirmToc(
-      artifactId: string, toc: WikiTocSection[], expectedUpdatedAt?: string,
+      artifactId: string, toc: WikiTocSection[] | WikiCandidatePayload, expectedUpdatedAt?: string,
     ): Promise<{ state: string }> {
       const { data } = await client.post(
         `/api/artifacts/${artifactId}/wiki/compile/toc`,
-        { toc, expected_updated_at: expectedUpdatedAt })
+        { ...(Array.isArray(toc) ? { toc } : toc), expected_updated_at: expectedUpdatedAt })
+      return data
+    },
+
+    async saveWikiCandidate(artifactId: string, payload: WikiCandidatePayload): Promise<{
+      batch_id: string
+      toc_version: number
+      toc_candidate: WikiTocTree<WikiCandidateLeaf>
+    }> {
+      const { data } = await client.put(`/api/artifacts/${artifactId}/wiki/compile/toc`, payload)
       return data
     },
 
