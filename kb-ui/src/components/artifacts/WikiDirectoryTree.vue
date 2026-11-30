@@ -13,15 +13,16 @@
             @click="toggle(item.node_id)">{{ folded.has(item.node_id) ? '▸' : '▾' }}</button>
           <input v-if="editable" v-model="item.title" aria-label="分组标题" maxlength="200" @input="emit('change')">
           <strong v-else>{{ item.title }}</strong>
-          <button v-if="editable" type="button" class="directory-tree__action"
-            @click="addChild(item)">＋ 子分组</button>
-          <slot v-if="editable" name="group-actions" :group="item" />
-          <button v-if="editable" type="button" class="directory-tree__action"
-            aria-label="移除分组，保留其内容" title="移除分组，保留其内容"
-            @click="replace(index, item.children)">✕</button>
+          <template v-if="editable && !hideNodeActions">
+            <button type="button" class="directory-tree__action" @click="addChild(item)">＋ 子分组</button>
+            <slot name="group-actions" :group="item" />
+            <button type="button" class="directory-tree__action"
+              aria-label="移除分组，保留其内容" title="移除分组，保留其内容"
+              @click="replace(index, item.children)">✕</button>
+          </template>
         </template>
         <slot v-else name="page" :page="item" />
-        <div v-if="editable" class="directory-tree__moves">
+        <div v-if="editable && !hideNodeActions" class="directory-tree__moves">
           <button v-if="index > 0" type="button" class="directory-tree__action" aria-label="上移" title="上移"
             @click="move(item.node_id, nodes[index - 1].node_id, 'before')">↑</button>
           <button v-if="index + 1 < nodes.length" type="button" class="directory-tree__action" aria-label="下移" title="下移"
@@ -36,7 +37,8 @@
       <!-- @vue-generic {T} -->
       <WikiDirectoryTree v-if="item.type === 'group' && !folded.has(item.node_id)"
         class="directory-tree__children" :nodes="item.children" :root="root ?? nodes"
-        :parent="item.node_id" :scope="dragType" :editable="editable" @change="emit('change')">
+        :parent="item.node_id" :scope="dragType" :editable="editable" :hide-node-actions="hideNodeActions"
+        @change="emit('change')">
         <template #page="scope"><slot name="page" v-bind="scope" /></template>
         <template #group-actions="scope"><slot name="group-actions" v-bind="scope" /></template>
       </WikiDirectoryTree>
@@ -56,6 +58,7 @@ const props = defineProps<{
   parent?: string
   scope?: string
   editable?: boolean
+  hideNodeActions?: boolean
 }>()
 const emit = defineEmits<{ change: [] }>()
 defineSlots<{

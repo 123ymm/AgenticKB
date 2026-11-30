@@ -63,7 +63,6 @@ interface ReaderVm {
   saveProps: () => Promise<void>
   propsForm: { title: string; pageType: string }
   pageTypeOptions: { value: string; label: string }[]
-  removePage: (meta: WikiPageMeta) => Promise<void>
   saveToc: () => Promise<void>
   tocDirty: boolean
 }
@@ -635,10 +634,11 @@ describe('WikiReaderPanel 设计态（统一视图写入口）', () => {
     expect(wrapper.find('[data-test="wiki-reader-body"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="wiki-body-editor"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="wiki-edit-body"]').exists()).toBe(true)
-    // 目录写入口：新建页/新增节/删除页；拖拽开启（draggable）
+    // 目录保留新建与拖动，行内操作从侧栏移除。
     expect(wrapper.find('[data-test="wiki-new-page"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="wiki-toc-add-section"]').exists()).toBe(true)
     expect(wrapper.find('[data-node-id][draggable="true"]').exists()).toBe(true)
+    expect(wrapper.find('.wiki-reader__toc [data-test="wiki-page-delete"]').exists()).toBe(false)
   })
 
   it('编辑正文：进入 markdown 编辑态 → upsert 整页（属性沿用）→ 刷新回阅读', async () => {
@@ -717,12 +717,13 @@ describe('WikiReaderPanel 设计态（统一视图写入口）', () => {
     }))
   })
 
-  it('删除页：确认后删除并刷新清单', async () => {
+  it('从页面属性删除页面，确认后刷新清单', async () => {
     const wrapper = mountReader(true)
     await flushPromises()
-    const vm = wrapper.vm as unknown as ReaderVm
-
-    await vm.removePage(metaPages[0])   // 删首页
+    await wrapper.findAll('[data-test="wiki-reader-toc-item"]')[1].trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test="wiki-page-props"]').trigger('click')
+    await wrapper.get('[data-test="wiki-page-delete"]').trigger('click')
     await flushPromises()
 
     expect(state.api.deleteWikiPage).toHaveBeenCalledWith('art-1', 'home', undefined)
@@ -744,6 +745,8 @@ describe('WikiReaderPanel 设计态（统一视图写入口）', () => {
 
     const moved = wrapper.get('[data-node-id="legacy-page-0-0"]')
     const target = wrapper.get('[data-node-id="legacy-group-1"]')
+    expect(wrapper.find('.directory-tree__action').exists()).toBe(false)
+    expect(wrapper.find('.directory-tree__moves').exists()).toBe(false)
     const dragData = new Map<string, string>()
     const dataTransfer = {
       setData: (key: string, value: string) => dragData.set(key, value),

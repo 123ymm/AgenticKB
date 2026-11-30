@@ -75,7 +75,8 @@
             </button>
           </div>
           <!-- @vue-generic {WikiTocLeaf} -->
-          <WikiDirectoryTree :nodes="tocNodes" :editable="editable && !tocSaving" @change="markTocDirty">
+          <WikiDirectoryTree :nodes="tocNodes" :editable="editable && !tocSaving" hide-node-actions
+            @change="markTocDirty">
             <template #page="{ page: leaf }">
               <button v-if="pageByKey.get(leaf.page_key)" type="button" class="wiki-reader__toc-item"
                 :class="{ 'is-active': leaf.page_key === selectedKey }" data-test="wiki-reader-toc-item"
@@ -87,12 +88,6 @@
                 </span>
               </button>
               <span v-else class="wiki-reader__toc-sub">已不存在 · {{ leaf.page_key }}</span>
-              <button v-if="editable && pageByKey.has(leaf.page_key) && !unassignedGroup?.children.some(item => item.node_id === leaf.node_id)"
-                type="button" class="wiki-reader__toc-del" aria-label="移到待归类" title="移到待归类"
-                :disabled="tocSaving" @click="moveToUnassigned(leaf)">↪</button>
-              <button v-if="editable && pageByKey.get(leaf.page_key)" type="button"
-                class="wiki-reader__toc-del" aria-label="删除页面" title="删除页面"
-                data-test="wiki-page-delete" @click="removePage(pageByKey.get(leaf.page_key)!)">✕</button>
             </template>
           </WikiDirectoryTree>
 
@@ -306,6 +301,8 @@
         :page-type="propsForm.pageType" :defined="!!definitionFor(propsForm.pageType)"
         :targets="sortedPages" :can-propose-type="!!schemaView?.editable" @propose-type="defineTypeFromOutline" />
       <template #footer>
+        <el-button v-if="editable && !propsIsNew && page" type="danger" text :disabled="saving"
+          data-test="wiki-page-delete" @click="removePage(page)">删除页面</el-button>
         <el-button @click="propsVisible = false">取消</el-button>
         <el-button
           type="primary"
@@ -367,7 +364,7 @@ import EmptyState from '@/components/common/EmptyState.vue'
 import WikiGraphCanvas from './WikiGraphCanvas.vue'
 import WikiBodyEditor from './WikiBodyEditor.vue'
 import WikiDirectoryTree from './WikiDirectoryTree.vue'
-import { legacyTocNodes, moveTocNode, newTocGroup, tocLeaves } from '@/utils/wikiToc'
+import { legacyTocNodes, newTocGroup, tocLeaves } from '@/utils/wikiToc'
 import { extractWikiNavTarget, extractWikiSrcUnit, renderWikiMarkdown } from '@/utils/markdown'
 import { buildWikiNeighborhood } from '@/utils/wikiGraph'
 import type {
@@ -380,7 +377,6 @@ import type {
   WikiBlockDefinition,
   WikiSchemaEnvelope,
   WikiSearchHit,
-  WikiTocGroup,
   WikiTocLeaf,
   WikiTreeNode,
   WikiUnitSource,
@@ -476,8 +472,6 @@ const sortedPages = computed(() =>
 
 const pageByKey = computed(() => new Map(pages.value.map(item => [item.page_key, item])))
 const missingTocNodes = computed(() => tocLeaves<WikiTocLeaf>(tocNodes.value).filter(leaf => !pageByKey.value.has(leaf.page_key)))
-const unassignedGroup = computed(() => tocNodes.value.find(
-  (node): node is WikiTocGroup<WikiTocLeaf> => node.type === 'group' && node.title === '待归类'))
 
 /** 正文 HTML（renderWikiMarkdown：站内双链/溯源角标标记 → marked → DOMPurify）。 */
 const pageHtml = computed(() => (page.value ? renderWikiMarkdown(page.value.body_md ?? '') : ''))
@@ -734,15 +728,6 @@ function addDirectoryGroup(): void {
   markTocDirty()
 }
 
-function moveToUnassigned(leaf: WikiTocLeaf): void {
-  let group = unassignedGroup.value
-  if (!group) {
-    group = newTocGroup<WikiTocLeaf>('待归类')
-    tocNodes.value.push(group)
-  }
-  if (moveTocNode(tocNodes.value, leaf.node_id, group.node_id, 'inside')) markTocDirty()
-}
-
 function removeMissingNode(nodeId: string): void {
   function remove(nodes: WikiTreeNode<WikiTocLeaf>[]): WikiTreeNode<WikiTocLeaf>[] {
     return nodes.filter(node => node.node_id !== nodeId)
@@ -965,14 +950,18 @@ async function removePage(meta: WikiPageMeta): Promise<void> {
   } catch {
     return
   }
+  saving.value = true
   try {
     await api.deleteWikiPage(props.artifactId, meta.page_key, props.expectedUpdatedAt)
+    propsVisible.value = false
     ElMessage.success('已删除')
     if (selectedKey.value === meta.page_key) selectedKey.value = ''
     emit('changed')
     await loadPages()
   } catch (error) {
-    staleOrError(error, '删除失败')
+    await staleOrError(error, '删除失败')
+  } finally {
+    saving.value = false
   }
 }
 
@@ -1319,11 +1308,6 @@ defineExpose({ reload: loadPages, selectPage, locateDiagnostic, currentPageKey: 
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .wiki-reader__toc-sub { font-size: 10.5px; color: var(--kb-text-tertiary, #94a3b8); }
-.wiki-reader__toc-del {
-  border: 0; background: none; padding: 2px; flex-shrink: 0;
-  font-size: 11px; color: var(--kb-text-tertiary, #94a3b8); cursor: pointer;
-}
-.wiki-reader__toc-del:hover { color: var(--el-color-danger, #f56c6c); }
 .wiki-reader__toc-add-section {
   border: 1px dashed var(--kb-border, #cbd5e1); border-radius: 6px;
   background: none; padding: 4px 8px; margin-top: 5px;
