@@ -44,7 +44,13 @@ const REPORT_ROWS = [
   { key: 'dangling_pages', label: '悬空引用页' },
   { key: 'contradiction_pages', label: '矛盾专页' },
   { key: 'open_question_pages', label: '开放问题专页' },
+  { key: 'open_question_limit', label: '开放问题页上限' },
+  { key: 'open_questions_dropped', label: '超限开放问题' },
+  { key: 'open_question_conflicts', label: '开放问题页冲突' },
   { key: 'glossary_pages', label: '术语页' },
+  { key: 'glossary_limit', label: '术语页上限' },
+  { key: 'glossary_dropped', label: '超限术语' },
+  { key: 'glossary_conflicts', label: '术语页冲突' },
   { key: 'conflicts_n', label: '人工页冲突' },
 ] as const
 

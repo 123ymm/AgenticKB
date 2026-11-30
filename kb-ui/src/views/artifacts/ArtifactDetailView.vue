@@ -119,14 +119,12 @@
             :expected-updated-at="artifact.updated_at"
             @changed="reloadAll"
             @state-changed="wikiCompileState = $event"
-          />
-          <WikiSchemaPanel
-            v-if="canWrite"
-            :artifact-id="artifactId"
-            :artifact-updated-at="artifact.updated_at"
-            :compile-state="wikiCompileState"
-            @changed="reloadAll"
-          />
+          >
+            <template #page-types>
+              <WikiSchemaPanel v-if="canWrite" :artifact-id="artifactId" :artifact-updated-at="artifact.updated_at"
+                :compile-state="wikiCompileState" @changed="reloadAll" />
+            </template>
+          </WikiCompilePanel>
           <WikiReaderPanel
             ref="wikiDraftReader"
             :key="`design-${artifactId}-${artifact.updated_at}`"

@@ -23,14 +23,14 @@
           <el-tag size="small" :type="dirtyBadge(src.dirty).type" data-test="wiki-source-dirty">
             {{ dirtyBadge(src.dirty).text }}
           </el-tag>
-          <el-button v-if="canWrite" size="small" text type="danger" data-test="wiki-source-delete" @click="removeSource(src)">解绑</el-button>
+          <el-button v-if="sourcesEditable" size="small" text type="danger" data-test="wiki-source-delete" @click="removeSource(src)">解绑</el-button>
         </div>
         <p v-if="!sourcesLoading && sources.length === 0" class="wiki-compile__empty">
           尚未绑定来源——编译需要至少一个知识库来源
         </p>
       </div>
       <!-- 添加表单：域 → KB 级联 → 目录（手输路径数组；留空=全库） -->
-      <div v-if="canWrite" class="wiki-compile__add" data-test="wiki-source-form">
+      <div v-if="sourcesEditable" class="wiki-compile__add" data-test="wiki-source-form">
         <el-select v-model="addDomain" class="wiki-compile__add-domain" data-test="wiki-source-domain" placeholder="选择域">
           <el-option v-for="d in domainStore.enabledDomains" :key="d.domain_id" :value="d.domain_id" :label="d.domain_id" />
         </el-select>
@@ -75,22 +75,43 @@
       </div>
 
       <!-- preparing：取材+聚类（后台任务，轮询推进） -->
-      <div v-if="state === 'preparing'" class="wiki-compile__phase" data-test="wiki-compile-preparing">
+      <div v-if="state === 'preparing' || state === 'generating_toc'" class="wiki-compile__phase" data-test="wiki-compile-preparing">
         <el-icon class="is-loading"><Loading /></el-icon>
-        <span>正在取材与聚类……（大库可能需要数分钟）</span>
+        <span>{{ state === 'generating_toc' ? '正在生成目录草案…' : '正在取材与聚类…' }}</span>
         <el-button v-if="canWrite" size="small" text type="danger" data-test="wiki-compile-cancel" @click="cancelCompile">取消</el-button>
       </div>
 
-      <!-- awaiting_toc：目录确认编辑器（编辑/勾选排除 → 确认进入写作） -->
+      <div v-else-if="state === 'awaiting_clusters'" class="wiki-compile__review" data-test="wiki-cluster-review">
+        <div class="wiki-compile__review-head">
+          <strong>聚类结果</strong>
+          <span>{{ status?.stats?.unit_count ?? 0 }} 条切片 · {{ status?.clusters?.length ?? 0 }} 个簇</span>
+          <el-button v-if="canWrite" type="primary" size="small" :disabled="workflowBusy"
+            @click="openSettings('recluster')">调整参数并重新聚类</el-button>
+        </div>
+        <el-table :data="visibleClusters" row-key="cluster_id" size="small">
+          <el-table-column prop="label" label="代表主题" />
+          <el-table-column prop="members" label="切片数" width="90" />
+        </el-table>
+        <el-pagination v-if="(status?.clusters?.length ?? 0) > clusterPageSize" v-model:current-page="clusterPage"
+          :total="status?.clusters?.length ?? 0" :page-size="clusterPageSize" layout="prev, pager, next" />
+        <slot name="page-types" />
+        <div v-if="canWrite" class="wiki-compile__review-head">
+          <el-button type="primary" data-test="wiki-generate-toc" :disabled="workflowBusy"
+            @click="openSettings('generate-toc')">生成目录</el-button>
+          <el-button text :disabled="workflowBusy" @click="cancelCompile">取消编译</el-button>
+        </div>
+      </div>
+
       <WikiCandidateEditor
         v-else-if="state === 'awaiting_toc' && status?.toc_candidate"
+        ref="candidateEditor"
         :key="status.batch_id"
         :candidate="status.toc_candidate"
         :clusters="status.toc_clusters ?? []"
         :page-types="status.toc_page_types ?? []"
         :type-labels="status.toc_type_labels ?? {}"
         :can-write="canWrite"
-        :busy="confirming || savingCandidate || cancelling"
+        :busy="workflowBusy || !!settingsView"
         @save="saveCandidate"
         @confirm="confirmToc"
         @cancel="cancelCompile"
@@ -137,15 +158,46 @@
                 :loading="starting"
                 :disabled="sources.length === 0"
                 data-test="wiki-compile-start"
-                @click="startCompile"
-              >开始编译</el-button>
+                @click="startCompile()"
+              >开始取材和聚类</el-button>
             </span>
           </el-tooltip>
+          <el-button v-if="canWrite" size="small" :disabled="!sources.length || workflowBusy"
+            @click="openSettings('start')">高级参数</el-button>
           <span class="wiki-compile__hint">{{ idleHint }}</span>
         </div>
         <WikiCompileReport v-if="status && isTerminal" :status="status" />
       </template>
+
+      <div v-if="state === 'awaiting_toc' && status?.toc_candidate" class="wiki-compile__review-head">
+        <span v-if="status.compile_config_snapshot" class="wiki-compile__hint">
+          目标 {{ status.compile_config_snapshot.toc_target_pages ?? '自动' }} · 已纳入 {{ status.stats?.toc_cluster_count ?? status.toc_clusters?.length ?? 0 }} 个簇
+          <template v-if="status.stats?.folded_cluster_count"> · 折叠 {{ status.stats.folded_cluster_count }} 个簇（{{ status.stats.folded_unit_count }} 条切片）</template>
+        </span>
+        <el-button v-if="canWrite" size="small" :disabled="workflowBusy" data-test="wiki-regenerate-toc"
+          @click="openSettings('regenerate-toc')">调整编译参数</el-button>
+        <el-button v-if="canWrite" size="small" :disabled="workflowBusy" @click="advance('back-to-clusters')">返回定义页型</el-button>
+      </div>
+      <div v-if="status?.previous_candidate" class="wiki-compile__review">
+        <details>
+          <summary>查看上一份目录草案</summary>
+          <!-- @vue-generic {WikiCandidateLeaf} -->
+          <WikiDirectoryTree :nodes="status.previous_candidate.toc.nodes">
+            <template #page="{ page }"><span>{{ page.title || '未命名页面' }}</span></template>
+          </WikiDirectoryTree>
+        </details>
+        <div v-if="canWrite">
+          <el-button size="small" :disabled="workflowBusy" data-test="wiki-restore-toc"
+            @click="restoreCandidate">使用上一份目录</el-button>
+        </div>
+      </div>
+      <p v-if="state === 'writing' && status?.compile_config_snapshot" class="wiki-compile__hint">
+        本批每批 {{ status.compile_config_snapshot.pages_per_batch }} 页，每簇最多 {{ status.compile_config_snapshot.writing_units_per_cluster }} 条切片。
+      </p>
     </section>
+    <slot v-if="state !== 'awaiting_clusters'" name="page-types" />
+    <WikiCompileSettingsDialog v-if="settingsView && settingsMode" :settings="settingsView" :mode="settingsMode"
+      :busy="workflowBusy" @close="settingsView = null" @submit="submitSettings" />
   </div>
 </template>
 
@@ -160,18 +212,21 @@ import { useDomainStore } from '@/stores/domain'
 import { usePolling } from '@/composables/usePolling'
 import WikiCompileReport from './WikiCompileReport.vue'
 import WikiCandidateEditor from './WikiCandidateEditor.vue'
+import WikiCompileSettingsDialog from './WikiCompileSettingsDialog.vue'
+import WikiDirectoryTree from './WikiDirectoryTree.vue'
 import WikiTocEditor from './WikiTocEditor.vue'
 import type { KbSummary } from '@/types/kb'
-import type { WikiCandidateLeaf, WikiCompileStatus, WikiSource, WikiTocSection, WikiTocTree } from '@/types/artifacts'
+import type { WikiCandidateLeaf, WikiCompileAction, WikiCompileConfig, WikiCompileSettings, WikiCompileStagePayload,
+  WikiCompileStatus, WikiSource, WikiTocSection, WikiTocTree } from '@/types/artifacts'
 
 /** 轮询周期（批次3 口径：5s）。 */
 const POLL_MS = 5000
 const compileSteps = ['取材', '聚类', '生成目录', '确认目录', '页面写作', '质量收尾'] as const
-const IN_FLIGHT = new Set(['preparing', 'awaiting_toc', 'writing'])
+const IN_FLIGHT = new Set(['preparing', 'awaiting_clusters', 'generating_toc', 'awaiting_toc', 'writing'])
 const TERMINAL = new Set(['completed', 'failed', 'cancelled'])
 /** 轮询态=preparing/writing——**不含 awaiting_toc**：该态服务端在等用户
  * 输入无状态变化，轮询响应会以新 toc 引用重置编辑器、静默清空半程编辑。 */
-const POLL_STATES = new Set(['preparing', 'writing'])
+const POLL_STATES = new Set(['preparing', 'generating_toc', 'writing'])
 
 const props = defineProps<{
   artifactId: string
@@ -205,8 +260,22 @@ const starting = ref(false)
 const confirming = ref(false)
 const savingCandidate = ref(false)
 const cancelling = ref(false)
+const advancing = ref(false)
+const loadingSettings = ref(false)
+const candidateEditor = ref<InstanceType<typeof WikiCandidateEditor> | null>(null)
+type SettingsMode = 'start' | 'recluster' | 'generate-toc' | 'regenerate-toc'
+const settingsMode = ref<SettingsMode>()
+const settingsView = ref<WikiCompileSettings | null>(null)
+const clusterPage = ref(1)
+const clusterPageSize = 10
+const visibleClusters = computed(() => (status.value?.clusters ?? []).slice(
+  (clusterPage.value - 1) * clusterPageSize, clusterPage.value * clusterPageSize))
+watch(() => status.value?.batch_id, () => { clusterPage.value = 1 })
+const workflowBusy = computed(() => starting.value || confirming.value || savingCandidate.value ||
+  cancelling.value || advancing.value || loadingSettings.value)
 
 const state = computed(() => String(status.value?.state ?? ''))
+const sourcesEditable = computed(() => props.canWrite && (!IN_FLIGHT.has(state.value) || state.value === 'awaiting_clusters'))
 watch(state, value => emit('state-changed', value))
 const isTerminal = computed(() => TERMINAL.has(state.value))
 const anyDirty = computed(() => sources.value.some(s => s.dirty === true))
@@ -214,6 +283,7 @@ const activeStep = computed(() => {
   const phase = status.value?.phase
   if (state.value === 'completed') return compileSteps.length
   if (state.value === 'awaiting_toc') return 3
+  if (state.value === 'awaiting_clusters' || state.value === 'generating_toc') return 2
   if (state.value === 'writing') return phase === 'quality_check' || phase === 'finishing' ? 5 : 4
   if (phase === 'clustering') return 1
   if (phase === 'toc_generation') return 2
@@ -227,6 +297,8 @@ const flowDetail = computed(() => {
   if (state.value === 'failed') return '编译失败，详情见下方报告'
   if (state.value === 'cancelled') return '编译已取消'
   if (state.value === 'awaiting_toc') return '目录已生成，等待确认后继续写作'
+  if (state.value === 'awaiting_clusters') return '聚类已完成，可以定义页型并生成目录'
+  if (state.value === 'generating_toc') return '正在生成目录草案'
   if (state.value === 'writing') {
     if (status.value?.phase === 'quality_check') return '页面写作已结束，正在检查内容质量'
     if (status.value?.phase === 'finishing') return '质量检查已结束，正在生成专题页并收尾'
@@ -392,19 +464,25 @@ async function fetchStatus(): Promise<void> {
   }
 }
 
-async function startCompile(): Promise<void> {
+async function startCompile(settings?: Pick<WikiCompileStagePayload, 'config' | 'schema_token'>): Promise<boolean> {
   starting.value = true
   try {
-    const res = await api.startCompile(props.artifactId, props.expectedUpdatedAt)
+    const res = settings ? await api.startCompile(props.artifactId, props.expectedUpdatedAt, settings)
+      : await api.startCompile(props.artifactId, props.expectedUpdatedAt)
     applyStatus({ batch_id: res.batch_id, state: res.state })
-  } catch (error) { await actionFailed('启动编译失败', error) } finally {
+    if (settings) emit('changed')
+    return true
+  } catch (error) {
+    await actionFailed('启动编译失败', error)
+    return false
+  } finally {
     starting.value = false
   }
 }
 
-async function saveCandidate(toc: WikiTocTree<WikiCandidateLeaf>): Promise<void> {
+async function saveCandidate(toc: WikiTocTree<WikiCandidateLeaf>): Promise<boolean> {
   const current = status.value
-  if (!current?.toc_version) return
+  if (!current?.toc_version) return false
   const artifactId = props.artifactId
   savingCandidate.value = true
   try {
@@ -414,11 +492,72 @@ async function saveCandidate(toc: WikiTocTree<WikiCandidateLeaf>): Promise<void>
     if (artifactId === props.artifactId && status.value?.batch_id === current.batch_id) {
       applyStatus({ ...current, ...next })
       ElMessage.success('目录草案已保存')
+      return true
     }
+    return false
   } catch (error) {
     await actionFailed('保存目录草案失败', error)
+    return false
   } finally {
     savingCandidate.value = false
+  }
+}
+
+async function openSettings(mode: SettingsMode): Promise<void> {
+  const aid = props.artifactId
+  loadingSettings.value = true
+  try {
+    const settings = await api.wikiCompileSettings(aid)
+    if (aid !== props.artifactId) return
+    settingsMode.value = mode
+    settingsView.value = settings
+  } catch (error) { await actionFailed('读取编译参数失败', error) } finally {
+    loadingSettings.value = false
+  }
+}
+
+async function submitSettings(config: WikiCompileConfig, directoryInstruction?: string): Promise<void> {
+  const mode = settingsMode.value
+  const settings = settingsView.value
+  if (!mode || !settings) return
+  const ok = mode === 'start' ? await startCompile({ config, schema_token: settings.schema_token })
+    : await advance(mode, { config, schema_token: settings.schema_token, directory_instruction: directoryInstruction })
+  if (ok) settingsView.value = null
+}
+
+async function advance(action: WikiCompileAction,
+  options: Omit<WikiCompileStagePayload, 'batch_id' | 'toc_version'> = {}): Promise<boolean> {
+  const aid = props.artifactId
+  if (!status.value || advancing.value) return false
+  advancing.value = true
+  try {
+    if (candidateEditor.value?.dirty && !await saveCandidate(candidateEditor.value.payload())) return false
+    const current = status.value
+    if (!current || aid !== props.artifactId) return false
+    const next = await api.advanceWikiCompile(aid, action, {
+      batch_id: current.batch_id, toc_version: current.toc_version, ...options,
+    })
+    if (aid !== props.artifactId) return false
+    applyStatus({ batch_id: next.batch_id, state: next.state })
+    emit('changed')
+    await fetchStatus()
+    return true
+  } catch (error) {
+    await actionFailed('编译操作失败', error)
+    return false
+  } finally {
+    advancing.value = false
+  }
+}
+
+async function restoreCandidate(): Promise<void> {
+  const aid = props.artifactId
+  loadingSettings.value = true
+  try {
+    const settings = await api.wikiCompileSettings(aid)
+    if (aid === props.artifactId) await advance('restore-toc', { schema_token: settings.schema_token })
+  } catch (error) { await actionFailed('读取编译参数失败', error) } finally {
+    loadingSettings.value = false
   }
 }
 
@@ -441,8 +580,11 @@ async function confirmToc(toc: WikiTocSection[] | WikiTocTree<WikiCandidateLeaf>
 async function cancelCompile(): Promise<void> {
   cancelling.value = true
   try {
-    const res = await api.cancelCompile(props.artifactId, props.expectedUpdatedAt)
+    const res = status.value?.compile_config_snapshot
+      ? await api.cancelCompile(props.artifactId, props.expectedUpdatedAt, status.value.batch_id)
+      : await api.cancelCompile(props.artifactId, props.expectedUpdatedAt)
     applyStatus({ ...(status.value ?? { batch_id: '' }), state: res.state })
+    if (status.value?.compile_config_snapshot) await fetchStatus()
   } catch (error) { await actionFailed('取消失败', error) } finally {
     cancelling.value = false
   }
@@ -467,6 +609,9 @@ function errorCode(error: unknown): string | undefined {
 
 <style scoped>
 .wiki-compile { display: flex; flex-direction: column; gap: 14px; }
+.wiki-compile__review { display: grid; gap: 10px; }
+.wiki-compile__review-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.wiki-compile__review-head > span { font-size: 12px; color: var(--kb-text-secondary); }
 /* 区块=hairline 卡（与 Wiki 阅读壳卡同一节奏）；标题走详情页 sec-head 语言
    （2026-11-13 用户两轮反馈「字又小」——11px 眉标弃用，13.5px 可读标题）。 */
 .wiki-compile__sec {

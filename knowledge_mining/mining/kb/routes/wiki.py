@@ -41,7 +41,8 @@ from knowledge_mining.mining.kb.routes.artifacts import (
 )
 from knowledge_mining.mining.kb.services.artifact_service import ArtifactError
 from knowledge_mining.mining.kb.services.wiki_compile_service import MAX_UNITS
-from knowledge_mining.mining.kb.wiki_schema import WikiKey, WikiSchema
+from knowledge_mining.mining.kb.wiki_compile_config import CONFIG_LIMITS, DEFAULT_COMPILE_CONFIG
+from knowledge_mining.mining.kb.wiki_schema import WikiCompileConfig, WikiKey, WikiSchema
 from knowledge_mining.mining.kb.wiki_markdown import export_wiki_markdown
 
 router = APIRouter(prefix="/api/artifacts", tags=["wiki-artifacts"])
@@ -115,6 +116,17 @@ class WikiCompileStartReq(BaseModel):
     """POST 编译启动（批次3 Task 3）：expected_updated_at 乐观锁快检（编译
     页写在事务内自行推进令牌——start 后前端须刷新制品详情）。"""
     expected_updated_at: str | None = None
+    schema_token: str | None = None
+    config: dict[str, Any] | None = None
+    legacy_auto_toc: bool = False
+
+
+class WikiCompileStageReq(BaseModel):
+    batch_id: str = Field(min_length=1)
+    toc_version: int | None = Field(default=None, ge=1)
+    schema_token: str | None = None
+    config: dict[str, Any] | None = None
+    directory_instruction: str | None = Field(default=None, max_length=4000)
 
 
 class WikiTocPageHint(BaseModel):
@@ -149,6 +161,7 @@ class WikiCompileCancelReq(BaseModel):
     """POST 取消：expected_updated_at 不参与校验（取消是安全操作，且编译
     页写持续推令牌——校验必假阳性；字段保留对齐其余编译端点信封）。"""
     expected_updated_at: str | None = None
+    batch_id: str | None = None
 
 
 class WikiTocPut(BaseModel):
@@ -191,6 +204,8 @@ _WIKI_HTTP_STATUS: dict[str, int] = {
     "compile_in_progress": 409,
     "invalid_compile_state": 409,
     "compile_material_changed": 409,
+    "compile_candidate_unavailable": 409,
+    "invalid_compile_config": 422,
     "invalid_page_key": 422,
     "invalid_page_type": 422,
     "invalid_wiki_schema": 422,
@@ -221,7 +236,8 @@ _WIKI_MESSAGES: dict[str, str] = {
     "invalid_compile_state": "编译状态不允许该操作（如确认目录仅限 "
                              "awaiting_toc 态）",
     "compile_not_found": "该制品尚无编译批次（先启动编译）",
-    "compile_material_changed": "无法恢复该候选目录使用的素材，目录草案仍已保存，请重新编译",
+    "compile_material_changed": "来源或聚类结果已变化。已保存的目录仍可查看，请重新聚类并生成目录",
+    "compile_candidate_unavailable": "原候选的页型定义已变化，或候选已不可用，请重新生成目录",
     "toc_not_found": "该制品尚无已发布目录（先发布或切草稿视图编辑）",
     # 质量审查 M-2：无后缀 404 码统一走 {code,message} 信封（与 toc_not_found
     # 同面）；带细节后缀的 422 码（invalid_toc_shape/toc_unknown_page_keys）
@@ -638,7 +654,7 @@ async def start_compile(
     try:
         return await svc.start(
             user=user, artifact_id=artifact_id,
-            expected_updated_at=(body or WikiCompileStartReq()).expected_updated_at,
+            **(body or WikiCompileStartReq()).model_dump(exclude_defaults=True),
         )
     except (ArtifactError, WikiError) as exc:
         raise _map_error(exc) from None
@@ -654,6 +670,20 @@ async def compile_status(
     awaiting_toc 时), error}。"""
     try:
         return await svc.status(user=user, artifact_id=artifact_id)
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.get("/{artifact_id}/wiki/compile/settings")
+async def compile_settings(artifact_id: str, user: dict[str, Any] = Depends(current_user),
+                           svc: Any = Depends(get_wiki_service)):
+    try:
+        view = await svc.schema(user, artifact_id, draft=True)
+        schema = view["schema"]
+        return {"config": WikiCompileConfig.model_validate(schema.get("compile_config") or {}).model_dump(),
+                "defaults": DEFAULT_COMPILE_CONFIG, "limits": CONFIG_LIMITS,
+                "schema_token": view.get("updated_at"),
+                "directory_instruction": (schema.get("directory") or {}).get("generation_instruction", "")}
     except (ArtifactError, WikiError) as exc:
         raise _map_error(exc) from None
 
@@ -703,6 +733,18 @@ async def cancel_compile(
     """取消在飞编译（awaiting_toc 即时生效；writing 批边界停止）。返回
     {state}。"""
     try:
-        return await svc.cancel(user=user, artifact_id=artifact_id)
+        options = {"target_batch_id": body.batch_id} if body and body.batch_id else {}
+        return await svc.cancel(user=user, artifact_id=artifact_id, **options)
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.post("/{artifact_id}/wiki/compile/{action}")
+async def compile_stage(artifact_id: str,
+                        action: Literal["generate-toc", "recluster", "regenerate-toc", "back-to-clusters", "restore-toc"],
+                        body: WikiCompileStageReq, user: dict[str, Any] = Depends(current_user),
+                        svc: Any = Depends(get_compile_service)):
+    try:
+        return await svc.change_stage(user, artifact_id, action=action, **body.model_dump())
     except (ArtifactError, WikiError) as exc:
         raise _map_error(exc) from None

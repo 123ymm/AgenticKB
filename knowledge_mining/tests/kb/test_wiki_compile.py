@@ -193,7 +193,7 @@ class FakeCompileInputsDB:
         return True
 
     async def update_fingerprint(self, artifact_id: str, kb_id: str,
-                                 fingerprint: dict) -> bool:
+                                 fingerprint: dict, *, batch_id=None) -> bool:
         row = self.sources.get((artifact_id, kb_id))
         if row is None:
             return False
@@ -229,7 +229,8 @@ class FakeCompileInputsDB:
 
     # ---- 编译取材 --------------------------------------------------------
 
-    async def collect_units(self, kb_id: str, directories) -> list[dict]:
+    async def collect_units(self, kb_id: str, directories, *, include_embeddings: bool = True,
+                            max_rows: int | None = None) -> list[dict]:
         dirs = sorted({str(d).strip() for d in (directories or [])
                        if str(d).strip()})
         rows = []
@@ -237,19 +238,19 @@ class FakeCompileInputsDB:
             dp = str(u.get("directory_path") or "")
             if not dirs or dp in dirs or any(dp.startswith(d + "/")
                                              for d in dirs):
-                rows.append({**u, "kb_id": kb_id})
-        return rows
+                rows.append({**u, "kb_id": kb_id, "embedding": u.get("embedding") if include_embeddings else None})
+        return rows[:max_rows]
 
     # ---- 编译批次 --------------------------------------------------------
 
     async def try_start_guard(self, artifact_id: str, created_by: str, *,
-                              max_units: int) -> dict:
+                              max_units: int, prepare=None) -> dict:
         self.guard_calls += 1
         async with self._guard_lock:   # 模拟 pg_advisory_xact_lock 串行化
             latest = await self.latest_compile_batch(artifact_id)
             if latest is not None:
                 state = str((latest.get("details") or {}).get("state") or "")
-                if state in ("preparing", "awaiting_toc", "writing"):
+                if state in ("preparing", "awaiting_clusters", "generating_toc", "awaiting_toc", "writing"):
                     return {"in_flight": latest, "batch": None,
                             "sources": [], "unit_total": 0}
             sources = await self.list_sources(artifact_id)
@@ -277,9 +278,12 @@ class FakeCompileInputsDB:
                 "created_by": created_by,
                 "created_at": datetime.now(timezone.utc),
             }
+            from knowledge_mining.mining.kb.wiki_compile_config import source_scopes
+
+            patch = await prepare(None, self.artifacts[artifact_id], source_scopes(sources)) if prepare else {}
             self.batches.append(batch)
             # INSERT 原子携带 preparing（审查 I-1——与真库同构）
-            self.batch_details[batch["batch_id"]] = {"state": "preparing"}
+            self.batch_details[batch["batch_id"]] = {"state": "preparing", **patch}
             return {"in_flight": None, "batch": dict(batch),
                     "sources": sources, "unit_total": total}
 
@@ -295,6 +299,30 @@ class FakeCompileInputsDB:
             return False
         self.batch_details[batch_id] = {**details, **patch}
         return True
+
+    async def transition_compile(self, artifact_id, batch_id, user, *, states, toc_version, prepare, fork):
+        from knowledge_mining.mining.kb.wiki_compile_config import source_scopes
+
+        async with self._guard_lock:
+            row = await self.latest_compile_batch(artifact_id)
+            if row is None or batch_id != row["batch_id"]:
+                raise WikiError("stale_artifact")
+            details = row["details"]
+            if details["state"] not in states:
+                raise WikiError("invalid_compile_state")
+            if toc_version is not None and details.get("toc_version") != toc_version:
+                raise WikiError("stale_artifact")
+            patch = await prepare(None, self.artifacts[artifact_id], source_scopes(await self.list_sources(artifact_id)))
+            if not fork:
+                await self.update_batch_details(batch_id, patch)
+                return await self.batch_state(batch_id)
+            if details["state"] in ("preparing", "awaiting_clusters", "generating_toc", "awaiting_toc", "writing"):
+                await self.update_batch_details(batch_id, {"state": "superseded"})
+            new_id = f"bat_{uuid.uuid4().hex[:12]}"
+            self.batches.append({**row, "batch_id": new_id, "created_by": user,
+                                 "created_at": datetime.now(timezone.utc), "row_count": 0})
+            self.batch_details[new_id] = {**patch, "parent_batch_id": batch_id}
+            return await self.batch_state(new_id)
 
     async def complete_batch(self, batch_id: str, patch: dict, *,
                              row_count: int, draft_toc=None) -> bool:
@@ -415,6 +443,7 @@ async def env():
     art_svc = ArtifactService(adb, wiki=lifecycle)
     inputs = FakeCompileInputsDB(adb.artifacts)
     inputs.wdb = wdb
+    wdb.compile_inputs = inputs
     inputs.readable = {"kb-1", "kb-2"}
     inputs.titles = {"kb-1": "云核知识库", "kb-2": "割接手册库"}
     wiki_svc = WikiService(art_svc, wdb, lifecycle, inputs_db=inputs)
@@ -476,7 +505,7 @@ async def _bind_all(env, kb_ids=("kb-1", "kb-2")):
 
 
 async def _start(env) -> dict:
-    return await env.compile_svc.start(_user("u-alice"), WID)
+    return await env.compile_svc.start(_user("u-alice"), WID, legacy_auto_toc=True)
 
 
 async def _wait_state(env, *states: str, timeout: float = 5.0) -> dict:
@@ -558,6 +587,98 @@ async def test_tree_candidate_persists_edits_and_writes_selected_type(env):
     assert result["nodes"][0]["children"][0]["children"][0] == {
         "node_id": leaf["node_id"], "type": "page", "page_key": "供电常见问题",
     }
+
+
+async def test_staged_compile_reuses_clusters_and_restores_saved_candidate(env, monkeypatch):
+    from knowledge_mining.mining.kb.services.wiki_compile_service import drop_prepare_cache
+
+    units = _seed_corpus(env, kb_ids=("kb-1",), per_kb=18)
+    await _bind(env)
+    cid = _cluster_id(units)
+    url = f"/api/artifacts/{WID}/wiki/compile"
+    calls = []
+    run_cluster = env.compile_svc._cluster
+
+    def cluster(items, config):
+        calls.append(config["cluster"])
+        return run_cluster(items, config)
+
+    monkeypatch.setattr(env.compile_svc, "_cluster", cluster)
+
+    async def advance(action, batch, config=None):
+        settings = (await env.client.get(f"{url}/settings")).json()
+        return await env.client.post(f"{url}/{action}", json={
+            "batch_id": batch["batch_id"], "toc_version": batch["details"].get("toc_version"),
+            "schema_token": settings["schema_token"], "config": config,
+        })
+
+    started = await env.client.post(url, json={})
+    assert started.status_code == 200
+    initial = await _wait_state(env, "awaiting_clusters")
+    cluster_status = (await env.client.get(f"{url}/status")).json()
+    assert cluster_status["clusters"][0]["cluster_id"] == cid
+    assert len(env.gen.calls) == 0
+
+    config = initial["details"]["compile_config_snapshot"]
+    config = {**config, "cluster": {**config["cluster"], "assignment_threshold": 0.7}}
+    reclustered = await advance("recluster", initial, config)
+    assert reclustered.status_code == 200, reclustered.text
+    clustered = await _wait_state(env, "awaiting_clusters")
+    assert len(calls) == 2 and calls[-1]["assignment_threshold"] == 0.7
+    glossary = [{"term": term} for term in ("设备", "机框")]
+    questions = [{"question": question} for question in ("如何启动？", "如何关机？")]
+    env.gen.queue = [_toc_json(["聚类页面"], cid, glossary=glossary, open_questions=questions)]
+    config = {**config, "toc_target_pages": 2}
+    drop_prepare_cache(WID)
+    generated = await advance("generate-toc", clustered, config)
+    assert generated.status_code == 200, generated.text
+    first = await _wait_state(env, "awaiting_toc")
+    assert len(calls) == 2
+    assert any("约 2 页" in m["content"] for m in env.gen.calls[0]["messages"])
+    candidate = first["details"]["toc_candidate"]
+    candidate["nodes"][0]["children"][0]["title"] = "手动编辑后的页面"
+    saved = await env.client.put(f"{url}/toc", json={
+        "batch_id": first["batch_id"], "toc_version": 1, "toc": candidate,
+    })
+    assert saved.status_code == 200, saved.text
+
+    first = await _wait_state(env, "awaiting_toc")
+    writing = {**config, "pages_per_batch": 1, "writing_units_per_cluster": 16,
+               "special_page_limits": {"glossary": 1, "open_question": 1}}
+    reused = await advance("regenerate-toc", first, writing)
+    assert reused.status_code == 200 and reused.json()["rerun_from"] == "writing_pages"
+    saved_batch = await _wait_state(env, "awaiting_toc")
+    assert saved_batch["details"]["toc_candidate"] == candidate
+    assert len(env.gen.calls) == 1 and len(calls) == 2
+
+    env.gen.queue = [{"invalid": True}, {"invalid": True}]
+    rerun = await advance("regenerate-toc", saved_batch, {**writing, "toc_target_pages": 3})
+    assert rerun.status_code == 200 and rerun.json()["rerun_from"] == "toc_generation"
+    failed = await _wait_state(env, "failed")
+    older = (await env.client.get(f"{url}/status")).json()["previous_candidate"]
+    assert older["batch_id"] == saved_batch["batch_id"] and older["toc"] == candidate
+    drop_prepare_cache(WID)
+    old_fingerprint = env.inputs.kb_fingerprints["kb-1"]
+    env.inputs.kb_fingerprints["kb-1"] = {"snapshots": [], "computed_at": "changed"}
+    assert (await advance("restore-toc", failed)).status_code == 409
+    env.inputs.kb_fingerprints["kb-1"] = old_fingerprint
+    restored = await advance("restore-toc", failed)
+    assert restored.status_code == 200, restored.text
+    ready = await _wait_state(env, "awaiting_toc")
+    assert ready["details"]["compile_config_snapshot"] == writing
+    assert ready["batch_id"] != saved_batch["batch_id"] and len(calls) == 2
+
+    env.gen.queue = [_page_body("手动编辑后的页面", refs=("u0",), broken=False), _QUALITY_OK]
+    confirmed = await env.client.post(f"{url}/toc", json={
+        "batch_id": ready["batch_id"], "toc_version": 1, "toc": candidate,
+    })
+    assert confirmed.status_code == 200, confirmed.text
+    completed = await _wait_state(env, "completed")
+    details = completed["details"]
+    assert len(details["writing_materials"]["手动编辑后的页面"]) == 16
+    assert details["stats"]["glossary_limit"] == details["stats"]["open_question_limit"] == 1
+    assert details["stats"]["glossary_pages"] == details["stats"]["open_question_pages"] == 1
+
 
 async def test_full_state_machine_happy_path(env):
     """start→preparing→（后台）awaiting_toc→confirm→writing→completed：stats/
@@ -1711,7 +1832,7 @@ async def test_routes_four_endpoints_happy_and_errors(env):
     cid = _cluster_id(all_units)
     env.gen.queue = [_toc_json(["页A"], cid), _page_body("页A"),
                      _quality("页A", "页A")]
-    r = await env.client.post(f"/api/artifacts/{WID}/wiki/compile", json={})
+    r = await env.client.post(f"/api/artifacts/{WID}/wiki/compile", json={"legacy_auto_toc": True})
     assert r.status_code == 200, r.text
     assert r.json()["state"] == "preparing" and r.json()["batch_id"]
 
@@ -1759,7 +1880,7 @@ async def test_routes_four_endpoints_happy_and_errors(env):
     # 重新编译（completed 后可再 start）：machine 页覆盖路径
     env.gen.queue = [_toc_json(["页A"], cid), _page_body("页A"),
                      _quality("页A", "页A")]
-    r = await env.client.post(f"/api/artifacts/{WID}/wiki/compile", json={})
+    r = await env.client.post(f"/api/artifacts/{WID}/wiki/compile", json={"legacy_auto_toc": True})
     assert r.status_code == 200
     loop = asyncio.get_event_loop()
     deadline = loop.time() + 5.0

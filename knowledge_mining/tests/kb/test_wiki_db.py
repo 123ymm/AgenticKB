@@ -155,6 +155,67 @@ async def test_tree_toc_publish_checkout_discard_and_batch_cas(async_pool) -> No
     assert (await wdb.get_revision_snapshot(aid, 1))["toc"] == toc
 
 
+async def test_compile_stage_freeze_and_cancelled_page_write_guard(async_pool) -> None:
+    from knowledge_mining.mining.kb.wiki_compile_config import DEFAULT_COMPILE_CONFIG
+
+    adb, wdb, aid = await _make_wiki(async_pool)
+    owner = (await adb.get_artifact(aid))["owner_user_id"]
+    source_db, kb_id = await _seed_kb(async_pool)
+    doc_id = await _add_doc(source_db, kb_id)
+    await _seed_build(async_pool, kb_id=kb_id, document_id=doc_id, units=2)
+    inputs = CompileInputsDB(async_pool)
+    await inputs.upsert_source(aid, kb_id, {"directories": []}, owner)
+    assert len(await inputs.collect_units(kb_id, [], include_embeddings=False, max_rows=1)) == 1
+
+    original = await wdb.get_schema(aid, draft=True)
+    config = {**DEFAULT_COMPILE_CONFIG, "pages_per_batch": 1}
+
+    async def begin(conn, artifact, scopes):
+        schema = await wdb.compile_schema(conn, artifact, user=owner, expected_token=original["updated_at"],
+                                          check_token=True, settings={"compile_config": config})
+        return {"prepared_scopes": scopes, "compile_config_snapshot": schema["compile_config"]}
+
+    started = (await inputs.try_start_guard(aid, owner, max_units=30_000, prepare=begin))["batch"]
+    assert started["details"]["prepared_scopes"] == {kb_id: []}
+    assert started["details"]["compile_config_snapshot"] == config
+    first_id = started["batch_id"]
+    await inputs.update_batch_details(first_id, {"state": "awaiting_clusters"}, guard_states=["preparing"])
+    assert (await inputs.try_start_guard(aid, owner, max_units=30_000))["in_flight"]["batch_id"] == first_id
+    draft = await wdb.get_schema(aid, draft=True)
+    assert draft["editable"] is True
+
+    async def freeze(conn, artifact, scopes):
+        schema = await wdb.compile_schema(conn, artifact, user=owner, expected_token=draft["updated_at"],
+                                          check_token=True)
+        return {"schema_snapshot": schema, "state": "generating_toc"}
+
+    generated = await inputs.transition_compile(aid, first_id, owner, states=("awaiting_clusters",),
+                                                toc_version=None, prepare=freeze, fork=False)
+    assert generated["details"]["schema_snapshot"]["compile_config"] == config
+    with pytest.raises(WikiError, match="compile_in_progress"):
+        await wdb.save_schema(aid, draft["schema"], expected_updated_at=draft["updated_at"], updated_by=owner)
+
+    await inputs.update_batch_details(first_id, {"state": "awaiting_toc", "toc_version": 2})
+
+    async def successor(conn, artifact, scopes):
+        return {"state": "writing"}
+
+    with pytest.raises(WikiError, match="stale_artifact"):
+        await inputs.transition_compile(aid, first_id, owner, states=("awaiting_toc",),
+                                        toc_version=1, prepare=successor, fork=True)
+    next_batch = await inputs.transition_compile(aid, first_id, owner, states=("awaiting_toc",),
+                                                 toc_version=2, prepare=successor, fork=True)
+    assert (await inputs.batch_state(first_id))["details"]["state"] == "superseded"
+    assert next_batch["details"]["parent_batch_id"] == first_id
+    await wdb.upsert_page(aid, page_key="written", title="写入页", origin="machine",
+                          compile_batch_id=next_batch["batch_id"])
+    await inputs.update_batch_details(next_batch["batch_id"], {"state": "cancelled"}, guard_states=["writing"])
+    with pytest.raises(WikiError, match="invalid_compile_state"):
+        await wdb.upsert_page(aid, page_key="late", title="迟到页", origin="machine",
+                              compile_batch_id=next_batch["batch_id"])
+    assert [p["page_key"] for p in await wdb.list_pages(aid, revision=0)] == ["written"]
+
+
 async def test_custom_type_with_legacy_snapshot_checkout_and_discard(async_pool) -> None:
     adb, wdb, aid = await _make_wiki(async_pool, default_blocks=True)
     raw = "# 旧主题页\n\n> 概述\n\n## 核心事实\n\n结论。\n"

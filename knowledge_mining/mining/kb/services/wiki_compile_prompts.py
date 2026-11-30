@@ -8,8 +8,8 @@ prompt_version——任何 prompt 文本变更必须同步升版本号，否则 
 from __future__ import annotations
 
 #: 幂等键构成部分（决策4：升级 prompt 必须同步升版本，否则命中旧任务缓存）。
-TOC_PROMPT_VERSION = "wiki-toc-2"
-PAGE_PROMPT_VERSION = "wiki-page-2"
+TOC_PROMPT_VERSION = "wiki-toc-3"
+PAGE_PROMPT_VERSION = "wiki-page-3"
 QUALITY_PROMPT_VERSION = "wiki-quality-1"
 
 #: 全书页数硬上限（决策3：页 cap 前移到目录生成+confirm 校验+写作防御三层）。

@@ -264,6 +264,7 @@ async def write_machine_page(
     page_type: str, frontmatter: dict[str, Any], body_md: str,
     provenance: list[Any], flags: dict[str, Any], ordinal: int, user: str,
     preserve_existing: bool = False,
+    compile_batch_id: str | None = None,
 ) -> str:
     """origin 保护写（§3.2）：rev0 同键 manual → 'conflict'（不碰）；否则
     machine UPSERT（覆盖旧 machine 页=重编译语义）。expected_updated_at 恒
@@ -274,6 +275,8 @@ async def write_machine_page(
     if preserve_existing and existing is not None:
         return "reused"
     options = {"insert_only": True} if preserve_existing else {}
+    if compile_batch_id is not None:
+        options["compile_batch_id"] = compile_batch_id
     try:
         await wdb.upsert_page(
             artifact_id, page_key=page_key, title=title,
@@ -295,6 +298,8 @@ async def write_derived_pages(
     open_questions: list[dict[str, Any]],
     provenance_by_key: dict[str, list[Any]],
     written: list[dict[str, Any]], *, preserve_existing: bool = False,
+    glossary_limit: int = GLOSSARY_CAP, question_limit: int = OPEN_QUESTION_CAP,
+    compile_batch_id: str | None = None,
 ) -> dict[str, Any]:
     """专页生成（代码模板非逐页 LLM）：contradiction（质量步）/open_question
     （质量缺口+prepare 问题合并，cap 20）/glossary（prepare 术语表，cap 30）。
@@ -308,6 +313,8 @@ async def write_derived_pages(
     open_question_pages = 0
     glossary_pages = 0
     conflicts_note: list[str] = []   # 专页撞 manual 键跳过（计数不阻断）
+    question_conflicts = 0
+    glossary_conflicts = 0
 
     for entry in quality.get("contradictions") or []:
         if not isinstance(entry, dict):
@@ -344,7 +351,7 @@ async def write_derived_pages(
                 list(provenance_by_key.get(key_a) or [])
                 + list(provenance_by_key.get(key_b) or [])),
             flags={}, ordinal=_ORDINAL_CONTRADICTION + contradictions,
-            user=user, preserve_existing=preserve_existing,
+            user=user, preserve_existing=preserve_existing, compile_batch_id=compile_batch_id,
         )
         if outcome == "written":
             contradictions += 1
@@ -366,8 +373,8 @@ async def write_derived_pages(
                 "question": question,
                 "context": str(item.get("why") or "").strip(),
             })
-    questions_dropped = max(0, len(merged_questions) - OPEN_QUESTION_CAP)
-    for item in merged_questions[:OPEN_QUESTION_CAP]:
+    questions_dropped = max(0, len(merged_questions) - question_limit)
+    for item in merged_questions[:question_limit]:
         question = item["question"]
         if not question.rstrip().endswith(("?", "？")):
             question = question.rstrip() + "？"
@@ -387,20 +394,19 @@ async def write_derived_pages(
             },
             body_md=body, provenance=[], flags={},
             ordinal=_ORDINAL_OPEN_QUESTION + open_question_pages, user=user,
-            preserve_existing=preserve_existing,
+            preserve_existing=preserve_existing, compile_batch_id=compile_batch_id,
         )
         if outcome == "written":
             open_question_pages += 1
         elif outcome == "conflict":
             conflicts_note.append(title)
+            question_conflicts += 1
 
     # 术语页：prepare 术语表逐条，cap 30
-    glossary_dropped = max(0, len(glossary) - GLOSSARY_CAP)
-    for item in glossary[:GLOSSARY_CAP]:
+    valid_glossary = [item for item in glossary if str(item.get("term") or "").strip()]
+    glossary_dropped = max(0, len(valid_glossary) - glossary_limit)
+    for item in valid_glossary[:glossary_limit]:
         term = str(item.get("term") or "").strip()
-        if not term:
-            glossary_dropped += 1
-            continue
         hint = str(item.get("definition_hint") or "").strip()
         title = f"术语-{term}"
         body = (
@@ -417,12 +423,13 @@ async def write_derived_pages(
             },
             body_md=body, provenance=[], flags={},
             ordinal=_ORDINAL_GLOSSARY + glossary_pages, user=user,
-            preserve_existing=preserve_existing,
+            preserve_existing=preserve_existing, compile_batch_id=compile_batch_id,
         )
         if outcome == "written":
             glossary_pages += 1
         elif outcome == "conflict":
             conflicts_note.append(title)
+            glossary_conflicts += 1
 
     if conflicts_note:
         logger.info("wiki 专页撞 manual 键跳过 artifact=%s pages=%s",
@@ -433,4 +440,8 @@ async def write_derived_pages(
         "open_questions_dropped": questions_dropped,
         "glossary_pages": glossary_pages,
         "glossary_dropped": glossary_dropped,
+        "glossary_limit": glossary_limit,
+        "open_question_limit": question_limit,
+        "glossary_conflicts": glossary_conflicts,
+        "open_question_conflicts": question_conflicts,
     }

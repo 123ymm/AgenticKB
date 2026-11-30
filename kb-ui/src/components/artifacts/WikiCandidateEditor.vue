@@ -85,6 +85,8 @@ function payload(): WikiTocTree<WikiCandidateLeaf> {
   return { format_version: 2, nodes: nodes.value }
 }
 
+defineExpose({ payload, dirty })
+
 function addGroup(): void {
   nodes.value.push(newTocGroup<WikiCandidateLeaf>('新分组'))
   markDirty()

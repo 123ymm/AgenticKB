@@ -114,6 +114,16 @@ class FakeWikiDB:
         self._touch(artifact_id)
         return await self.get_schema(artifact_id, draft=True)
 
+    async def compile_schema(self, conn, art, *, user, expected_token=None, check_token=False, settings=None):
+        view = await self.get_schema(art["artifact_id"], draft=True)
+        if check_token and view["updated_at"] != expected_token:
+            raise WikiError("stale_artifact")
+        schema = view["schema"]
+        if settings is not None and any(schema.get(key) != value for key, value in settings.items()):
+            schema = {**schema, **settings}
+            await self.save_schema(art["artifact_id"], schema, expected_updated_at=view["updated_at"], updated_by=user)
+        return schema
+
     async def count_pages(self, artifact_id: str, revision: int = 0) -> int:
         return len(self.pages.get(artifact_id, {}).get(revision, {}))
 
@@ -142,9 +152,13 @@ class FakeWikiDB:
         page_type: str = "topic", frontmatter: dict | None = None,
         body_md: str = "", provenance: list | None = None,
         flags: dict | None = None, ordinal: int = 0, origin: str = "manual",
-        updated_by: str = "", expected_updated_at=None, insert_only: bool = False,
+        updated_by: str = "", expected_updated_at=None, insert_only: bool = False, compile_batch_id=None,
     ) -> dict:
         self._assert_expected(artifact_id, expected_updated_at)
+        if compile_batch_id is not None:
+            batch = await self.compile_inputs.batch_state(compile_batch_id)
+            if not batch or batch["details"]["state"] != "writing":
+                raise WikiError("invalid_compile_state")
         if insert_only and page_key in self.pages.get(artifact_id, {}).get(0, {}):
             raise WikiError("stale_artifact")
         row = {

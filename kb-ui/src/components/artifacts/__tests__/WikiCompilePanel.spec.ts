@@ -10,6 +10,8 @@ const state = vi.hoisted(() => ({
     startCompile: vi.fn(),
     compileStatus: vi.fn(),
     saveWikiCandidate: vi.fn(),
+    wikiCompileSettings: vi.fn(),
+    advanceWikiCompile: vi.fn(),
     confirmToc: vi.fn(),
     cancelCompile: vi.fn(),
   },
@@ -37,9 +39,10 @@ vi.mock('element-plus', () => ({
 
 import WikiCompilePanel from '../WikiCompilePanel.vue'
 import WikiCandidateEditor from '../WikiCandidateEditor.vue'
+import WikiCompileSettingsDialog from '../WikiCompileSettingsDialog.vue'
 import WikiCompileReport from '../WikiCompileReport.vue'
 import WikiTocEditor from '../WikiTocEditor.vue'
-import type { WikiCandidateLeaf, WikiCompileStatus, WikiSource, WikiTocSection, WikiTocTree } from '@/types/artifacts'
+import type { WikiCandidateLeaf, WikiCompileConfig, WikiCompileStatus, WikiSource, WikiTocSection, WikiTocTree } from '@/types/artifacts'
 
 const TOKEN = '2026-10-16T08:00:00+00:00'
 
@@ -125,6 +128,34 @@ afterEach(() => {
 })
 
 describe('WikiCompilePanel', () => {
+  it('聚类后显示独立生成入口，并提交当前批次和 schema 令牌', async () => {
+    const config: WikiCompileConfig = {
+      cluster: { assignment_threshold: 0.62, merge_threshold: 0.85, max_cluster_size: 100 },
+      toc_top_clusters: 150, toc_target_pages: null, writing_units_per_cluster: 12,
+      pages_per_batch: 25, special_page_limits: { glossary: 30, open_question: 20 },
+    }
+    state.api.compileStatus.mockResolvedValueOnce({ batch_id: 'cluster-1', state: 'awaiting_clusters',
+      clusters: [{ cluster_id: 'c1', label: '供电', members: 3 }] })
+    state.api.wikiCompileSettings.mockResolvedValueOnce({ config, defaults: config, limits: {},
+      directory_instruction: '', schema_token: TOKEN })
+    state.api.advanceWikiCompile.mockResolvedValueOnce({ batch_id: 'cluster-1', state: 'generating_toc' })
+    const wrapper = mountPanel()
+    await flush()
+    expect(wrapper.find('[data-test="wiki-cluster-review"]').exists()).toBe(true)
+    expect(state.api.confirmToc).not.toHaveBeenCalled()
+    await wrapper.get('[data-test="wiki-generate-toc"]').trigger('click')
+    await flush()
+    const dialog = wrapper.getComponent(WikiCompileSettingsDialog)
+    expect(dialog.props('mode')).toBe('generate-toc')
+    const edited = { ...config, toc_target_pages: 3 }
+    dialog.vm.$emit('submit', edited, '按产品分组')
+    await flush()
+    expect(state.api.advanceWikiCompile).toHaveBeenCalledWith('art-1', 'generate-toc', {
+      batch_id: 'cluster-1', toc_version: undefined, schema_token: TOKEN,
+      config: edited, directory_instruction: '按产品分组',
+    })
+    wrapper.unmount()
+  })
   it('保存候选后用新令牌确认，重新打开时读取已保存的目录', async () => {
     const candidate: WikiTocTree<WikiCandidateLeaf> = { format_version: 2, nodes: [
       { type: 'group', node_id: 'group', title: '运维', children: [

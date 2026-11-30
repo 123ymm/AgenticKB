@@ -485,9 +485,36 @@ export interface WikiCandidatePayload {
   toc: WikiTocTree<WikiCandidateLeaf>
 }
 
+export interface WikiCompileConfig {
+  cluster: { assignment_threshold: number; merge_threshold: number; max_cluster_size: number }
+  toc_top_clusters: number
+  toc_target_pages: number | null
+  writing_units_per_cluster: number
+  pages_per_batch: number
+  special_page_limits: { glossary: number; open_question: number }
+}
+
+export interface WikiCompileSettings {
+  config: WikiCompileConfig
+  defaults: WikiCompileConfig
+  limits: Record<string, [number, number]>
+  schema_token: string | null
+  directory_instruction: string
+}
+
+export type WikiCompileAction = 'generate-toc' | 'recluster' | 'regenerate-toc' | 'back-to-clusters' | 'restore-toc'
+
+export interface WikiCompileStagePayload {
+  batch_id: string
+  toc_version?: number
+  schema_token?: string | null
+  config?: WikiCompileConfig
+  directory_instruction?: string
+}
+
 /** 编译状态机全集（批次3 决策1；无批时后端 404 compile_not_found）。 */
 export type WikiCompileState =
-  | 'preparing' | 'awaiting_toc' | 'writing'
+  | 'preparing' | 'awaiting_clusters' | 'generating_toc' | 'awaiting_toc' | 'writing'
   | 'completed' | 'failed' | 'cancelled'
 
 /** 编译报告计数（prepare 与 writing 两段合并；缺项由端点补 0/省略）。 */
@@ -538,6 +565,9 @@ export interface WikiCompileStatus {
   toc_clusters?: WikiTocCluster[]
   toc_page_types?: string[]
   toc_type_labels?: Record<string, string>
+  clusters?: WikiTocCluster[]
+  compile_config_snapshot?: WikiCompileConfig
+  previous_candidate?: { batch_id: string; toc: WikiTocTree<WikiCandidateLeaf>; config?: WikiCompileConfig; stats: WikiCompileStats }
   failed_toc_pages?: { node_id: string; title: string; page_key: string }[]
   error?: string | null
 }

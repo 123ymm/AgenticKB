@@ -39,6 +39,9 @@ import type {
   WikiStatus,
   WikiCandidateLeaf,
   WikiCandidatePayload,
+  WikiCompileAction,
+  WikiCompileSettings,
+  WikiCompileStagePayload,
   WikiTocLeaf,
   WikiTocPutPayload,
   WikiTocSection,
@@ -557,10 +560,22 @@ export function useArtifactsApi() {
     /** 启动编译 → {batch_id, state:'preparing'}（在飞 409 / 无源·超限 422）。 */
     async startCompile(
       artifactId: string, expectedUpdatedAt?: string,
+      settings?: Pick<WikiCompileStagePayload, 'schema_token' | 'config'>,
     ): Promise<{ batch_id: string; state: string }> {
       const { data } = await client.post(
         `/api/artifacts/${artifactId}/wiki/compile`,
-        { expected_updated_at: expectedUpdatedAt })
+        { expected_updated_at: expectedUpdatedAt, ...settings })
+      return data
+    },
+
+    async wikiCompileSettings(artifactId: string): Promise<WikiCompileSettings> {
+      const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/compile/settings`)
+      return data
+    },
+
+    async advanceWikiCompile(artifactId: string, action: WikiCompileAction,
+      payload: WikiCompileStagePayload): Promise<{ batch_id: string; state: string; rerun_from: string }> {
+      const { data } = await client.post(`/api/artifacts/${artifactId}/wiki/compile/${action}`, payload)
       return data
     },
 
@@ -591,11 +606,11 @@ export function useArtifactsApi() {
 
     /** 取消在飞编译（awaiting_toc 即时生效；writing 批边界停止）。 */
     async cancelCompile(
-      artifactId: string, expectedUpdatedAt?: string,
+      artifactId: string, expectedUpdatedAt?: string, batchId?: string,
     ): Promise<{ state: string }> {
       const { data } = await client.post(
         `/api/artifacts/${artifactId}/wiki/compile/cancel`,
-        { expected_updated_at: expectedUpdatedAt })
+        { expected_updated_at: expectedUpdatedAt, batch_id: batchId })
       return data
     },
   }

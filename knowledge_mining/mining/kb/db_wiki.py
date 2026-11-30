@@ -355,6 +355,7 @@ class WikiDB:
         flags: dict[str, Any] | None = None, ordinal: int = 0,
         origin: str = "manual", updated_by: str = "",
         expected_updated_at: Any = None, insert_only: bool = False,
+        compile_batch_id: str | None = None,
     ) -> dict[str, Any]:
         """单事务写页（rev0=设计态工作区，revision 固定 0）：FOR UPDATE 锁 +
         expected_updated_at 全精度比对（失配 stale_artifact；None 跳过——对齐
@@ -364,6 +365,14 @@ class WikiDB:
         async with self._pool.connection() as conn:
             async with conn.transaction():
                 art = await self._lock_wiki_artifact(conn, artifact_id)
+                if compile_batch_id is not None:
+                    active = await conn.execute(
+                        """SELECT 1 FROM kb_artifact_batches WHERE artifact_id = %s AND batch_id = %s
+                           AND channel = 'wiki_compile' AND details->>'state' = 'writing' FOR UPDATE""",
+                        (artifact_id, compile_batch_id),
+                    )
+                    if await active.fetchone() is None:
+                        raise WikiError("invalid_compile_state")
                 if expected_updated_at is not None and art["updated_at"] != expected_updated_at:
                     raise WikiError("stale_artifact")
                 schema, _ = await self._effective_draft_schema(conn, art)
@@ -797,6 +806,20 @@ class WikiDB:
                 return {"schema": schema, "updated_at": saved_at, "revision": 0,
                         "editable": True, "affected_pages": affected,
                         "artifact_updated_at": (await cur.fetchone())["updated_at"]}
+
+    async def compile_schema(self, conn: Any, art: dict, *, user: str,
+                             expected_token: Any = None, check_token: bool = False,
+                             settings: dict | None = None) -> dict:
+        """Read or save planning settings while the caller holds the artifact lock."""
+        schema, token = await self._effective_draft_schema(conn, art)
+        if check_token and token != expected_token:
+            raise WikiError("stale_artifact")
+        if settings is not None and any(schema.get(key) != value for key, value in settings.items()):
+            schema = {**schema, **settings}
+            await self._checkout_draft(conn, art)
+            await self._write_schema(conn, art["artifact_id"], schema, user)
+            await self._touch_in_conn(conn, art["artifact_id"])
+        return schema
 
     async def draft_diagnostics(self, artifact_id: str, *, only_page: str | None = None) -> list[dict]:
         async with self._pool.connection() as conn:
