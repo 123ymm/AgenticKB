@@ -44,6 +44,7 @@ from knowledge_mining.mining.kb.services.artifact_service import (
     ArtifactNotFound,
     InvalidOperation,
     NoPendingChanges,
+    PublishValidationFailed,
     StaleArtifact,
     UsageNoteRequired,
     ROLE_DESIGN,
@@ -98,6 +99,8 @@ _WIKI_CODE_TO_ERROR: dict[str, type[ArtifactError]] = {
 def _translate_wiki(exc: WikiError) -> ArtifactError:
     """WikiError → ArtifactError：lifecycle 四方法被 ArtifactService 分支直调，
     其错误必须以 ArtifactError 族浮出（routes/artifacts._map_error 才能翻状态码）。"""
+    if exc.diagnostics is not None:
+        return PublishValidationFailed(exc.code, exc.diagnostics)
     mapped = _WIKI_CODE_TO_ERROR.get(exc.code)
     if mapped is not None:
         return mapped(exc.code)
@@ -586,17 +589,12 @@ class WikiService:
     async def list_links(
         self, user: dict[str, Any], artifact_id: str, *,
         page_key: str | None = None, direction: str = "out",
-        draft: bool = False,
+        draft: bool = False, revision: int | None = None,
     ) -> list[dict[str, Any]]:
         """出边/入边（63号 §2.4 反向链接）：runtime 读 current；design+draft
         读 rev0。page_key 为明文（query 参数不经网关 path 校验）。"""
-        if draft:
-            rev = await self._design_revision(user, artifact_id, None)
-            return await self._wdb.list_links(
-                artifact_id, revision=rev, page_key=page_key,
-                direction=direction)
-        rev = await self._runtime_revision(user, artifact_id)
-        if rev <= 0:
+        rev = await self.resolve_view_revision(user, artifact_id, draft=draft, revision=revision)
+        if rev <= 0 and not draft:
             return []
         return await self._wdb.list_links(
             artifact_id, revision=rev, page_key=page_key,
@@ -638,7 +636,10 @@ class WikiService:
             if row is None:
                 return {"sections": [], "flat": True,
                         "pages_total": pages_total}
-            view = toc_view(row.get("toc"))
+            try:
+                view = toc_view(row.get("toc"))
+            except ValueError:
+                view = toc_view(None)
             return {
                 **view,
                 "flat": not view["nodes"],

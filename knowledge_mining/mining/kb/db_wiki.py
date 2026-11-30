@@ -88,9 +88,10 @@ class WikiError(Exception):
     """wiki 仓储层不变量冲突（发布门禁 / 非法 page_key / 乐观锁失配）。
     service 负责翻译（对齐 artifact_service._translate 模式）。"""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, diagnostics: list[dict[str, Any]] | None = None) -> None:
         super().__init__(code)
         self.code = code
+        self.diagnostics = diagnostics
 
 
 # ------------------------------------------------------------ 纯函数（顶部）
@@ -437,6 +438,9 @@ class WikiDB:
                 )
                 hit = await cur.fetchone() is not None
                 if hit:
+                    from .db_wiki_toc import remove_draft_toc_page
+
+                    await remove_draft_toc_page(conn, artifact_id, page_key)
                     await self._touch_in_conn(conn, artifact_id)
                 return hit
 
@@ -846,15 +850,35 @@ class WikiDB:
                 raise WikiError("artifact_not_found")
             schema, token = await self._effective_draft_schema(conn, art)
             pages = await self._draft_pages(conn, artifact_id, only_page=only_page)
-            diagnostics = await self._diagnose_pages(conn, artifact_id, pages, schema, only_page=only_page)
-            if only_page is None and art["draft_open"]:
-                from .db_wiki_page_candidates import pending_count
-
-                pending = await pending_count(conn, artifact_id, art["current_revision"], token)
-                if pending:
-                    diagnostics.append({"severity": "warning", "code": "unapplied_page_candidates",
-                                        "message": f"有 {pending} 条页面更新建议尚待处理，发布将使用当前草稿正文。"})
+            if only_page is not None:
+                return await self._diagnose_pages(conn, artifact_id, pages, schema, only_page=only_page)
+            if not art["draft_open"] and art["current_revision"] > 0:
+                return []
+            _, _, _, diagnostics = await self._publish_snapshot(conn, art, pages, schema, token)
+            if not pages:
+                diagnostics.insert(0, {"code": "wiki_no_pages", "severity": "error", "message": "请先添加至少一篇页面。"})
+            if await self._compile_state(conn, artifact_id) in _SCHEMA_LOCKED_STATES | {"awaiting_clusters"}:
+                diagnostics.insert(0, {"code": "compile_in_progress", "severity": "error", "message": "请先结束本轮 Wiki 编译。"})
             return diagnostics
+
+    async def _publish_snapshot(self, conn: Any, art: dict, pages: list[dict], schema: dict, token: Any) -> tuple:
+        from .db_wiki_page_candidates import pending_count
+        from .db_wiki_toc import resolve_toc
+
+        artifact_id = art["artifact_id"]
+        manifest = [{key: page[key] for key in ("page_key", "title", "page_type", "ordinal", "origin")} for page in pages]
+        toc, warnings, directory_issues = await resolve_toc(conn, artifact_id, manifest)
+        diagnostics = await self._diagnose_pages(conn, artifact_id, pages, schema)
+        titles = {page["page_key"]: page["title"] for page in manifest}
+        for issue in diagnostics:
+            issue["page_title"] = titles.get(issue.get("page_key"))
+        diagnostics.extend(directory_issues)
+        if art["draft_open"]:
+            pending = await pending_count(conn, artifact_id, art["current_revision"], token)
+            if pending:
+                diagnostics.append({"severity": "warning", "code": "unapplied_page_candidates",
+                                    "message": f"有 {pending} 条页面更新建议尚待处理，发布将使用当前草稿正文。"})
+        return manifest, toc, warnings, diagnostics
 
     async def stage_page_candidate(self, artifact_id: str, batch_id: str, page_key: str,
                                    base_updated_at: Any, proposed: dict) -> str:
@@ -956,12 +980,8 @@ class WikiDB:
                     raise WikiError("no_pending_changes")
                 if await self._compile_state(conn, artifact_id) in _SCHEMA_LOCKED_STATES | {"awaiting_clusters"}:
                     raise WikiError("compile_in_progress")
-                cur = await conn.execute(
-                    """SELECT COUNT(*) AS n FROM kb_wiki_pages
-                       WHERE artifact_id = %s AND revision = 0""",
-                    (artifact_id,),
-                )
-                if int((await cur.fetchone())["n"]) == 0:  # type: ignore[index]
+                pages = await self._draft_pages(conn, artifact_id)
+                if not pages:
                     raise WikiError("wiki_no_pages")
                 cur = await conn.execute(
                     """SELECT GREATEST(
@@ -976,22 +996,11 @@ class WikiDB:
                     {"cur": art["current_revision"], "a": artifact_id},
                 )
                 new_rev = int((await cur.fetchone())["new_rev"])  # type: ignore[index]
-                pages = await self._draft_pages(conn, artifact_id)
-                manifest = [
-                    {key: row[key] for key in ("page_key", "title", "page_type", "ordinal", "origin")}
-                    for row in pages
-                ]
-                schema, _ = await self._effective_draft_schema(conn, art)
-                diagnostics = await self._diagnose_pages(conn, artifact_id, pages, schema)
+                schema, token = await self._effective_draft_schema(conn, art)
+                manifest, resolved_toc, toc_warnings, diagnostics = await self._publish_snapshot(conn, art, pages, schema, token)
                 blocking = wiki_diagnostic_messages(diagnostics, "error")
                 if blocking:
-                    raise WikiError("publish_validation_failed:" + "; ".join(blocking[:10]))
-                # 目录定版（66号批次1）：同事务解析草稿目录→冻结进快照。方法内
-                # 导入防循环（db_wiki_toc 依赖本模块 WikiError/_json；先例=
-                # db.py 方法内 location_repository）。
-                from .db_wiki_toc import resolve_toc
-                resolved_toc, toc_warnings = await resolve_toc(
-                    conn, artifact_id, manifest)
+                    raise WikiError("publish_validation_failed:" + "; ".join(blocking[:10]), diagnostics=diagnostics)
                 cur = await conn.execute(
                     """INSERT INTO kb_wiki_pages
                        (artifact_id, revision, page_key, title, page_type,
@@ -1040,7 +1049,9 @@ class WikiDB:
                     (new_rev, artifact_id),
                 )
         return {"revision": new_rev, "page_count": page_count,
-                "warnings": wiki_diagnostic_messages(diagnostics, "warning") + toc_warnings}
+                "warnings": wiki_diagnostic_messages(
+                    [issue for issue in diagnostics if issue["code"] != "toc_page_unplaced"], "warning",
+                ) + toc_warnings}
 
     async def rollback_to(
         self, artifact_id: str, revision: int, *, expected_updated_at: Any = None,

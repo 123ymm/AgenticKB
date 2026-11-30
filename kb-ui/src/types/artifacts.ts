@@ -299,8 +299,10 @@ export interface WikiDiagnostic {
   severity: 'error' | 'warning'
   message: string
   page_key?: string
+  page_title?: string
   block_key?: string
   field_key?: string
+  node_id?: string
   line?: number
 }
 

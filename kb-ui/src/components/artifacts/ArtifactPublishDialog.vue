@@ -4,6 +4,7 @@
     title="发布制品"
     width="680px"
     @update:model-value="$emit('update:modelValue', $event)"
+    @closed="navigateToDiagnostic"
   >
     <div v-loading="diffLoading" class="publish-diff">
       <p class="publish-diff__title">本次发布将产生的变化（draft vs 当前已发布版）：</p>
@@ -12,7 +13,10 @@
       <ul v-if="wikiIssues.length" class="publish-diff__issues" data-test="wiki-publish-diagnostics">
         <li v-for="(issue, index) in wikiIssues" :key="index" :class="{ 'is-error': issue.severity === 'error' }">
           {{ issue.severity === 'error' ? '待修复' : '提示' }} ·
-          <el-button v-if="issue.page_key" type="primary" link @click="locateWikiPage(issue.page_key)">{{ issue.page_key }}</el-button>
+          <el-button v-if="issue.page_key || issue.code === 'toc_invalid_shape'" type="primary" link
+            data-test="wiki-locate-diagnostic" @click="locateWikiIssue(issue)">
+            {{ issue.node_id || issue.code === 'toc_invalid_shape' ? '定位目录' : issue.page_title || issue.page_key }}
+          </el-button>
           {{ issue.line ? '第 ' + issue.line + ' 行 · ' : '' }}{{ issue.message }}
         </li>
       </ul>
@@ -187,7 +191,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   published: [result: PublishResult]
-  'locate-wiki-page': [pageKey: string]
+  'locate-wiki-issue': [issue: WikiDiagnostic]
   /** 元信息已被本对话框推进（乐观锁令牌变化，父级应 reload）。 */
   changed: []
 }>()
@@ -197,6 +201,7 @@ const api = useArtifactsApi()
 const diffResult = ref<DiffResult | WikiDiffResult | null>(null)
 const diffLoading = ref(false)
 const wikiIssues = ref<WikiDiagnostic[]>([])
+let nextDiagnostic: WikiDiagnostic | undefined
 const checkingWiki = ref(false)
 const wikiCheckError = ref('')
 let wikiCheck = 0
@@ -218,7 +223,7 @@ const noPendingChanges = computed(() =>
 /** usage_note 非空才允许发布（后端同门禁 422 兜底）；干净态禁发（409 兜底）。 */
 const canPublish = computed(() =>
   usageNote.value.trim().length > 0 && !noPendingChanges.value &&
-  !checkingWiki.value && !wikiIssues.value.some(issue => issue.severity === 'error'))
+  !publishing.value && !checkingWiki.value && !wikiIssues.value.some(issue => issue.severity === 'error'))
 
 watch(() => props.modelValue, (open) => {
   if (!open) return
@@ -247,9 +252,15 @@ async function loadWikiDiagnostics() {
   }
 }
 
-function locateWikiPage(pageKey: string) {
+function locateWikiIssue(issue: WikiDiagnostic) {
+  nextDiagnostic = issue
   emit('update:modelValue', false)
-  emit('locate-wiki-page', pageKey)
+}
+
+function navigateToDiagnostic() {
+  const issue = nextDiagnostic
+  nextDiagnostic = undefined
+  if (issue) emit('locate-wiki-issue', issue)
 }
 
 async function loadDiff(): Promise<void> {
@@ -332,7 +343,16 @@ async function confirmPublish(): Promise<void> {
     emit('published', result)
     emit('update:modelValue', false)
   } catch (error) {
-    if (isStale(error)) {
+    const detail = (error as { response?: { data?: { detail?: { code?: string; diagnostics?: WikiDiagnostic[] } } } })
+      ?.response?.data?.detail
+    if (props.kind === 'wiki' && detail?.code === 'publish_validation_failed') {
+      if (Array.isArray(detail.diagnostics)) wikiIssues.value = detail.diagnostics
+      else await loadWikiDiagnostics()
+      ElMessage.error('Wiki 发布校验未通过，请修复下列问题后重试')
+    } else if (props.kind === 'wiki' && detail?.code === 'compile_in_progress') {
+      await loadWikiDiagnostics()
+      ElMessage.error('请先结束本轮 Wiki 编译')
+    } else if (isStale(error)) {
       ElMessage.error('制品已被他人修改（409 stale_artifact），请刷新页面后重试')
     } else {
       ElMessage.error(`发布失败：${await apiErrorDetail(error)}`)

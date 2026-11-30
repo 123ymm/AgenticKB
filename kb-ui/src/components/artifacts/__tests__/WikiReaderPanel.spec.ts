@@ -105,9 +105,9 @@ const inLinks: WikiLink[] = [
   { from_page: 'home', to_page: 'glossary-mop', anchor_text: '术语', status: 'valid' },
 ]
 
-function mountReader(canWrite = false): VueWrapper {
+function mountReader(canWrite = false, revision?: number): VueWrapper {
   return shallowMount(WikiReaderPanel, {
-    props: { artifactId: 'art-1', canWrite },
+    props: { artifactId: 'art-1', canWrite, revision },
     global: {
       // el-dialog 桩渲染默认+footer 插槽（Q01 溯源弹层内容可达）
       stubs: {
@@ -154,6 +154,30 @@ beforeEach(() => {
 })
 
 describe('WikiReaderPanel', () => {
+  it('loads a historical directory, page, links and schema from the same version', async () => {
+    const wrapper = mountReader(false, 3)
+    await flushPromises()
+    const view = { revision: 3 }
+    expect(state.api.listWikiPages).toHaveBeenCalledWith('art-1', view)
+    expect(state.api.listWikiLinks).toHaveBeenCalledWith('art-1', view)
+    expect(state.api.getWikiToc).toHaveBeenCalledWith('art-1', view)
+    expect(state.api.getWikiSchema).toHaveBeenCalledWith('art-1', view)
+    expect(state.api.getWikiPage).toHaveBeenCalledWith('art-1', 'glossary-mop', view)
+    expect(wrapper.find('[data-test="wiki-new-page"]').exists()).toBe(false)
+  })
+
+  it('focuses the Markdown line reported by the publish preflight', async () => {
+    const wrapper = shallowMount(WikiBodyEditor, {
+      props: { artifactId: 'art-1', modelValue: '# 标题\n\n第二段含 [[断链]]\n', pageType: 'topic', targets: [], defined: true },
+      attachTo: document.body,
+    })
+    await wrapper.vm.focusDiagnostic({ code: 'wiki_link_not_found', severity: 'error', line: 3, message: '链接失效' })
+    const input = wrapper.get<HTMLTextAreaElement>('textarea').element
+    expect(document.activeElement).toBe(input)
+    expect(input.value.slice(input.selectionStart, input.selectionEnd)).toBe('第二段含 [[断链]]')
+    wrapper.unmount()
+  })
+
   it('loads custom types from the page revision and sends the chosen key when creating a page', async () => {
     state.api.getWikiSchema.mockResolvedValue({
       revision: 3, schema: {

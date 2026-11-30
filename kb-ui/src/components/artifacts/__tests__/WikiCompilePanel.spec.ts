@@ -512,7 +512,7 @@ describe('WikiCompilePanel', () => {
     const report = wrapper.findComponent(WikiCompileReport)
     expect(report.exists()).toBe(true)
     expect(report.props('status')).toMatchObject({ state: 'completed' })
-    expect(wrapper.text()).toContain('上一轮编译已完成')
+    expect(wrapper.get('[data-test="wiki-compile-flow-detail"]').text()).toBe('编译完成')
     // 终态仍可重编译
     expect(wrapper.find('[data-test="wiki-compile-start"]').attributes('disabled')).toBeUndefined()
   })
@@ -527,7 +527,7 @@ describe('WikiCompilePanel', () => {
 
     expect(wrapper.findComponent(WikiCompileReport).props('status'))
       .toMatchObject({ state: 'failed' })
-    expect(wrapper.text()).toContain('上一轮编译失败')
+    expect(wrapper.get('[data-test="wiki-compile-flow-detail"]').text()).toContain('编译失败')
   })
 
   it('canWrite=false：不拉编译状态（design-only）、无任何写入口', async () => {
@@ -570,7 +570,7 @@ describe('WikiCompilePanel', () => {
 
     await wrapper.setProps({ artifactId: 'art-2' })
     await flush()
-    expect(wrapper.text()).toContain('上一轮编译已完成')
+    expect(wrapper.get('[data-test="wiki-compile-flow-detail"]').text()).toBe('编译完成')
 
     // A 的迟到响应（awaiting_toc 带 toc）不得把 B 页面拉回目录确认态
     resolveA({
@@ -579,7 +579,7 @@ describe('WikiCompilePanel', () => {
     } as WikiCompileStatus)
     await flush()
     expect(wrapper.findComponent(WikiTocEditor).exists()).toBe(false)
-    expect(wrapper.text()).toContain('上一轮编译已完成')
+    expect(wrapper.get('[data-test="wiki-compile-flow-detail"]').text()).toBe('编译完成')
   })
 
   it('compile_not_found → idle 映射：无错误提示、空转 interval 已拆（I-2/Minor#4）', async () => {
@@ -589,7 +589,7 @@ describe('WikiCompilePanel', () => {
     await flush()
 
     expect(wrapper.find('[data-test="wiki-compile-start"]').exists()).toBe(true)
-    expect(wrapper.text()).toContain('编译将取材绑定来源')
+    expect(wrapper.get('[data-test="wiki-directory-stage"]').text()).toContain('聚类完成后')
     expect(state.ui.error).not.toHaveBeenCalled()   // 404 不是错误
     await vi.advanceTimersByTimeAsync(10000)
     expect(state.api.compileStatus).toHaveBeenCalledTimes(1)   // mount 首拉后无新请求

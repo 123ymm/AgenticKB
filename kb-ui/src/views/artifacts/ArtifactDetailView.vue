@@ -43,15 +43,15 @@
       </div>
       <div v-if="artifact && canWrite" class="artifact-detail__actions">
         <el-tooltip
-          content="无待发布变更（编辑数据或改列后自动检出草稿）"
-          :disabled="hasPendingChanges"
+          :content="wikiCompileActive ? '请先结束本轮 Wiki 编译' : '无待发布变更'"
+          :disabled="hasPendingChanges && !wikiCompileActive"
           placement="bottom"
         >
           <span>
             <el-button
               type="primary"
               data-test="open-publish"
-              :disabled="!hasPendingChanges"
+              :disabled="!hasPendingChanges || wikiCompileActive"
               @click="publishVisible = true"
             >发布</el-button>
           </span>
@@ -124,15 +124,17 @@
               <WikiSchemaPanel v-if="canWrite" :artifact-id="artifactId" :artifact-updated-at="artifact.updated_at"
                 :compile-state="wikiCompileState" @changed="reloadAll" />
             </template>
+            <template #result>
+              <WikiReaderPanel
+                ref="wikiDraftReader"
+                :key="artifactId"
+                :artifact-id="artifactId"
+                :can-write="canWrite"
+                :expected-updated-at="artifact.updated_at"
+                @changed="reload"
+              />
+            </template>
           </WikiCompilePanel>
-          <WikiReaderPanel
-            ref="wikiDraftReader"
-            :key="`design-${artifactId}-${artifact.updated_at}`"
-            :artifact-id="artifactId"
-            :can-write="canWrite"
-            :expected-updated-at="artifact.updated_at"
-            @changed="reloadAll"
-          />
         </template>
         <template v-else-if="canWrite">
           <ArtifactImportWizard
@@ -256,6 +258,7 @@
       <el-tab-pane name="versions" lazy>
         <template #label><el-icon class="artifact-detail__tab-icon"><Timer /></el-icon>版本</template>
         <ArtifactVersionsPanel
+          :key="artifactId"
           ref="versionsPanel"
           :artifact-id="artifactId"
           :can-write="canWrite"
@@ -313,7 +316,7 @@
       :kind="artifact?.kind"
       @published="reloadAll"
       @changed="reload"
-      @locate-wiki-page="locateWikiPage"
+      @locate-wiki-issue="locateWikiIssue"
     />
   </div>
 </template>
@@ -343,6 +346,7 @@ import type {
   ArtifactDetail,
   ArtifactKind,
   ArtifactRow,
+  WikiDiagnostic,
   WikiStatus,
   WikiUnitsStatus,
 } from '@/types/artifacts'
@@ -362,11 +366,10 @@ const loadError = ref('')
 const activeTab = ref<'design' | 'runtime' | 'members' | 'versions'>('design')
 const wikiDraftReader = ref<InstanceType<typeof WikiReaderPanel> | null>(null)
 
-async function locateWikiPage(pageKey: string) {
+async function locateWikiIssue(issue: WikiDiagnostic) {
   activeTab.value = 'design'
   await nextTick()
-  await wikiDraftReader.value?.selectPage(pageKey)
-  wikiDraftReader.value?.$el.scrollIntoView?.({ block: 'start' })
+  await wikiDraftReader.value?.locateDiagnostic?.(issue)
 }
 
 // 运行态只读行（非 draft，服务端分页）+ 运行态列（发布定格快照，懒加载）
@@ -394,6 +397,8 @@ const publishVisible = ref(false)
 
 const wikiStatus = ref<WikiStatus | null>(null)
 const wikiCompileState = ref('')
+const wikiCompileActive = computed(() => artifact.value?.kind === 'wiki' &&
+  ['preparing', 'awaiting_clusters', 'generating_toc', 'awaiting_toc', 'writing'].includes(wikiCompileState.value))
 const wikiRepairing = ref(false)
 
 const EMPTY_UNITS: WikiUnitsStatus = { total: 0, done: 0, failed: 0, pending: 0 }
@@ -514,6 +519,7 @@ const loadingFirstTabDone = ref(false)
  */
 async function reloadAll() {
   await reload()
+  if (artifact.value?.kind === 'wiki') await wikiDraftReader.value?.reload?.()
   if (runtimeLoaded.value) {
     await Promise.all([loadRuntimeSchema(), loadRuntimeRows()])
   }

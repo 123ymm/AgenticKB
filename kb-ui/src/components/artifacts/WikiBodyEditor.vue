@@ -1,5 +1,5 @@
 <template>
-  <div class="wiki-body-editor">
+  <div ref="editorRoot" class="wiki-body-editor">
     <div class="wiki-body-editor__bar">
       <el-button size="small" :type="mode === 'source' ? 'primary' : 'default'" @click="mode = 'source'">Markdown 源码</el-button>
       <el-button size="small" :type="mode === 'blocks' ? 'primary' : 'default'" :disabled="!defined || loading"
@@ -22,7 +22,8 @@
     <template v-if="mode === 'blocks' && layout">
       <p v-if="!layout.valid_structure" class="wiki-body-editor__note">请先在源码中修复已有标记，再按块填写。</p>
       <p v-else-if="!layout.blocks.length" class="wiki-body-editor__note">当前页型可以直接使用 Markdown 正文。</p>
-      <section v-for="block in layout.valid_structure ? layout.blocks : []" :key="block.key" class="wiki-body-editor__block">
+      <section v-for="block in layout.valid_structure ? layout.blocks : []" :key="block.key"
+        class="wiki-body-editor__block" :data-wiki-block="block.key">
         <div class="wiki-body-editor__bar">
           <strong>{{ block.path.join(' / ') }}</strong>
           <el-tag size="small" effect="plain">{{ block.required ? '必填' : '可选' }}</el-tag>
@@ -96,10 +97,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { useArtifactsApi } from '@/api/artifacts'
 import { apiErrorDetail } from '@/api/proxyClient'
-import type { WikiBlockAssignment, WikiBlockDefinition, WikiBodyLayout, WikiPageMeta } from '@/types/artifacts'
+import type { WikiBlockAssignment, WikiBlockDefinition, WikiBodyLayout, WikiDiagnostic, WikiPageMeta } from '@/types/artifacts'
 
 type Block = WikiBodyLayout['blocks'][number]
 type EditorMode = 'source' | 'blocks' | 'match'
@@ -121,6 +122,7 @@ const error = ref('')
 const choices = ref<string[]>([])
 const manualKey = ref('')
 const sourceInput = ref<HTMLTextAreaElement | null>(null)
+const editorRoot = ref<HTMLElement | null>(null)
 const edits = new Map<string, string>()
 const ranges = ref<Record<string, { start: number; end: number; original: string }>>({})
 let requestId = 0
@@ -179,6 +181,36 @@ async function open(next: EditorMode) {
   mode.value = next
   if (!layout.value || !matchingSource.value) await readLayout()
 }
+
+async function focusDiagnostic(issue: WikiDiagnostic): Promise<void> {
+  if (!issue.line && issue.block_key && props.defined) {
+    await open('blocks')
+    await nextTick()
+    const block = [...(editorRoot.value?.querySelectorAll<HTMLElement>('[data-wiki-block]') ?? [])]
+      .find(item => item.dataset.wikiBlock === issue.block_key)
+    if (block) {
+      block.scrollIntoView?.({ block: 'center' })
+      block.querySelector<HTMLElement>('textarea, button')?.focus({ preventScroll: true })
+      return
+    }
+  }
+  mode.value = 'source'
+  await nextTick()
+  const source = sourceInput.value
+  if (!source) return
+  source.scrollIntoView?.({ block: 'center' })
+  source.focus({ preventScroll: true })
+  if (issue.line) {
+    const sourceLines = lines(source.value)
+    const start = sourceLines.slice(0, issue.line - 1).join('').length
+    const end = start + (sourceLines[issue.line - 1]?.replace(/[\r\n]+$/, '').length ?? 0)
+    source.setSelectionRange(start, end)
+    source.scrollTop = Math.max(0, (issue.line - Math.floor(props.rows / 2)) *
+      (Number.parseFloat(getComputedStyle(source).lineHeight) || 20))
+  }
+}
+
+defineExpose({ focusDiagnostic })
 
 function rangeText(block: Block, index: number): string {
   const [start, end] = block.ranges[index]

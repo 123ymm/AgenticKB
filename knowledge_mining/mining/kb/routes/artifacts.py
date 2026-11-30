@@ -51,6 +51,7 @@ from knowledge_mining.mining.kb.services.artifact_service import (
     InvalidOperation,
     NoPendingChanges,
     PrimaryKeyConflict,
+    PublishValidationFailed,
     StaleArtifact,
     UsageNoteRequired,
 )
@@ -208,6 +209,7 @@ def _map_error(exc: ArtifactError) -> HTTPException:
             return HTTPException(409, {
                 "code": "publish_validation_failed",
                 "message": "Wiki 发布校验未通过：" + detail,
+                **({"diagnostics": exc.diagnostics} if isinstance(exc, PublishValidationFailed) else {}),
             })
         if str(exc) == "wiki_no_pages":
             # 63号批次2 wiki 发布门禁（rev0 零页）：状态冲突族，与

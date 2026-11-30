@@ -1,13 +1,13 @@
 <template>
   <section class="wiki-schema" data-test="wiki-schema-panel" v-loading="loading">
     <div class="wiki-schema__header">
-      <h2>定义页型</h2>
+      <h2>{{ revision === undefined ? '定义页型' : `r${revision} 页型定义` }}</h2>
       <div class="wiki-schema__actions">
-        <el-tag v-if="view && !view.editable" type="warning" effect="plain" size="small">
+        <el-tag v-if="revision === undefined && view && !view.editable" type="warning" effect="plain" size="small">
           本轮页型定义已锁定
         </el-tag>
         <el-button v-if="error" size="small" @click="load">刷新</el-button>
-        <el-button type="primary" size="small" :disabled="!view?.editable || busy" data-test="wiki-type-add" @click="edit()">
+        <el-button v-if="revision === undefined" type="primary" size="small" :disabled="!view?.editable || busy" data-test="wiki-type-add" @click="edit()">
           新增页型
         </el-button>
       </div>
@@ -29,7 +29,7 @@
           <el-button link type="primary" :disabled="busy" @click="edit(row)">
             {{ !view.editable ? '查看' : '编辑' }}
           </el-button>
-          <el-button v-if="!BUILTIN.has(row.key)" link type="danger" :disabled="!view.editable || busy" @click="remove(row)">
+          <el-button v-if="revision === undefined && !BUILTIN.has(row.key)" link type="danger" :disabled="!view.editable || busy" @click="remove(row)">
             删除
           </el-button>
         </template>
@@ -68,7 +68,7 @@ import { apiErrorDetail } from '@/api/proxyClient'
 import WikiSchemaStructureEditor from './WikiSchemaStructureEditor.vue'
 import type { WikiPageTypeDefinition, WikiSchemaEnvelope } from '@/types/artifacts'
 
-const props = defineProps<{ artifactId: string; artifactUpdatedAt: string; compileState: string }>()
+const props = defineProps<{ artifactId: string; artifactUpdatedAt?: string; compileState?: string; revision?: number }>()
 const emit = defineEmits<{ changed: [] }>()
 const api = useArtifactsApi()
 const BUILTIN = new Set(['topic', 'glossary', 'open_question', 'contradiction'])
@@ -92,7 +92,8 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const response = await api.getWikiSchema(props.artifactId, { draft: true })
+    const response = await api.getWikiSchema(props.artifactId,
+      props.revision === undefined ? { draft: true } : { revision: props.revision })
     if (current === request) view.value = response
   } catch (cause) {
     const message = await apiErrorDetail(cause)
@@ -111,7 +112,7 @@ watch(() => props.artifactId, () => {
   impact.value = ''
   dialog.value = false
 })
-watch(() => [props.artifactId, props.artifactUpdatedAt, props.compileState], load, { immediate: true })
+watch(() => [props.artifactId, props.artifactUpdatedAt, props.compileState, props.revision], load, { immediate: true })
 
 function edit(row?: WikiPageTypeDefinition) {
   baseline.value = view.value

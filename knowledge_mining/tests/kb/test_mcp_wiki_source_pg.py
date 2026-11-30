@@ -20,6 +20,8 @@ from knowledge_mining.mining.kb.db_artifacts import ArtifactDB
 from knowledge_mining.mining.kb.db_wiki import WikiDB
 from knowledge_mining.mining.kb.routes.mcp_tools import router as mcp_router
 from knowledge_mining.mining.kb.routes.wiki import router as wiki_router
+from knowledge_mining.mining.kb.wiki_markdown import annotate_legacy_wiki_body
+from knowledge_mining.mining.kb.wiki_schema import legacy_wiki_schema
 from knowledge_mining.tests.conftest import kb_headers
 from knowledge_mining.tests.kb.test_wiki_db import _seed_kb, _add_doc, _seed_build, _page, _upsert
 
@@ -44,7 +46,11 @@ async def source_env(async_pool):
     await adb.update_artifact_meta(aid, usage_note="核对来源")
     await wdb.ensure_draft(aid)
     provenance = [{"kb_id": kb_id, "snapshot_id": snap, "unit_ids": [rid]}]
-    await _upsert(wdb, aid, _page("首页", "首页", f"[[src:{rid}]]", provenance=provenance))
+    body = annotate_legacy_wiki_body(
+        f"# 首页\n\n> 测试来源切片。\n\n## 核心事实\n\n- 事实 [[src:{rid}]]",
+        legacy_wiki_schema()["page_types"][0],
+    )
+    await _upsert(wdb, aid, _page("首页", "首页", body, provenance=provenance))
     await wdb.publish(aid, expected_updated_at=(await adb.get_artifact(aid))["updated_at"],
                       change_summary="v1", published_by=owner)
     key_id = uuid.uuid4().hex

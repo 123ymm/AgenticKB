@@ -405,7 +405,7 @@ export function useArtifactsApi() {
      * 信封含 revision（D03.1 混版判定，口径同 listWikiPages）。 */
     async listWikiLinks(
       artifactId: string,
-      params?: { page_key?: string; direction?: 'out' | 'in'; draft?: boolean },
+      params?: { page_key?: string; direction?: 'out' | 'in'; draft?: boolean; revision?: number },
     ): Promise<WikiLinksEnvelope> {
       const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/links`, { params })
       return data

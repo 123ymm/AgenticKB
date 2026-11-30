@@ -1302,9 +1302,7 @@ async def test_draft_toc_roundtrip(async_pool) -> None:
 
 
 async def test_publish_freezes_toc(async_pool) -> None:
-    """发布冻结：预置 toc 行（含 1 个已删页键 + 漏 1 个现存页）→ publish →
-    快照 toc 无死键、漏页落尾部「其他」节、返回 warnings 带 dropped/
-    appended 两组键；toc 草稿行发布后保留（设计态持续存在，下次编辑起点）。"""
+    """悬空目录节点阻断发布；移除后漏页仍能随快照发布。"""
     adb, wdb, aid = await _make_wiki(async_pool)
     await wdb.ensure_draft(aid)
     await _upsert(wdb, aid, _page("页A", "页A", "a", ordinal=0))
@@ -1317,18 +1315,32 @@ async def test_publish_freezes_toc(async_pool) -> None:
         ]}, updated_by="editor-1")
 
     art = await adb.get_artifact(aid)
+    diagnostics = await wdb.draft_diagnostics(aid)
+    dangling = next(issue for issue in diagnostics if issue["code"] == "toc_page_not_found")
+    assert dangling["severity"] == "error" and dangling["page_key"] == "死页X" and dangling["node_id"]
+    assert any(issue["code"] == "toc_page_unplaced" and issue["page_key"] == "页C" for issue in diagnostics)
+    with pytest.raises(WikiError, match="publish_validation_failed") as blocked:
+        await wdb.publish(aid, expected_updated_at=art["updated_at"])
+    assert dangling in blocked.value.diagnostics
+    assert await adb.get_revision(aid, 1) is None
+    assert await wdb.count_pages(aid, 0) == 3
+    async with async_pool.connection() as conn:
+        await upsert_draft_toc(conn, aid, {"sections": [
+            {"section_title": "节1", "page_keys": ["页A"]},
+            {"section_title": "节2", "page_keys": ["页B"]},
+        ]}, updated_by="editor-1")
+
     result = await wdb.publish(
         aid, expected_updated_at=art["updated_at"],
         change_summary="含目录", published_by="editor-1",
     )
     assert result["revision"] == 1
     warnings = result["warnings"]
-    assert any(w.startswith("toc_dropped_page_keys:死页X") for w in warnings)
     assert any(w.startswith("toc_appended_page_keys:页C") for w in warnings)
 
     schema = (await adb.get_revision(aid, 1))["schema_json"]
     assert toc_view(schema["toc"])["sections"] == [
-        {"section_title": "节1", "page_keys": ["页A"]},  # 死键已剔
+        {"section_title": "节1", "page_keys": ["页A"]},
         {"section_title": "节2", "page_keys": ["页B"]},
         {"section_title": "其他", "page_keys": ["页C"]},  # 漏页尾部追加
     ]

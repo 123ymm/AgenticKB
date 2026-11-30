@@ -357,14 +357,52 @@ def resolve_toc_payload(
 
 async def resolve_toc(
     conn: Any, artifact_id: str, page_manifest: list[dict[str, Any]],
-) -> tuple[dict[str, Any], list[str]]:
-    """发布目录解析（publish 同事务调用）→ (toc, warnings)。
-
-    有 toc 行：死键剔除（warnings 记 toc_dropped_page_keys:键1,键2）+
-    未收录现存页追加尾部「其他」节（warnings 记 toc_appended_page_keys）；
-    空节保留（用户显式组织的节结构不因页删除静默消失）。无 toc 行：按
-    ordinal 派生（见 _derive_toc_from_manifest），无警示。两种路径都保证
-    返回完整 page_key 级目录（所有现存页都出现在某节中）。"""
+) -> tuple[dict[str, Any], list[str], list[dict[str, Any]]]:
+    """Use the same directory and diagnostics for preview and authoritative publication."""
     row = await get_draft_toc(conn, artifact_id)
-    toc, warnings = resolve_toc_payload(None if row is None else row["toc"], page_manifest)
-    return (toc if "nodes" in toc else legacy_tree(toc["sections"])), warnings
+    raw = None if row is None else row["toc"]
+    toc, warnings = resolve_toc_payload(raw, page_manifest)
+    resolved = toc if "nodes" in toc else legacy_tree(toc["sections"])
+    issues: list[dict[str, Any]] = []
+    if row is None:
+        return resolved, warnings, issues
+
+    manifest = {page["page_key"]: page for page in page_manifest}
+    try:
+        nodes = toc_view(raw)["nodes"]
+    except ValueError:
+        # Older malformed section payloads keep their compatibility recovery.
+        if isinstance(raw, dict) and ("nodes" in raw or "format_version" in raw):
+            issues.append({"code": "toc_invalid_shape", "severity": "error",
+                           "message": "草稿目录格式不合法，请核对后重新保存目录。"})
+        nodes = []
+    directory_pages = {leaf["page_key"]: leaf for leaf in walk_pages(nodes)}
+    for key, leaf in directory_pages.items():
+        if key not in manifest:
+            issues.append({"code": "toc_page_not_found", "severity": "error", "page_key": key,
+                           "node_id": leaf["node_id"], "message": f"目录引用了已不存在的页面「{key}」，请移除该节点。"})
+    destination = "待归类" if "nodes" in toc else _TAIL_SECTION_TITLE
+    for key, page in manifest.items():
+        if key not in directory_pages:
+            issues.append({"code": "toc_page_unplaced", "severity": "warning", "page_key": key,
+                           "page_title": page["title"], "message": f"页面尚未加入目录，发布时将归入「{destination}」。"})
+    return resolved, warnings, issues
+
+
+async def remove_draft_toc_page(conn: Any, artifact_id: str, page_key: str) -> None:
+    """Remove the leaf belonging to a page explicitly deleted in the same transaction."""
+    row = await get_draft_toc(conn, artifact_id)
+    if row is None:
+        return
+    try:
+        nodes = toc_view(row["toc"])["nodes"]
+    except ValueError:
+        return
+    if not any(leaf["page_key"] == page_key for leaf in walk_pages(nodes)):
+        return
+
+    def remove(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{**node, "children": remove(node["children"])} if node["type"] == "group" else node
+                for node in nodes if node["type"] == "group" or node["page_key"] != page_key]
+
+    await upsert_draft_toc(conn, artifact_id, tree(remove(nodes)), updated_by=row["updated_by"])

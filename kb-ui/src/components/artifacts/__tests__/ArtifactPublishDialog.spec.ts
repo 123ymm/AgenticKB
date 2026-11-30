@@ -7,6 +7,7 @@ const state = vi.hoisted(() => ({
     diff: vi.fn(),
     publish: vi.fn(),
     updateMeta: vi.fn(),
+    getWikiDiagnostics: vi.fn(),
   },
   ui: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
 }))
@@ -58,6 +59,7 @@ function mountDialog(
     global: {
       // 折叠面板渲染 title 插槽——三段计数文本断言需要
       stubs: {
+        ElDialog: { name: 'ElDialog', template: '<div><slot /><slot name="footer" /></div>' },
         ElCollapse: { template: '<div><slot /></div>' },
         ElCollapseItem: {
           template: '<div class="collapse-item"><slot name="title" /><slot /></div>',
@@ -132,12 +134,46 @@ beforeEach(() => {
   state.api.diff.mockReset().mockResolvedValue(diffResult)
   state.api.publish.mockReset().mockResolvedValue(publishResult)
   state.api.updateMeta.mockReset()
+  state.api.getWikiDiagnostics.mockReset().mockResolvedValue([])
   state.ui.success.mockReset()
   state.ui.error.mockReset()
   state.ui.warning.mockReset()
 })
 
 describe('ArtifactPublishDialog', () => {
+  it('passes the page, nested block and line from a blocking issue to the editor', async () => {
+    const issue = { code: 'block_wrong_parent', severity: 'error', page_key: 'power',
+      page_title: '电源配置', block_key: 'steps', line: 9, message: '正文块归属错误' }
+    state.api.getWikiDiagnostics.mockResolvedValueOnce([issue])
+    const wrapper = mountDialog('用于设备运维', { kind: 'wiki', draftOpen: true })
+    await flushPromises()
+    expect((wrapper.vm as unknown as DialogVm).canPublish).toBe(false)
+    const locate = wrapper.get('[data-test="wiki-locate-diagnostic"]')
+    expect(locate.text()).toBe('电源配置')
+    await locate.trigger('click')
+    expect(wrapper.emitted('update:modelValue')).toEqual([[false]])
+    expect(wrapper.emitted('locate-wiki-issue')).toBeUndefined()
+    wrapper.getComponent({ name: 'ElDialog' }).vm.$emit('closed')
+    expect(wrapper.emitted('locate-wiki-issue')).toEqual([[issue]])
+  })
+
+  it('permits publishing with warnings and renders structured issues returned by the transaction', async () => {
+    state.api.getWikiDiagnostics.mockResolvedValueOnce([{ code: 'block_order', severity: 'warning',
+      page_key: 'power', message: '同级正文块顺序不同' }])
+    const issue = { code: 'field_required', severity: 'error', page_key: 'power',
+      field_key: 'priority', message: '请填写紧急程度' }
+    state.api.publish.mockRejectedValueOnce({ response: { status: 409,
+      data: { detail: { code: 'publish_validation_failed', diagnostics: [issue] } } } })
+    const wrapper = mountDialog('用于设备运维', { kind: 'wiki', draftOpen: true })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as DialogVm
+    expect(vm.canPublish).toBe(true)
+    await vm.confirmPublish()
+    expect(vm.canPublish).toBe(false)
+    expect(wrapper.get('[data-test="wiki-publish-diagnostics"]').text()).toContain('请填写紧急程度')
+    expect(wrapper.emitted('published')).toBeUndefined()
+  })
+
   it('loads and renders the three diff sections on open', async () => {
     const wrapper = mountDialog('查责任域')
     await flushPromises()

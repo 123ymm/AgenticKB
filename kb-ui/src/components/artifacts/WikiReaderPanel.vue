@@ -13,14 +13,14 @@
     <template v-else>
       <!-- 未选页时收成两轨（右栏 v-if 不渲染——固定三轨会留 282px 空白洞） -->
       <div class="wiki-reader__shell" :class="{ 'is-two-col': !page }">
-      <aside class="wiki-reader__toc">
+      <aside ref="directoryRail" class="wiki-reader__toc">
         <div class="wiki-reader__rail-head">
           <span class="wiki-reader__rail-label">页面目录</span>
           <span class="wiki-reader__rail-count">{{ sortedPages.length }} 页</span>
         </div>
 
         <!-- 检索区（批次4）：回车/图标触发，结果渲染在侧栏 -->
-        <div class="wiki-reader__search">
+        <div v-if="revision === undefined" class="wiki-reader__search">
           <el-input
             v-model="searchQuery"
             size="small"
@@ -68,6 +68,12 @@
         </div>
 
         <div class="wiki-reader__toc-body">
+          <div v-if="editable && missingTocNodes.length" class="wiki-reader__toc-issues">
+            <button v-for="leaf in missingTocNodes" :key="leaf.node_id" type="button"
+              :data-missing-node="leaf.node_id" :disabled="tocSaving" @click="removeMissingNode(leaf.node_id)">
+              移除缺失页面「{{ leaf.page_key }}」
+            </button>
+          </div>
           <!-- @vue-generic {WikiTocLeaf} -->
           <WikiDirectoryTree :nodes="tocNodes" :editable="editable && !tocSaving" @change="markTocDirty">
             <template #page="{ page: leaf }">
@@ -80,7 +86,8 @@
                   {{ pageByKey.get(leaf.page_key)?.origin === 'manual' ? ' · 人工修订' : '' }}
                 </span>
               </button>
-              <button v-if="editable && !unassignedGroup?.children.some(item => item.node_id === leaf.node_id)"
+              <span v-else class="wiki-reader__toc-sub">已不存在 · {{ leaf.page_key }}</span>
+              <button v-if="editable && pageByKey.has(leaf.page_key) && !unassignedGroup?.children.some(item => item.node_id === leaf.node_id)"
                 type="button" class="wiki-reader__toc-del" aria-label="移到待归类" title="移到待归类"
                 :disabled="tocSaving" @click="moveToUnassigned(leaf)">↪</button>
               <button v-if="editable && pageByKey.get(leaf.page_key)" type="button"
@@ -163,7 +170,7 @@
                 @click="saveBody"
               >保存正文</el-button>
             </div>
-            <WikiBodyEditor v-model="editBody" :artifact-id="artifactId" :page-type="page.page_type"
+            <WikiBodyEditor ref="bodyEditor" v-model="editBody" :artifact-id="artifactId" :page-type="page.page_type"
               :defined="!!definitionFor(page.page_type)" :targets="sortedPages" :rows="16" class="wiki-reader__editor" />
           </template>
           <!-- 阅读模式（默认）：正文即排版（无内框），点击委托切页/复制切片 ID -->
@@ -233,12 +240,13 @@
     </template>
 
     <!-- 页面属性（结构化字段归口：标题/页型/序号/别名/标签/frontmatter JSON） -->
-    <el-dialog v-model="propsVisible" :title="propsIsNew ? '新建页面' : '页面属性'" :width="propsIsNew ? 'min(850px, 94vw)' : '620px'">
-      <el-form label-width="130px">
+    <el-dialog v-model="propsVisible" :title="propsIsNew ? '新建页面' : '页面属性'"
+      :width="propsIsNew ? 'min(850px, 94vw)' : '620px'" @opened="focusPropertyIssue">
+      <el-form ref="propertyFields" label-width="130px">
         <el-form-item label="标题">
           <el-input v-model="propsForm.title" data-test="wiki-title" />
         </el-form-item>
-        <el-form-item label="页面类型">
+        <el-form-item label="页面类型" data-wiki-field="page_type">
           <el-select v-model="propsForm.pageType" data-test="wiki-page-type">
             <el-option v-for="t in pageTypeOptions" :key="t.value" :value="t.value" :label="t.label" />
           </el-select>
@@ -249,10 +257,10 @@
         <el-form-item label="序号 ordinal">
           <el-input-number v-model="propsForm.ordinal" :min="0" data-test="wiki-ordinal" />
         </el-form-item>
-        <el-form-item label="别名（逗号分隔）">
+        <el-form-item label="别名（逗号分隔）" data-wiki-field="aliases">
           <el-input v-model="propsForm.aliases" data-test="wiki-aliases" />
         </el-form-item>
-        <el-form-item label="标签（逗号分隔）">
+        <el-form-item label="标签（逗号分隔）" data-wiki-field="tags">
           <el-input v-model="propsForm.tags" data-test="wiki-tags" />
         </el-form-item>
         <el-alert
@@ -261,7 +269,8 @@
           :closable="false"
           :title="`必填页面属性：${requiredKeys.join('、')}。可先存草稿，发布前补齐。`"
         />
-        <el-form-item v-for="field in metadataFields" :key="field.key" :label="field.name" :required="field.required">
+        <el-form-item v-for="field in metadataFields" :key="field.key" :label="field.name" :required="field.required"
+          :data-wiki-field="field.key">
           <div class="wiki-reader__metadata-control">
             <el-select v-if="field.type === 'boolean'" :model-value="booleanField(field.key)"
               clearable placeholder="未填写" @update:model-value="(value: string) => setMetadata(field.key, value ? value === 'true' : undefined)">
@@ -280,7 +289,7 @@
             <small v-if="!propsIsNew && fieldIssue(field.key)" class="wiki-reader__json-error">{{ fieldIssue(field.key) }}</small>
           </div>
         </el-form-item>
-        <el-form-item label="高级属性 JSON">
+        <el-form-item label="高级属性 JSON" data-wiki-field="advanced">
           <el-input
             v-model="frontmatterJson"
             type="textarea"
@@ -345,7 +354,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import type { ComponentPublicInstance } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Loading, Search } from '@element-plus/icons-vue'
@@ -363,6 +373,7 @@ import { buildWikiNeighborhood } from '@/utils/wikiGraph'
 import type {
   WikiLink,
   WikiPage,
+  WikiDiagnostic,
   WikiPageMeta,
   WikiPageType,
   WikiPageTypeDefinition,
@@ -411,6 +422,7 @@ const props = withDefaults(defineProps<{
   canWrite?: boolean
   /** 乐观锁令牌（artifact.updated_at）——页面/目录写操作随请求携带。 */
   expectedUpdatedAt?: string
+  revision?: number
 }>(), { canWrite: false })
 
 const emit = defineEmits<{ changed: [] }>()
@@ -431,6 +443,7 @@ const tocNodes = ref<WikiTreeNode<WikiTocLeaf>[]>([])
 let tocUpdatedAt: string | undefined
 const tocDirty = ref(false)
 const tocSaving = ref(false)
+const directoryRail = ref<HTMLElement | null>(null)
 
 // ── 检索（63号批次4）──
 const searchQuery = ref('')
@@ -441,6 +454,7 @@ let searchEpoch = 0
 
 // ── 正文编辑（设计态）──
 const editing = ref(false)
+const bodyEditor = ref<InstanceType<typeof WikiBodyEditor> | null>(null)
 const editBody = ref('')
 const newBody = ref('')
 let schemaWriteToken: string | undefined
@@ -448,16 +462,20 @@ const saving = ref(false)
 
 // ── 页面属性弹窗（设计态）──
 const propsVisible = ref(false)
+const propertyFields = ref<ComponentPublicInstance | null>(null)
+const targetedField = ref('')
 const propsIsNew = ref(false)
 const propsForm = ref({ title: '', pageType: 'topic' as WikiPageType, pageKey: '', aliases: '', tags: '', ordinal: 1 })
 const frontmatterJson = ref('{}')
 
 const editable = computed(() => props.canWrite)
+const readView = computed(() => props.revision === undefined ? { draft: editable.value } : { revision: props.revision })
 
 const sortedPages = computed(() =>
   [...pages.value].sort((a, b) => a.ordinal - b.ordinal || a.page_key.localeCompare(b.page_key)))
 
 const pageByKey = computed(() => new Map(pages.value.map(item => [item.page_key, item])))
+const missingTocNodes = computed(() => tocLeaves<WikiTocLeaf>(tocNodes.value).filter(leaf => !pageByKey.value.has(leaf.page_key)))
 const unassignedGroup = computed(() => tocNodes.value.find(
   (node): node is WikiTocGroup<WikiTocLeaf> => node.type === 'group' && node.title === '待归类'))
 
@@ -630,13 +648,13 @@ async function loadPages(): Promise<void> {
   loading.value = true
   loadFailedText.value = ''
   try {
-    const draft = editable.value
     const artifactId = props.artifactId
+    const view = readView.value
     const [envelope, linksEnv, schema] = await Promise.all([
-      api.listWikiPages(props.artifactId, { draft }),
-      api.listWikiLinks(props.artifactId, { draft }),
+      api.listWikiPages(artifactId, view),
+      api.listWikiLinks(artifactId, view),
       (async () => {
-        try { return await api.getWikiSchema(artifactId, { draft }) } catch { return null }
+        try { return await api.getWikiSchema(artifactId, view) } catch { return null }
       })(),
     ])
     if (artifactId !== props.artifactId) return
@@ -645,12 +663,10 @@ async function loadPages(): Promise<void> {
     schemaView.value = schema && schema.revision === envelope.revision ? schema : null
     pageTypeDefinitions.value = schemaView.value?.schema.page_types ?? null
     await loadToc()
-    const keepKey = selectedKey.value &&
-      pages.value.some(p => p.page_key === selectedKey.value)
-    if (keepKey) {
-      await selectPage(selectedKey.value)
-    } else if (tocLeaves<WikiTocLeaf>(tocNodes.value)[0]) {
-      await selectPage(tocLeaves<WikiTocLeaf>(tocNodes.value)[0].page_key)
+    const nextPageKey = pageByKey.value.has(selectedKey.value) ? selectedKey.value :
+      tocLeaves<WikiTocLeaf>(tocNodes.value).find(leaf => pageByKey.value.has(leaf.page_key))?.page_key
+    if (nextPageKey) {
+      await selectPage(nextPageKey)
     } else {
       selectedKey.value = ''
       page.value = null
@@ -671,7 +687,7 @@ function visibleToc(nodes: WikiTreeNode<WikiTocLeaf>[]): WikiTreeNode<WikiTocLea
     const visible: WikiTreeNode<WikiTocLeaf>[] = []
     for (const item of items) {
       if (item.type === 'group') visible.push({ ...item, children: visit(item.children) })
-      else if (pageByKey.value.has(item.page_key) && !seen.has(item.page_key)) {
+      else if ((editable.value || pageByKey.value.has(item.page_key)) && !seen.has(item.page_key)) {
         seen.add(item.page_key)
         visible.push(item)
       }
@@ -691,7 +707,7 @@ function visibleToc(nodes: WikiTreeNode<WikiTocLeaf>[]): WikiTreeNode<WikiTocLea
 async function loadToc(): Promise<void> {
   const artifactId = props.artifactId
   try {
-    const snap = await api.getWikiToc(artifactId, { draft: editable.value })
+    const snap = await api.getWikiToc(artifactId, readView.value)
     if (artifactId !== props.artifactId) return
     tocNodes.value = visibleToc(snap.nodes ?? legacyTocNodes(snap.sections ?? []))
     tocUpdatedAt = snap.updated_at
@@ -727,6 +743,15 @@ function moveToUnassigned(leaf: WikiTocLeaf): void {
   if (moveTocNode(tocNodes.value, leaf.node_id, group.node_id, 'inside')) markTocDirty()
 }
 
+function removeMissingNode(nodeId: string): void {
+  function remove(nodes: WikiTreeNode<WikiTocLeaf>[]): WikiTreeNode<WikiTocLeaf>[] {
+    return nodes.filter(node => node.node_id !== nodeId)
+      .map(node => node.type === 'group' ? { ...node, children: remove(node.children) } : node)
+  }
+  tocNodes.value = remove(tocNodes.value)
+  markTocDirty()
+}
+
 async function saveToc(): Promise<void> {
   tocSaving.value = true
   try {
@@ -758,7 +783,7 @@ async function selectPage(pageKey: string): Promise<void> {
   editing.value = false
   pageLoading.value = true
   try {
-    const loaded = await api.getWikiPage(props.artifactId, pageKey, { draft: editable.value })
+    const loaded = await api.getWikiPage(props.artifactId, pageKey, readView.value)
     if (selectedKey.value !== pageKey) return
     page.value = loaded
   } catch (error) {
@@ -777,11 +802,40 @@ function startEditBody(): void {
   editing.value = true
 }
 
+async function locateDiagnostic(issue: WikiDiagnostic): Promise<void> {
+  if (!editable.value) return
+  if (issue.node_id || issue.code === 'toc_invalid_shape') {
+    if (!issue.node_id) tocDirty.value = true
+    await nextTick()
+    const rail = directoryRail.value
+    const target = issue.node_id
+      ? [...(rail?.querySelectorAll<HTMLElement>('[data-missing-node]') ?? [])]
+        .find(item => item.dataset.missingNode === issue.node_id)
+      : rail?.querySelector<HTMLElement>('[data-test="wiki-toc-save"]')
+    const scrollTarget = target ?? rail
+    scrollTarget?.scrollIntoView?.({ block: 'center' })
+    target?.focus({ preventScroll: true })
+    return
+  }
+  if (!issue.page_key) return
+  if (page.value?.page_key !== issue.page_key) await selectPage(issue.page_key)
+  if (page.value?.page_key !== issue.page_key || selectedKey.value !== issue.page_key) return
+  if (issue.field_key || issue.code === 'invalid_page_type' || issue.code === 'invalid_frontmatter') {
+    openProps()
+    targetedField.value = issue.field_key ?? (issue.code === 'invalid_page_type' ? 'page_type' : 'advanced')
+    await focusPropertyIssue()
+  } else {
+    if (!editing.value) startEditBody()
+    await nextTick()
+    await bodyEditor.value?.focusDiagnostic(issue)
+  }
+}
+
 async function exportMarkdown() {
   const current = page.value
   if (!current) return
   try {
-    const markdown = await api.downloadWikiMarkdown(props.artifactId, current.page_key, { draft: editable.value })
+    const markdown = await api.downloadWikiMarkdown(props.artifactId, current.page_key, readView.value)
     const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }))
     try {
       const link = document.createElement('a')
@@ -826,6 +880,7 @@ async function saveBody(): Promise<void> {
 
 function openProps(): void {
   if (!page.value) return
+  targetedField.value = ''
   propsIsNew.value = false
   const fm = page.value.frontmatter ?? {}
   propsForm.value = {
@@ -840,7 +895,19 @@ function openProps(): void {
   propsVisible.value = true
 }
 
+async function focusPropertyIssue(): Promise<void> {
+  if (!targetedField.value) return
+  await nextTick()
+  const form = propertyFields.value?.$el as HTMLElement | undefined
+  const controls = [...(form?.querySelectorAll<HTMLElement>('[data-wiki-field]') ?? [])]
+  const field = controls.find(control => control.dataset.wikiField === targetedField.value) ??
+    controls.find(control => control.dataset.wikiField === 'advanced')
+  field?.scrollIntoView?.({ block: 'center' })
+  field?.querySelector<HTMLElement>('input, textarea, [tabindex="0"]')?.focus({ preventScroll: true })
+}
+
 function startNewPage(): void {
+  targetedField.value = ''
   propsIsNew.value = true
   propsForm.value = { title: '', pageType: 'topic', pageKey: '', aliases: '', tags: '', ordinal: sortedPages.value.length + 1 }
   frontmatterJson.value = '{}'
@@ -1098,7 +1165,9 @@ async function openUnitSource(unitId: string): Promise<void> {
   unitSource.value = null
   unitSourceError.value = ''
   try {
-    const loaded = await api.getWikiUnitSource(props.artifactId, unitId)
+    const loaded = props.revision === undefined && !editable.value
+      ? await api.getWikiUnitSource(props.artifactId, unitId)
+      : await api.getWikiUnitSource(props.artifactId, unitId, readView.value)
     if (epoch !== unitSourceEpoch) return
     unitSource.value = loaded
   } catch (error) {
@@ -1161,7 +1230,7 @@ function splitCsv(value: string): string[] {
   return value.split(/[，,]/).map(v => v.trim()).filter(Boolean)
 }
 
-defineExpose({ reload: loadPages, selectPage, currentPageKey: computed(() => selectedKey.value) })
+defineExpose({ reload: loadPages, selectPage, locateDiagnostic, currentPageKey: computed(() => selectedKey.value) })
 </script>
 
 <style scoped>
@@ -1313,6 +1382,8 @@ defineExpose({ reload: loadPages, selectPage, currentPageKey: computed(() => sel
 .wiki-reader__diagnostics { margin: 4px 24px 12px; padding-left: 18px; color: var(--el-color-warning); font-size: 13px; }
 .wiki-reader__diagnostics .is-error { color: var(--el-color-danger); }
 .wiki-reader__metadata-control { display: grid; width: 100%; gap: 4px; }
+.wiki-reader__toc-issues { display: grid; gap: 4px; margin: 4px 0 8px; }
+.wiki-reader__toc-issues button { text-align: left; color: var(--el-color-danger); }
 .wiki-reader__editor :deep(textarea) { font-family: Consolas, 'Microsoft YaHei', monospace; font-size: 12.5px; line-height: 1.8; }
 
 .wiki-reader__doc { flex: 1; padding: 8px 24px 26px; overflow-wrap: anywhere; }

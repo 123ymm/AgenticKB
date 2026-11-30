@@ -77,6 +77,12 @@ class InvalidOperation(ArtifactError):
     """400——状态机/参数非法（非法角色、行不存在、非法 revision 等）。"""
 
 
+class PublishValidationFailed(InvalidOperation):
+    def __init__(self, message: str, diagnostics: list[dict[str, Any]]) -> None:
+        super().__init__(message)
+        self.diagnostics = diagnostics
+
+
 #: 仓储 ArtifactRepoError.code → 业务错误。
 _REPO_CODE_TO_ERROR: dict[str, type[ArtifactError]] = {
     "usage_note_required": UsageNoteRequired,

@@ -160,4 +160,5 @@ def wiki_page_diagnostics(
 
 
 def wiki_diagnostic_messages(issues: list[dict], severity: str) -> list[str]:
-    return [f"{issue['page_key']}: {issue['message']}" for issue in issues if issue["severity"] == severity]
+    return [f"{issue['page_key']}: {issue['message']}" if issue.get("page_key") else issue["message"]
+            for issue in issues if issue["severity"] == severity]

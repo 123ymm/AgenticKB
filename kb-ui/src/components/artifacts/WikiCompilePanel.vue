@@ -1,8 +1,8 @@
 <template>
   <div class="wiki-compile" data-test="wiki-compile-panel">
     <!-- ── 区块一：来源绑定（编译取材范围）── -->
-    <section class="wiki-compile__sec">
-      <div class="wiki-compile__sec-head">来源绑定</div>
+    <section class="wiki-compile__sec" data-test="wiki-sources-stage">
+      <h2 class="wiki-compile__sec-head">绑定来源</h2>
       <div v-loading="sourcesLoading" class="wiki-compile__sources">
         <div
           v-for="src in sources"
@@ -55,9 +55,8 @@
       data-test="wiki-dirty-banner"
     />
 
-    <!-- ── 区块二：编译（状态机驱动）── -->
-    <section class="wiki-compile__sec">
-      <div class="wiki-compile__sec-head">编译</div>
+    <section class="wiki-compile__sec" data-test="wiki-clustering-stage">
+      <h2 class="wiki-compile__sec-head">取材和聚类</h2>
       <div v-if="status" class="wiki-compile__flow" data-test="wiki-compile-flow" aria-label="编译流程进度">
         <div class="wiki-compile__steps">
           <div
@@ -73,14 +72,11 @@
         </div>
         <p class="wiki-compile__flow-detail" data-test="wiki-compile-flow-detail">{{ flowDetail }}</p>
       </div>
-
-      <!-- preparing：取材+聚类（后台任务，轮询推进） -->
-      <div v-if="state === 'preparing' || state === 'generating_toc'" class="wiki-compile__phase" data-test="wiki-compile-preparing">
+      <div v-if="state === 'preparing'" class="wiki-compile__phase" data-test="wiki-compile-preparing">
         <el-icon class="is-loading"><Loading /></el-icon>
-        <span>{{ state === 'generating_toc' ? '正在生成目录草案…' : '正在取材与聚类…' }}</span>
+        <span>正在取材与聚类…</span>
         <el-button v-if="canWrite" size="small" text type="danger" data-test="wiki-compile-cancel" @click="cancelCompile">取消</el-button>
       </div>
-
       <div v-else-if="state === 'awaiting_clusters'" class="wiki-compile__review" data-test="wiki-cluster-review">
         <div class="wiki-compile__review-head">
           <strong>聚类结果</strong>
@@ -94,14 +90,46 @@
         </el-table>
         <el-pagination v-if="(status?.clusters?.length ?? 0) > clusterPageSize" v-model:current-page="clusterPage"
           :total="status?.clusters?.length ?? 0" :page-size="clusterPageSize" layout="prev, pager, next" />
-        <slot name="page-types" />
-        <div v-if="canWrite" class="wiki-compile__review-head">
-          <el-button type="primary" data-test="wiki-generate-toc" :disabled="workflowBusy"
-            @click="openSettings('generate-toc')">生成目录</el-button>
-          <el-button text :disabled="workflowBusy" @click="cancelCompile">取消编译</el-button>
-        </div>
       </div>
+      <div v-else-if="!IN_FLIGHT.has(state)" class="wiki-compile__idle">
+        <el-tooltip
+          v-if="canWrite"
+          :disabled="sources.length > 0"
+          content="先绑定来源再编译"
+          placement="top"
+        >
+          <span>
+            <el-button
+              type="primary"
+              :loading="starting"
+              :disabled="sources.length === 0"
+              data-test="wiki-compile-start"
+              @click="startCompile()"
+            >开始取材和聚类</el-button>
+          </span>
+        </el-tooltip>
+        <el-button v-if="canWrite" size="small" :disabled="!sources.length || workflowBusy"
+          @click="openSettings('start')">高级参数</el-button>
+      </div>
+      <p v-else-if="status?.stats?.cluster_count !== undefined" class="wiki-compile__hint">
+        已聚类 {{ status.stats.cluster_count }} 个簇
+      </p>
+    </section>
 
+    <slot name="page-types" />
+
+    <section class="wiki-compile__sec" data-test="wiki-directory-stage">
+      <h2 class="wiki-compile__sec-head">生成目录</h2>
+      <div v-if="state === 'awaiting_clusters'" class="wiki-compile__review-head">
+        <el-button v-if="canWrite" type="primary" data-test="wiki-generate-toc" :disabled="workflowBusy"
+          @click="openSettings('generate-toc')">生成目录</el-button>
+        <el-button v-if="canWrite" text :disabled="workflowBusy" @click="cancelCompile">取消编译</el-button>
+      </div>
+      <div v-else-if="state === 'generating_toc'" class="wiki-compile__phase" data-test="wiki-compile-preparing">
+        <el-icon class="is-loading"><Loading /></el-icon>
+        <span>正在生成目录草案…</span>
+        <el-button v-if="canWrite" size="small" text type="danger" data-test="wiki-compile-cancel" @click="cancelCompile">取消</el-button>
+      </div>
       <WikiCandidateEditor
         v-else-if="state === 'awaiting_toc' && status?.toc_candidate"
         ref="candidateEditor"
@@ -126,61 +154,15 @@
         @confirm="confirmToc"
         @cancel="cancelCompile"
       />
-
-      <!-- writing：页级写作进度 -->
-      <div v-else-if="state === 'writing'" class="wiki-compile__phase" data-test="wiki-compile-writing">
-        <el-icon class="is-loading"><Loading /></el-icon>
-        <span data-test="wiki-compile-writing-progress">
-          {{ flowDetail }}
-        </span>
-        <el-button
-          v-if="canWrite"
-          size="small"
-          text
-          type="danger"
-          :loading="cancelling"
-          data-test="wiki-compile-cancel"
-          @click="cancelCompile"
-        >取消</el-button>
-      </div>
-
-      <!-- idle / 终态：开始按钮 + 上轮报告（stats/conflicts/error 子组件） -->
-      <template v-else>
-        <div class="wiki-compile__idle">
-          <el-tooltip
-            v-if="canWrite"
-            :disabled="sources.length > 0"
-            content="先绑定来源再编译"
-            placement="top"
-          >
-            <span>
-              <el-button
-                type="primary"
-                :loading="starting"
-                :disabled="sources.length === 0"
-                data-test="wiki-compile-start"
-                @click="startCompile()"
-              >开始取材和聚类</el-button>
-            </span>
-          </el-tooltip>
-          <el-button v-if="canWrite" size="small" :disabled="!sources.length || workflowBusy"
-            @click="openSettings('start')">高级参数</el-button>
-          <el-button v-if="canWrite && status?.can_rewrite" :disabled="workflowBusy" size="small"
-            data-test="wiki-rewrite-pages" @click="openSettings('rewrite')">沿用目录重新写作</el-button>
-          <el-button v-if="canWrite && status?.page_candidate_batches?.length" size="small"
-            data-test="wiki-review-page-candidates" @click="reviewingCandidates = true">审阅页面更新</el-button>
-          <span class="wiki-compile__hint">{{ idleHint }}</span>
-        </div>
-        <WikiCompileReport v-if="status && isTerminal" :status="status" />
-      </template>
-
+      <p v-else class="wiki-compile__hint">{{ state === 'writing' || state === 'completed'
+        ? '本轮目录已确认' : '聚类完成后，可按已定义的页型生成目录草案。' }}</p>
       <div v-if="state === 'awaiting_toc' && status?.toc_candidate" class="wiki-compile__review-head">
         <span v-if="status.compile_config_snapshot" class="wiki-compile__hint">
           目标 {{ status.compile_config_snapshot.toc_target_pages ?? '自动' }} · 已纳入 {{ status.stats?.toc_cluster_count ?? status.toc_clusters?.length ?? 0 }} 个簇
           <template v-if="status.stats?.folded_cluster_count"> · 折叠 {{ status.stats.folded_cluster_count }} 个簇（{{ status.stats.folded_unit_count }} 条切片）</template>
         </span>
         <el-button v-if="canWrite" size="small" :disabled="workflowBusy" data-test="wiki-regenerate-toc"
-          @click="openSettings('regenerate-toc')">调整编译参数</el-button>
+          @click="openSettings('regenerate-toc')">调整目录参数</el-button>
         <el-button v-if="canWrite" size="small" :disabled="workflowBusy" @click="advance('back-to-clusters')">返回定义页型</el-button>
       </div>
       <div v-if="status?.previous_candidate" class="wiki-compile__review">
@@ -196,11 +178,37 @@
             @click="restoreCandidate">使用上一份目录</el-button>
         </div>
       </div>
+    </section>
+
+    <section class="wiki-compile__sec" data-test="wiki-result-stage">
+      <h2 class="wiki-compile__sec-head">Wiki 结果</h2>
+      <div v-if="state === 'writing'" class="wiki-compile__phase" data-test="wiki-compile-writing">
+        <el-icon class="is-loading"><Loading /></el-icon>
+        <span data-test="wiki-compile-writing-progress">
+          {{ flowDetail }}
+        </span>
+        <el-button
+          v-if="canWrite"
+          size="small"
+          text
+          type="danger"
+          :loading="cancelling"
+          data-test="wiki-compile-cancel"
+          @click="cancelCompile"
+        >取消</el-button>
+      </div>
       <p v-if="state === 'writing' && status?.compile_config_snapshot" class="wiki-compile__hint">
         本批每批 {{ status.compile_config_snapshot.pages_per_batch }} 页，每簇最多 {{ status.compile_config_snapshot.writing_units_per_cluster }} 条切片。
       </p>
+      <div v-if="canWrite && (status?.can_rewrite || status?.page_candidate_batches?.length)" class="wiki-compile__idle">
+        <el-button v-if="canWrite && status?.can_rewrite" :disabled="workflowBusy" size="small"
+          data-test="wiki-rewrite-pages" @click="openSettings('rewrite')">沿用目录重新写作</el-button>
+        <el-button v-if="canWrite && status?.page_candidate_batches?.length" size="small"
+          data-test="wiki-review-page-candidates" @click="reviewingCandidates = true">审阅页面更新</el-button>
+      </div>
+      <WikiCompileReport v-if="status && isTerminal" :status="status" />
+      <slot name="result" />
     </section>
-    <slot v-if="state !== 'awaiting_clusters'" name="page-types" />
     <WikiCompileSettingsDialog v-if="settingsView && settingsMode" :settings="settingsView" :mode="settingsMode"
       :rewrite-scope="status?.rewrite_scope"
       :busy="workflowBusy" @close="settingsView = null" @submit="submitSettings" />
@@ -328,13 +336,6 @@ function stepClass(index: number): string {
     ? 'is-stopped' : 'is-current'
   return 'is-pending'
 }
-
-const idleHint = computed(() => {
-  if (state.value === 'completed') return '上一轮编译已完成'
-  if (state.value === 'failed') return '上一轮编译失败——可重新编译（已完成页命中缓存）'
-  if (state.value === 'cancelled') return '上一轮编译已取消'
-  return '编译将取材绑定来源 → 聚类 → 确认目录 → 自动写作'
-})
 
 /** 轮询（复用 usePolling：unmount 自动 clearInterval；启停唯一入口=
  * syncPolling）。 */
@@ -658,7 +659,7 @@ function errorCode(error: unknown): string | undefined {
   background: var(--kb-bg-card, #fff);
 }
 .wiki-compile__sec-head {
-  font-size: 13.5px; font-weight: 600;
+  margin: 0; font-size: 13.5px; font-weight: 600;
   color: var(--kb-text-primary, inherit);
   display: flex; align-items: center; gap: 8px;
 }

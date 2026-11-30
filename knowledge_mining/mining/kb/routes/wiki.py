@@ -504,17 +504,17 @@ async def list_links(
     page_key: str | None = Query(default=None),
     direction: Literal["out", "in"] = Query(default="out"),
     draft: bool = Query(default=False),
+    revision: int | None = Query(default=None, ge=1),
     user: dict[str, Any] = Depends(current_user),
     svc: Any = Depends(get_wiki_service),
 ):
-    """出边/入边。信封回填 revision=实际读取版本（口径同 pages 端点——66号
-    D03.1 混版判定；links 不支持显式 revision 查询参数，随 draft/缺省视图）。"""
+    """出边/入边。明确指定版本时，沿用历史页面的读取权限。"""
     try:
         resolved = await svc.resolve_view_revision(
-            user=user, artifact_id=artifact_id, draft=draft)
+            user=user, artifact_id=artifact_id, draft=draft, revision=revision)
         return {"revision": resolved, "links": await svc.list_links(
             user=user, artifact_id=artifact_id, page_key=page_key,
-            direction=direction, draft=draft)}
+            direction=direction, draft=draft, revision=revision)}
     except (ArtifactError, WikiError) as exc:
         raise _map_error(exc) from None
 
