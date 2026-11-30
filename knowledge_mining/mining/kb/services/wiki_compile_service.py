@@ -67,9 +67,9 @@ from knowledge_mining.mining.kb.services.wiki_compile_toc import (
 )
 from knowledge_mining.mining.kb.wiki_toc import legacy_sections, walk_pages
 from knowledge_mining.mining.kb.services.wiki_compile_prompts import (
-    CUSTOM_PAGE_SYSTEM,
     MAX_PAGES,
     PAGE_PROMPT_VERSION,
+    PAGE_JSON_OUTPUT,
     PAGE_SYSTEM_HEAD,
     QUALITY_PROMPT_VERSION,
     QUALITY_SYSTEM,
@@ -366,27 +366,15 @@ class CompileService:
         if isinstance(toc, dict):
             if batch_id != actual_id or toc_version != current_version or not current_version:
                 raise WikiError("stale_artifact")
-            candidate = validate_candidate(toc, details, confirm=True)
             manifest = await self._compile_manifest(artifact_id)
-            known = {p["page_key"]: p for p in manifest}
-            reuse_keys = []
-            for page in walk_pages(candidate["nodes"]):
-                key = page.get("page_key")
-                if key is None:
-                    continue
-                original = known.get(key)
-                if original is None:
-                    raise WikiError("invalid_toc_shape:候选引用的页面已删除，请重新生成目录")
-                if (original["title"], original["page_type"]) == (page["title"], page["page_type"]):
-                    reuse_keys.append(key)
-                else:
-                    del page["page_key"]
+            candidate = validate_candidate(toc, details, confirm=True, manifest=manifest)
+            existing_keys = [page["page_key"] for page in walk_pages(candidate["nodes"]) if "page_key" in page]
             allocate_keys(candidate, manifest)
             prepared = await self._recover_prepared(artifact_id, actual_id, details)
             if prepared is None:
                 raise WikiError("compile_material_changed")
             ok = await self._inputs.update_batch_details(
-                actual_id, {"toc_candidate": candidate, "confirmed_tree": True, "reuse_keys": reuse_keys,
+                actual_id, {"toc_candidate": candidate, "confirmed_tree": True, "existing_page_keys": existing_keys,
                             "toc": legacy_sections(candidate["nodes"], candidate=True),
                             "state": "writing", "phase": "writing_pages"},
                 guard_states=["awaiting_toc"], guard_toc_version=current_version)
@@ -421,6 +409,67 @@ class CompileService:
         self._spawn(artifact_id, self._run_writing(actual_id, artifact_id))
         return {"state": "writing"}
 
+    @staticmethod
+    def _can_rewrite(details: dict) -> bool:
+        state = details.get("state")
+        previous_rewrite = details.get("rewrite_of") and state in ("failed", "cancelled")
+        return bool((state == "completed" or previous_rewrite) and
+                    details.get("confirmed_tree") and details.get("schema_snapshot"))
+
+    async def rewrite(self, user: dict, artifact_id: str, *, batch_id: str,
+                      schema_token: Any = None, config: dict | None = None) -> dict:
+        await self._gate(user, artifact_id)
+        batch = await self._inputs.latest_compile_batch(artifact_id)
+        if not batch or batch["batch_id"] != batch_id:
+            raise WikiError("stale_artifact")
+        details = batch.get("details") or {}
+        if not self._can_rewrite(details):
+            raise WikiError("invalid_compile_state")
+        frozen = details.get("schema_snapshot")
+        prior = self._resolve_config(details.get("compile_config_snapshot"))
+        resolved = self._resolve_config(config) if config is not None else prior
+        if earliest_stage(prior, resolved) != "writing_pages":
+            raise WikiError("invalid_compile_config:沿用已确认目录重写时可调整正文写作和系统专页参数")
+        prepared = await self._recover_prepared(artifact_id, batch_id, details)
+        if prepared is None:
+            raise WikiError("compile_material_changed")
+        actor = str(user["id"])
+
+        async def prepare(conn: Any, art: dict, scopes: dict) -> dict:
+            if scopes != details.get("prepared_scopes"):
+                raise WikiError("compile_material_changed")
+            schema = await self._wdb.compile_schema(conn, art, user=actor, check_token=True,
+                                                    expected_token=_expected_dt(schema_token))
+            if schema.get("page_types") != frozen.get("page_types"):
+                raise WikiError("compile_candidate_unavailable")
+            await self._wdb.compile_schema(conn, art, user=actor, settings={"compile_config": resolved})
+            carried = {key: details[key] for key in (*_PREPARED_FIELDS, *_CANDIDATE_FIELDS) if key in details}
+            return {**self._planning_metadata(resolved, scopes), **carried, "state": "writing",
+                    "phase": "writing_pages", "confirmed_tree": True, "rewrite_of": batch_id,
+                    "schema_snapshot": {**frozen, "compile_config": resolved}}
+
+        result = await self._inputs.transition_compile(
+            artifact_id, batch_id, actor, states=(details["state"],), toc_version=None, prepare=prepare, fork=True,
+        )
+        new_id = str(result["batch_id"])
+        self._spawn(artifact_id, self._run_writing(new_id, artifact_id, replace(prepared, batch_id=new_id)))
+        return {"batch_id": new_id, "state": "writing", "rerun_from": "writing_pages"}
+
+    async def page_candidates(self, user: dict, artifact_id: str, batch_id: str,
+                              candidate_id: str | None = None) -> dict:
+        await self._gate(user, artifact_id)
+        return await self._wdb.read_page_candidates(artifact_id, batch_id, candidate_id)
+
+    async def decide_page_candidate(self, user: dict, artifact_id: str, batch_id: str,
+                                    candidate_id: str, decision: str, expected_updated_at: Any) -> dict:
+        await self._gate(user, artifact_id)
+
+        async def authorize(conn: Any, art: dict) -> None:
+            await self._wiki._artifacts._assert_role(user, artifact_id, *ROLE_DESIGN, locked_artifact=art, conn=conn)
+
+        return await self._wdb.decide_page_candidate(artifact_id, batch_id, candidate_id, str(user["id"]),
+                                                     decision, _expected_dt(expected_updated_at), authorize)
+
     async def save_toc_candidate(self, user: dict[str, Any], artifact_id: str, *,
                                  batch_id: str, toc_version: int, toc: Any) -> dict[str, Any]:
         await self._gate(user, artifact_id)
@@ -432,7 +481,8 @@ class CompileService:
             raise WikiError("invalid_compile_state")
         if details.get("toc_version") != toc_version:
             raise WikiError("stale_artifact")
-        candidate = validate_candidate(toc, details, confirm=False)
+        manifest = await self._compile_manifest(artifact_id)
+        candidate = validate_candidate(toc, details, confirm=False, manifest=manifest)
         version = toc_version + 1
         ok = await self._inputs.update_batch_details(
             batch_id, {"toc_candidate": candidate, "toc_version": version,
@@ -561,8 +611,22 @@ class CompileService:
             for key in ("toc_candidate", "toc_version", "toc_clusters", "toc_page_types", "toc_type_labels"):
                 if key in details:
                     out[key] = details[key]
+            if details.get("toc_candidate"):
+                out["toc_existing_pages"] = [
+                    {k: p[k] for k in ("page_key", "title", "page_type")}
+                    for p in await self._compile_manifest(artifact_id) if p["page_type"] not in SPECIAL_TYPES
+                ]
         if details.get("failed_toc_pages"):
             out["failed_toc_pages"] = details["failed_toc_pages"]
+        if out["state"] in ("completed", "failed", "cancelled"):
+            out["page_candidate_batches"] = await self._inputs.page_candidate_batches(artifact_id)
+        if self._can_rewrite(details):
+            out["can_rewrite"] = True
+            keys = {p["page_key"] for p in walk_pages(details["toc_candidate"]["nodes"])}
+            manifest = {p["page_key"]: p for p in await self._compile_manifest(artifact_id)}
+            out["rewrite_scope"] = {"machine_pages": sum(manifest.get(k, {}).get("origin") == "machine" for k in keys),
+                                    "manual_pages": sum(manifest.get(k, {}).get("origin") == "manual" for k in keys),
+                                    "missing_pages": len(keys - manifest.keys())}
         for key in ("compile_config_snapshot", "system_limits", "parent_batch_id"):
             if key in details:
                 out[key] = details[key]
@@ -851,23 +915,23 @@ class CompileService:
                     ("writing",))
                 return
             # 编译产物须可发布 + 重编译检出已发布人工页参与 origin 保护
-            await self._wdb.ensure_draft(artifact_id)
+            await self._wdb.ensure_draft(artifact_id, compile_batch_id=batch_id)
 
             candidate = details.get("toc_candidate") if details.get("confirmed_tree") else None
+            frozen_schema = details.get("schema_snapshot")
+            definitions = dict(details.get("toc_page_definitions") or {})
+            if frozen_schema is not None:
+                definitions = wiki_page_types(frozen_schema)
+            default_topic = wiki_page_types(legacy_wiki_schema())["topic"]
             if candidate is not None:
                 pages, digest = expand_candidate(candidate)
-                definitions = details.get("toc_page_definitions") or {}
-                default_topic = wiki_page_types(legacy_wiki_schema())["topic"]
-                for page in pages:
-                    definition = definitions.get(page["page_type"])
-                    if definition is not None and definition != default_topic:
-                        page["definition"] = definition
-                existing_keys = {p["page_key"] for p in await self._wdb.list_pages(artifact_id, revision=0)}
-                reuse_keys = set(details.get("reuse_keys", []))
             else:
                 pages = expand_toc_pages(details.get("toc") or [])
                 digest = toc_digest_text(details.get("toc") or [])
-                existing_keys = reuse_keys = set()
+            known_keys = set(details.get("existing_page_keys", details.get("reuse_keys", [])))
+            for page in pages:
+                page["definition"] = definitions.get(page["page_type"], default_topic)
+            known_page_keys = [p["page_key"] for p in await self._wdb.list_pages(artifact_id, revision=0)]
             dropped_pages = max(0, len(pages) - MAX_PAGES)
             if dropped_pages:
                 pages = pages[:MAX_PAGES]   # 防御性截断（confirm 已拦 >200）
@@ -880,15 +944,17 @@ class CompileService:
             total_batches = max(
                 1, (len(pages) + batch_size - 1) // batch_size)
 
+            preparation_stats = {key: value for key, value in prepared.stats.items()
+                                 if key in {"cluster_count", "embedded_ratio", "unit_count"}
+                                 or key.startswith(("toc_", "folded_", "unclustered"))}
             stats: dict[str, Any] = {
                 "pages_written": 0, "failed_pages": 0,
                 "dropped_pages": dropped_pages, "broken_links": 0,
-                "dangling_pages": 0,
+                "dangling_pages": 0, "page_candidates": 0, "reused_pages": 0,
             }
             conflicts: list[dict[str, Any]] = []
             written: list[dict[str, Any]] = []
             provenance_by_key: dict[str, list[Any]] = {}
-            reused: set[str] = set()
             materials: dict[str, list[str]] = {}
             constraint = ""
 
@@ -902,34 +968,28 @@ class CompileService:
                     return
                 chunk = pages[batch_idx * batch_size:(batch_idx + 1) * batch_size]
                 for page in chunk:
-                    if candidate is not None and not await self._is_writing(batch_id):
+                    if not await self._is_writing(batch_id):
                         self._pop_cache_if_mine(artifact_id, batch_id)
                         return
-                    key = page.get("page_key")
-                    if key in reuse_keys:
-                        if key in existing_keys:
-                            reused.add(key)
-                        else:
-                            stats["failed_pages"] += 1
-                        continue
                     await self._write_one_topic_page(
                         artifact_id, page, pages, digest,
                         constraint, units_lookup,
                         clusters_by_id, user, stats, conflicts, written,
                         provenance_by_key, material_limit=material_limit, materials=materials,
-                        compile_batch_id=batch_id if candidate is not None else None)
-                    if candidate is not None:
-                        await self._inputs.update_batch_details(batch_id, {
-                            "progress": {"batch": f"{batch_idx + 1}/{total_batches}",
-                                         "pages_done": stats["pages_written"]},
-                            "stats": {**prepared.stats, **stats}, "writing_materials": materials,
-                            "conflicts": conflicts,
-                        }, guard_states=["writing", "cancelled"])
-                if candidate is not None and not await self._is_writing(batch_id):
+                        compile_batch_id=batch_id, require_existing=bool(details.get("rewrite_of"))
+                        or page.get("page_key") in known_keys, rewrite=bool(details.get("rewrite_of")),
+                        known_page_keys=known_page_keys)
+                    await self._inputs.update_batch_details(batch_id, {
+                        "progress": {"batch": f"{batch_idx + 1}/{total_batches}",
+                                     "pages_done": stats["pages_written"]},
+                        "stats": {**preparation_stats, **stats}, "writing_materials": materials,
+                        "conflicts": conflicts,
+                    }, guard_states=["writing", "cancelled"])
+                if not await self._is_writing(batch_id):
                     self._pop_cache_if_mine(artifact_id, batch_id)
                     return
                 # 每批后：全量链接重算 + 本批断链注入下批约束（§4.2 ④）
-                await self._wiki._recompute_all_links(artifact_id)
+                await self._wiki._recompute_all_links(artifact_id, compile_batch_id=batch_id)
                 edges = await self._wdb.list_links(artifact_id, revision=0)
                 broken = [e for e in edges
                           if str(e.get("status")) == "broken"]
@@ -940,7 +1000,7 @@ class CompileService:
                         "batch": f"{batch_idx + 1}/{total_batches}",
                         "pages_done": int(stats["pages_written"]),
                     },
-                    "stats": {**prepared.stats, **stats},
+                    "stats": {**preparation_stats, **stats},
                     "conflicts": [dict(c) for c in conflicts],
                 })
 
@@ -969,27 +1029,28 @@ class CompileService:
                 prepared.glossary, prepared.open_questions,
                 provenance_by_key, written, preserve_existing=candidate is not None,
                 glossary_limit=special["glossary"], question_limit=special["open_question"],
-                compile_batch_id=batch_id if candidate is not None else None)
+                compile_batch_id=batch_id)
             stats.update(derived)
             stats["conflicts_n"] = len(conflicts)
-            included = reused | {p["page_key"] for p in written}
-            finish_args = {}
+            included = {p["page_key"] for p in written}
+            manifest = await self._wdb.list_pages(artifact_id, revision=0)
             report = {}
             if candidate is not None:
-                manifest = await self._wdb.list_pages(artifact_id, revision=0)
-                finish_args = {"draft_toc": (artifact_id, compiled_tree(candidate, manifest, included), user)}
+                toc = compiled_tree(candidate, manifest, included)
+                conflicting_keys = {conflict["page_key"] for conflict in conflicts}
                 report["failed_toc_pages"] = [
-                    {k: p[k] for k in ("node_id", "title", "page_key")}
-                    for p in pages if p["page_key"] not in included
+                    {k: p[k] for k in ("node_id", "title", "page_key", "failure_reason") if k in p}
+                    for p in pages if p["page_key"] not in included and p["page_key"] not in conflicting_keys
                 ]
-                stats["reused_pages"] = len(reused)
+            else:
+                toc = derive_compile_toc(manifest, details.get("toc") or [])
 
-            done = await self._inputs.complete_batch(
+            await self._inputs.complete_batch(
                 batch_id,
                 {
                     "state": "completed",
                     "phase": "completed",
-                    "stats": {**prepared.stats, **stats},
+                    "stats": {**preparation_stats, **stats},
                     "progress": {
                         "batch": f"{total_batches}/{total_batches}",
                         "pages_done": int(stats["pages_written"]),
@@ -997,39 +1058,17 @@ class CompileService:
                     "conflicts": [dict(c) for c in conflicts],
                     **report,
                 },
-                row_count=int(stats["pages_written"]), **finish_args)
-            if done and candidate is None:
-                # completed 首次落目录草稿（66号批次1 Task 1.3）——completed
-                # 真落地才落 toc（cancel 抢先 False 时不写：页是部分态）。
-                await self._seed_draft_toc(artifact_id, details, user)
+                row_count=int(stats["pages_written"]), draft_toc=(artifact_id, toc, user))
             self._pop_cache_if_mine(artifact_id, batch_id)
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, WikiError) and exc.code == "invalid_compile_state" and not await self._is_writing(batch_id):
+                self._pop_cache_if_mine(artifact_id, batch_id)
+                return
             logger.exception("wiki 编译 writing 失败 artifact=%s", artifact_id)
             await self._fail(batch_id,
                              f"writing_failed:{type(exc).__name__}",
                              ("preparing", "writing"))
             self._pop_cache_if_mine(artifact_id, batch_id)
-
-    async def _seed_draft_toc(
-        self, artifact_id: str, details: dict[str, Any], user: str,
-    ) -> None:
-        """completed 钩子：rev0 manifest 派生带确认节名的 page_key 级目录 →
-        草稿行整体替换首落（expected_updated_at=None 跳锁通道——重编译的
-        新目录覆盖旧草稿；updated_by=批次 created_by）。
-
-        best-effort 降级（与质量 LLM 失败降级同口径）：completed 已终态，
-        首落失败仅日志不抛——resolve_toc 无行时按 ordinal 派生兜底，发布
-        不受阻；下次重编译自愈。manifest 取 rev0 全量（含未覆盖的旧
-        machine 页/manual 页——与发布派生兜底同口径，目录覆盖全部现存页）。"""
-        try:
-            manifest = await self._wdb.list_pages(artifact_id, revision=0)
-            toc = derive_compile_toc(manifest, details.get("toc") or [])
-            await self._wdb.upsert_draft_toc(
-                artifact_id, toc, updated_by=user)
-        except Exception:  # noqa: BLE001
-            logger.exception(
-                "wiki 编译 completed 目录草稿首落失败（发布按 ordinal 派生"
-                "兜底）artifact=%s", artifact_id)
 
     async def _write_one_topic_page(
         self, artifact_id: str, page: dict[str, Any],
@@ -1040,6 +1079,7 @@ class CompileService:
         written: list[dict[str, Any]],
         provenance_by_key: dict[str, list[Any]], *, material_limit: int | None = None,
         materials: dict[str, list[str]] | None = None, compile_batch_id: str | None = None,
+        require_existing: bool = False, rewrite: bool = False, known_page_keys: list[str],
     ) -> None:
         """单页写作子步（页生成→取材账→flags→origin 保护写），失败页跳过
         计数。参数多但均为热路径共享只读账——拆方法保 _run_writing 主干可读。"""
@@ -1048,18 +1088,28 @@ class CompileService:
         except WikiError:
             stats["failed_pages"] += 1
             return
+        baseline = await self._wdb.get_page(artifact_id, 0, key)
+        if baseline is None and require_existing:
+            page["failure_reason"] = "原页面已删除"
+            stats["failed_pages"] += 1
+            return
+        if baseline is not None and baseline.get("origin") == "manual":
+            conflicts.append({"page_key": key, "manual_title": baseline["title"],
+                              "machine_title": str(page["title"])})
+            return
         try:
+            proposed_keys = [p.get("page_key") or normalize_page_key(p["title"]) for p in pages if p is not page]
+            other_keys = [k for k in dict.fromkeys(proposed_keys + known_page_keys) if k != key]
             generated, supplied_ids = await self._generate_page(
                 artifact_id, page, digest, constraint, units_lookup,
-                clusters_by_id,
-                [p.get("page_key") or normalize_page_key(p["title"]) for p in pages
-                 if p is not page], material_limit=material_limit, materials=materials, page_key=key)
+                clusters_by_id, other_keys, material_limit=material_limit, materials=materials,
+                page_key=key, rewrite_batch_id=compile_batch_id if rewrite else None)
             if isinstance(generated, dict):
                 body = generated.get("body_md")
                 if not isinstance(body, str) or not body.strip():
                     raise ValueError("缺少 Markdown 正文")
                 fields = generated.get("frontmatter")
-                configured = {field["key"] for field in page["definition"]["metadata_fields"]}
+                configured = {field["key"] for field in page["definition"].get("metadata_fields", [])}
                 metadata = {k: v for k, v in fields.items() if k in configured} if isinstance(fields, dict) else {}
             else:
                 body, metadata = generated, {}
@@ -1095,9 +1145,10 @@ class CompileService:
             },
             body_md=str(body), provenance=provenance, flags=flags,
             ordinal=int(page["ordinal"]), user=user, preserve_existing="node_id" in page,
-            compile_batch_id=compile_batch_id,
+            compile_batch_id=compile_batch_id, baseline=baseline,
         )
-        if outcome == "reused":
+        if outcome == "candidate_too_large":
+            page["failure_reason"] = "更新建议超出暂存容量"
             stats["failed_pages"] += 1
             return
         if outcome == "conflict":
@@ -1108,10 +1159,18 @@ class CompileService:
                 "machine_title": str(page["title"]),
             })
             return
-        stats["pages_written"] += 1
+        if outcome == "candidate":
+            stats["page_candidates"] += 1
+        elif outcome == "reused":
+            stats["reused_pages"] += 1
+        else:
+            stats["pages_written"] += 1
+        if outcome in ("candidate", "reused") and baseline is not None:
+            # Quality checks use the draft that readers can actually see.
+            body, provenance = baseline["body_md"], baseline["provenance"]
         provenance_by_key[key] = provenance
         written.append({
-            "page_key": key, "title": str(page["title"]),
+            "page_key": key, "title": baseline["title"] if outcome in ("candidate", "reused") and baseline else str(page["title"]),
             "summary": blockquote_of(str(body)),
         })
 
@@ -1146,22 +1205,21 @@ class CompileService:
         constraint: str, units_lookup: dict[str, Any],
         clusters_by_id: dict[str, Cluster], other_keys: list[str], *,
         material_limit: int | None, materials: dict[str, list[str]] | None, page_key: str,
+        rewrite_batch_id: str | None = None,
     ) -> tuple[str | dict[str, Any], list[str] | None]:
-        """单页 LLM 写作：system=四节模板+全局目录+可用页键+批间约束；user=
-        页参数+簇取材素材（build_cluster_context 12×800 字/簇）。幂等键含
-        全部有效载荷（约束变化 → 新键，同语料重跑命中缓存）。"""
+        """按本批页型、目录约束和实际选中的切片生成单页正文及属性。"""
         payload = {
             "title": str(page["title"]),
             "page_type": str(page.get("page_type") or "topic"),
             "toc": digest,
             "page_keys": other_keys, "constraints": constraint,
         }
-        definition = page.get("definition")
-        system = CUSTOM_PAGE_SYSTEM if definition else PAGE_SYSTEM_HEAD
+        definition = page["definition"]
+        structured = material_limit is not None
+        system = PAGE_SYSTEM_HEAD + (PAGE_JSON_OUTPUT if structured else "只输出 Markdown 正文。")
         system += "\n\n全局目录：\n" + digest
-        if definition:
-            payload["definition"] = definition
-            system += "\n\n页型定义\n" + json.dumps(definition, ensure_ascii=False)
+        payload["definition"] = definition
+        system += "\n\n页型定义\n" + json.dumps(definition, ensure_ascii=False)
         if other_keys:
             system += ("\n\n可用页键清单（相关页面双链只准用这些键）：\n"
                        + "、".join(other_keys))
@@ -1186,7 +1244,9 @@ class CompileService:
                 materials[page_key] = supplied_ids
         payload["context"] = context_text
         user_content = user_head + (context_text or "（无素材——只写目录性概述，不编造引用）")
-        output_type = "json_object" if definition else "text"
+        output_type = "json_object" if structured else "text"
+        if rewrite_batch_id is not None:
+            payload["rewrite_batch_id"] = rewrite_batch_id
         idem = _generation_key("wiki-page", PAGE_PROMPT_VERSION, output_type, payload)
         result = await self._generate(
             artifact_id,
@@ -1195,7 +1255,7 @@ class CompileService:
             expected_output_type=output_type,
             idempotency_key=idem, pipeline_stage="wiki_compile",
         )
-        if definition:
+        if structured:
             if not isinstance(result, dict):
                 raise ValueError("页型正文输出必须是 JSON 对象")
             return result, supplied_ids

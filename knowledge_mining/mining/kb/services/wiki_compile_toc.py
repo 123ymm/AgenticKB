@@ -39,7 +39,8 @@ def model_candidate(raw: Any, cluster_ids: set[str], page_types: list[str]) -> d
             "toc_candidate": candidate}
 
 
-def validate_candidate(value: Any, details: dict[str, Any], *, confirm: bool) -> dict[str, Any]:
+def validate_candidate(value: Any, details: dict[str, Any], *, confirm: bool,
+                       manifest: list[dict[str, Any]]) -> dict[str, Any]:
     try:
         candidate = validate_tree(value, candidate=True)
     except ValueError as exc:
@@ -51,17 +52,25 @@ def validate_candidate(value: Any, details: dict[str, Any], *, confirm: bool) ->
         raise WikiError("invalid_toc")
     clusters = {c["cluster_id"] for c in details.get("toc_clusters", [])}
     types = set(details.get("toc_page_types", []))
-    original = {p["node_id"]: p.get("page_key")
-                for p in walk_pages(details["toc_candidate"]["nodes"])}
+    existing = {p["page_key"]: p for p in manifest}
+    titles = {p["title"] for p in manifest}
+    reserved = set(existing)
     for page in pages:
         if page["page_type"] not in types:
             raise WikiError(f"invalid_toc_shape:页型不可用于普通待写页：{page['page_type']}")
         if any(cid not in clusters for cid in page["cluster_ids"]):
             raise WikiError(f"invalid_toc_shape:页面「{page['title']}」引用了未纳入本批目录的素材簇")
-        if page.get("page_key") != original.get(page["node_id"]):
-            raise WikiError("invalid_toc_shape:候选页面关联的页面键不能修改")
+        if key := page.get("page_key"):
+            target = existing.get(key)
+            if target is None or target["page_type"] in SPECIAL_TYPES:
+                raise WikiError(f"invalid_toc_shape:「{page['title']}」关联的已有页面不可用，请重新选择")
         if confirm and (not page["title"] or not page["cluster_ids"]):
             raise WikiError(f"invalid_toc_shape:请为「{page['title'] or '未命名页面'}」填写标题并选择素材簇")
+        if confirm and not key:
+            base = normalize_page_key(page["title"])
+            if not page.get("create_new") and (base in reserved or page["title"] in titles):
+                raise WikiError(f"invalid_toc_shape:「{page['title']}」与已有页面或同批页面重名，请关联已有页面或选择「新建页面」")
+            reserved.add(base)
     return candidate
 
 
@@ -84,6 +93,7 @@ def allocate_keys(candidate: dict[str, Any], manifest: list[dict[str, Any]]) -> 
     for page in pages:
         if "page_key" in page:
             continue
+        page.pop("create_new", None)
         base = normalize_page_key(page["title"])
         key = base
         index = 2

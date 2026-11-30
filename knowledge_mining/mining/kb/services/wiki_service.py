@@ -366,7 +366,7 @@ class WikiService:
         await self._wdb.ensure_draft(artifact_id)
         return artifact
 
-    async def _recompute_all_links(self, artifact_id: str) -> None:
+    async def _recompute_all_links(self, artifact_id: str, *, compile_batch_id: str | None = None) -> None:
         """全量重算 rev0 边表：get_page 拿全页（含 body_md/frontmatter——
         list_pages 是不含 body_md 的轻量清单）→ compute_page_edges（alias 归一
         + broken 全局一致）→ 逐页 replace_page_links。
@@ -375,6 +375,9 @@ class WikiService:
         的纯派生数据，下次任一页写自愈）。
         TODO：200 页上限下单次页写 O(N) 往返、N 页全编 O(N²)，内网 RTT 会放
         大；终态优化 = WikiDB 增 replace_links_bulk 单事务批量替换。"""
+        if compile_batch_id is not None:
+            await self._wdb.recompute_compile_links(artifact_id, compile_batch_id)
+            return
         listing = await self._wdb.list_pages(artifact_id, revision=0)
         pages: list[dict[str, Any]] = []
         for meta in listing:

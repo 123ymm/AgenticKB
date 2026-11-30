@@ -110,6 +110,7 @@
         :clusters="status.toc_clusters ?? []"
         :page-types="status.toc_page_types ?? []"
         :type-labels="status.toc_type_labels ?? {}"
+        :existing-pages="status.toc_existing_pages ?? []"
         :can-write="canWrite"
         :busy="workflowBusy || !!settingsView"
         @save="saveCandidate"
@@ -164,6 +165,10 @@
           </el-tooltip>
           <el-button v-if="canWrite" size="small" :disabled="!sources.length || workflowBusy"
             @click="openSettings('start')">高级参数</el-button>
+          <el-button v-if="canWrite && status?.can_rewrite" :disabled="workflowBusy" size="small"
+            data-test="wiki-rewrite-pages" @click="openSettings('rewrite')">沿用目录重新写作</el-button>
+          <el-button v-if="canWrite && status?.page_candidate_batches?.length" size="small"
+            data-test="wiki-review-page-candidates" @click="reviewingCandidates = true">审阅页面更新</el-button>
           <span class="wiki-compile__hint">{{ idleHint }}</span>
         </div>
         <WikiCompileReport v-if="status && isTerminal" :status="status" />
@@ -197,7 +202,11 @@
     </section>
     <slot v-if="state !== 'awaiting_clusters'" name="page-types" />
     <WikiCompileSettingsDialog v-if="settingsView && settingsMode" :settings="settingsView" :mode="settingsMode"
+      :rewrite-scope="status?.rewrite_scope"
       :busy="workflowBusy" @close="settingsView = null" @submit="submitSettings" />
+    <WikiPageCandidateReview v-if="reviewingCandidates && status?.page_candidate_batches?.length"
+      :artifact-id="artifactId" :batches="status.page_candidate_batches"
+      @close="reviewingCandidates = false" @applied="emit('changed')" />
   </div>
 </template>
 
@@ -213,6 +222,7 @@ import { usePolling } from '@/composables/usePolling'
 import WikiCompileReport from './WikiCompileReport.vue'
 import WikiCandidateEditor from './WikiCandidateEditor.vue'
 import WikiCompileSettingsDialog from './WikiCompileSettingsDialog.vue'
+import WikiPageCandidateReview from './WikiPageCandidateReview.vue'
 import WikiDirectoryTree from './WikiDirectoryTree.vue'
 import WikiTocEditor from './WikiTocEditor.vue'
 import type { KbSummary } from '@/types/kb'
@@ -263,9 +273,11 @@ const cancelling = ref(false)
 const advancing = ref(false)
 const loadingSettings = ref(false)
 const candidateEditor = ref<InstanceType<typeof WikiCandidateEditor> | null>(null)
-type SettingsMode = 'start' | 'recluster' | 'generate-toc' | 'regenerate-toc'
+type SettingsMode = 'start' | 'recluster' | 'generate-toc' | 'regenerate-toc' | 'rewrite'
 const settingsMode = ref<SettingsMode>()
 const settingsView = ref<WikiCompileSettings | null>(null)
+const reviewingCandidates = ref(false)
+watch(() => props.artifactId, () => { reviewingCandidates.value = false; settingsView.value = null })
 const clusterPage = ref(1)
 const clusterPageSize = 10
 const visibleClusters = computed(() => (status.value?.clusters ?? []).slice(
@@ -509,6 +521,9 @@ async function openSettings(mode: SettingsMode): Promise<void> {
   try {
     const settings = await api.wikiCompileSettings(aid)
     if (aid !== props.artifactId) return
+    if (mode === 'rewrite' && status.value?.compile_config_snapshot) {
+      settings.config = status.value.compile_config_snapshot
+    }
     settingsMode.value = mode
     settingsView.value = settings
   } catch (error) { await actionFailed('读取编译参数失败', error) } finally {
@@ -520,9 +535,30 @@ async function submitSettings(config: WikiCompileConfig, directoryInstruction?: 
   const mode = settingsMode.value
   const settings = settingsView.value
   if (!mode || !settings) return
-  const ok = mode === 'start' ? await startCompile({ config, schema_token: settings.schema_token })
-    : await advance(mode, { config, schema_token: settings.schema_token, directory_instruction: directoryInstruction })
+  const params = { config, schema_token: settings.schema_token }
+  const ok = mode === 'start' ? await startCompile(params)
+    : mode === 'rewrite' ? await rewritePages(params)
+      : await advance(mode, { ...params, directory_instruction: directoryInstruction })
   if (ok) settingsView.value = null
+}
+
+async function rewritePages(options: Pick<WikiCompileStagePayload, 'config' | 'schema_token'>): Promise<boolean> {
+  const current = status.value
+  if (!current?.can_rewrite || advancing.value) return false
+  const artifact = props.artifactId
+  advancing.value = true
+  try {
+    const next = await api.rewriteWikiPages(artifact, current.batch_id, options)
+    if (artifact !== props.artifactId) return false
+    applyStatus({ ...next, compile_config_snapshot: options.config })
+    emit('changed')
+    return true
+  } catch (error) {
+    await actionFailed('开始重新写作失败', error)
+    return false
+  } finally {
+    advancing.value = false
+  }
 }
 
 async function advance(action: WikiCompileAction,

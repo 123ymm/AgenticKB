@@ -216,6 +216,65 @@ async def test_compile_stage_freeze_and_cancelled_page_write_guard(async_pool) -
     assert [p["page_key"] for p in await wdb.list_pages(aid, revision=0)] == ["written"]
 
 
+async def test_page_update_candidates_apply_keep_and_stale_checks(async_pool) -> None:
+    from knowledge_mining.mining.kb.services.artifact_service import ArtifactService
+
+    adb, wdb, aid = await _make_wiki(async_pool)
+    artifact = await adb.get_artifact(aid)
+    owner = artifact["owner_user_id"]
+    await KbDB(async_pool).bind_domain(user_id=owner, domain=artifact["domain_id"])
+    service = ArtifactService(adb)
+    user = {"id": owner, "site_role": "user"}
+    inputs = CompileInputsDB(async_pool)
+
+    async def authorize(conn, art):
+        await service._assert_role(user, aid, "owner", "editor", locked_artifact=art, conn=conn)
+
+    actual = {}
+    for key in ("apply", "keep", "stale"):
+        actual[key] = await wdb.upsert_page(aid, page_key=key, title=key, body_md="原正文", origin="machine", ordinal=7)
+    manual = await wdb.upsert_page(aid, page_key="manual", title="人工页", body_md="原正文", origin="manual")
+    row = await adb.create_batch(aid, channel="wiki_compile", file_name="", sheet_name="", row_count=0, created_by=owner)
+    batch_id = row["batch_id"]
+    await inputs.update_batch_details(batch_id, {"state": "writing"})
+    proposed = {"title": "新标题", "page_type": "topic", "body_md": "新正文 [[manual|参照]]",
+                "flags": {}, "frontmatter": {"aliases": ["新标题"]}, "provenance": []}
+    for key, page in actual.items():
+        assert await wdb.stage_page_candidate(aid, batch_id, key, page["updated_at"], proposed) == "candidate"
+    assert await wdb.stage_page_candidate(aid, batch_id, "manual", manual["updated_at"], proposed) == "conflict"
+    unavailable = (await wdb.read_page_candidates(aid, batch_id))["candidates"]
+    assert {item["status"] for item in unavailable} == {"unavailable"}
+    with pytest.raises(WikiError, match="invalid_compile_state"):
+        await wdb.decide_page_candidate(aid, batch_id, unavailable[0]["candidate_id"], owner,
+                                         "apply", actual["apply"]["updated_at"], authorize)
+    assert await inputs.complete_batch(batch_id, {"state": "completed"}, row_count=0)
+    assert (await inputs.page_candidate_batches(aid))[0]["candidate_count"] == 3
+    assert any(issue["code"] == "unapplied_page_candidates" for issue in await wdb.draft_diagnostics(aid))
+    review = {item["page_key"]: item for item in (await wdb.read_page_candidates(aid, batch_id))["candidates"]}
+    candidate_id = review["apply"]["candidate_id"]
+    detail = await wdb.read_page_candidates(aid, batch_id, candidate_id)
+    assert detail["before"]["body_md"] == "原正文"
+    assert detail["after"]["body_md"] == proposed["body_md"]
+    assert (await wdb.get_page(aid, 0, "apply"))["body_md"] == "原正文"
+    with pytest.raises(WikiError, match="page_candidate_stale"):
+        await wdb.decide_page_candidate(aid, batch_id, candidate_id, owner, "apply", None, authorize)
+    applied = await wdb.decide_page_candidate(aid, batch_id, candidate_id, owner, "apply", actual["apply"]["updated_at"], authorize)
+    assert applied["status"] == "applied"
+    page = await wdb.get_page(aid, 0, "apply")
+    assert (page["title"], page["body_md"], page["ordinal"], page["origin"]) == (
+        "新标题", proposed["body_md"], 7, "machine")
+    assert (await wdb.list_links(aid, revision=0, page_key="apply"))[0]["to_page"] == "manual"
+    await wdb.decide_page_candidate(aid, batch_id, candidate_id, owner, "apply", actual["apply"]["updated_at"], authorize)
+    assert (await wdb.get_page(aid, 0, "apply"))["updated_at"] == page["updated_at"]
+    kept = await wdb.decide_page_candidate(aid, batch_id, review["keep"]["candidate_id"], owner, "keep", None, authorize)
+    assert kept["status"] == "kept" and (await wdb.get_page(aid, 0, "keep"))["body_md"] == "原正文"
+    await wdb.upsert_page(aid, page_key="stale", title="人工修订", body_md="手工正文", origin="manual")
+    with pytest.raises(WikiError, match="page_candidate_stale"):
+        await wdb.decide_page_candidate(aid, batch_id, review["stale"]["candidate_id"], owner,
+                                         "apply", actual["stale"]["updated_at"], authorize)
+    assert (await wdb.get_page(aid, 0, "stale"))["body_md"] == "手工正文"
+
+
 async def test_custom_type_with_legacy_snapshot_checkout_and_discard(async_pool) -> None:
     adb, wdb, aid = await _make_wiki(async_pool, default_blocks=True)
     raw = "# 旧主题页\n\n> 概述\n\n## 核心事实\n\n结论。\n"

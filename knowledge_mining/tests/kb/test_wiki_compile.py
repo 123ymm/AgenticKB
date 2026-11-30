@@ -329,16 +329,17 @@ class FakeCompileInputsDB:
         details = self.batch_details.get(batch_id)
         if details is None or details.get("state") != "writing":
             return False
-        self.batch_details[batch_id] = {**details, **patch}
-        for b in self.batches:
-            if b["batch_id"] == batch_id:
-                b["row_count"] = int(row_count)
         if draft_toc is not None:
             from knowledge_mining.mining.kb.db_wiki_toc import merge_compiled_tree
             aid, generated, user = draft_toc
             prior = await self.wdb.get_draft_toc(aid)
-            await self.wdb.upsert_draft_toc(aid, merge_compiled_tree(prior["toc"] if prior else None,
-                                                                    generated), updated_by=user)
+            final = merge_compiled_tree(prior["toc"] if prior else None, generated)
+            if not prior or prior["toc"] != final:
+                await self.wdb.upsert_draft_toc(aid, final, updated_by=user)
+        self.batch_details[batch_id] = {**details, **patch}
+        for b in self.batches:
+            if b["batch_id"] == batch_id:
+                b["row_count"] = int(row_count)
         return True
 
     async def latest_compile_batch(self, artifact_id: str) -> dict | None:
@@ -350,6 +351,16 @@ class FakeCompileInputsDB:
         latest = max(rows, key=lambda b: (b["created_at"], b["batch_id"]))
         return {**dict(latest),
                 "details": dict(self.batch_details.get(latest["batch_id"], {}))}
+
+    async def page_candidate_batches(self, artifact_id: str) -> list[dict]:
+        result = []
+        for batch in reversed(self.batches):
+            details = self.batch_details.get(batch["batch_id"], {})
+            if (batch["artifact_id"] == artifact_id and details.get("page_candidates")
+                    and details.get("state") in ("completed", "failed", "cancelled")):
+                result.append({"batch_id": batch["batch_id"], "created_at": batch["created_at"],
+                               "state": details["state"], "candidate_count": len(details["page_candidates"])})
+        return result[:20]
 
     async def batch_state(self, batch_id: str) -> dict | None:
         """单批读取（含 details）——F1 僵尸停止位数据源。"""
@@ -543,8 +554,10 @@ async def test_tree_candidate_persists_edits_and_writes_selected_type(env):
     await _bind(env, "kb-2")
     cid = _cluster_id(all_units)
     schema = await env.wdb.get_schema(WID, draft=True)
-    schema["schema"]["page_types"].append({"key": "faq", "name": "常见问题", "blocks": [
-        {"key": "answer", "name": "解答", "required": True}], "metadata_fields": [
+    schema["schema"]["page_types"].append({"key": "faq", "name": "常见问题",
+        "generation_instruction": "先概括供电条件", "blocks": [
+        {"key": "answer", "name": "解答", "required": True, "rules": {
+            "wiki_links": "inline", "link_instruction": "关键词使用实际配置项名称"}}], "metadata_fields": [
         {"key": "question", "name": "问题", "required": True, "type": "text"}]})
     await env.wdb.save_schema(WID, schema["schema"], expected_updated_at=schema["updated_at"], updated_by="u-alice")
     env.gen.queue = [{"toc": {"format_version": 2, "nodes": [{"type": "group", "title": "运维", "children": [
@@ -583,10 +596,31 @@ async def test_tree_candidate_persists_edits_and_writes_selected_type(env):
     assert batch["details"]["stats"]["pages_written"] == 1
     page = await env.wdb.get_page(WID, 0, "供电常见问题")
     assert page["page_type"] == "faq" and page["frontmatter"]["question"] == "怎么配置？"
+    system_prompt = env.gen.calls[-2]["messages"][0]["content"]
+    assert "先概括供电条件" in system_prompt and "关键词使用实际配置项名称" in system_prompt
     result = (await env.wdb.get_draft_toc(WID))["toc"]
     assert result["nodes"][0]["children"][0]["children"][0] == {
         "node_id": leaf["node_id"], "type": "page", "page_key": "供电常见问题",
     }
+
+
+async def test_directory_confirmation_requires_explicit_target_on_page_collision():
+    from knowledge_mining.mining.kb.services.wiki_compile_toc import allocate_keys, validate_candidate
+
+    manifest = [{"page_key": "supply", "title": "供电", "page_type": "topic"}]
+    details = {"toc_page_types": ["topic"], "toc_clusters": [{"cluster_id": "c1"}]}
+    leaf = {"type": "page", "node_id": "p1", "title": "供电", "page_type": "topic", "cluster_ids": ["c1"]}
+    toc = {"format_version": 2, "nodes": [leaf]}
+    with pytest.raises(WikiError, match="请选择|请关联"):
+        validate_candidate(toc, details, confirm=True, manifest=manifest)
+    assert validate_candidate(toc, details, confirm=False, manifest=manifest)["nodes"][0] == leaf
+    leaf["page_key"] = "supply"
+    assert validate_candidate(toc, details, confirm=True, manifest=manifest)["nodes"][0]["page_key"] == "supply"
+    del leaf["page_key"]
+    leaf["create_new"] = True
+    candidate = validate_candidate(toc, details, confirm=True, manifest=manifest)
+    allocate_keys(candidate, manifest)
+    assert candidate["nodes"][0]["page_key"] != "supply"
 
 
 async def test_staged_compile_reuses_clusters_and_restores_saved_candidate(env, monkeypatch):
@@ -626,7 +660,7 @@ async def test_staged_compile_reuses_clusters_and_restores_saved_candidate(env, 
     clustered = await _wait_state(env, "awaiting_clusters")
     assert len(calls) == 2 and calls[-1]["assignment_threshold"] == 0.7
     glossary = [{"term": term} for term in ("设备", "机框")]
-    questions = [{"question": question} for question in ("如何启动？", "如何关机？")]
+    questions = [{"question": question} for question in ("如何启动？", "如何关机？", "如何复位？")]
     env.gen.queue = [_toc_json(["聚类页面"], cid, glossary=glossary, open_questions=questions)]
     config = {**config, "toc_target_pages": 2}
     drop_prepare_cache(WID)
@@ -644,7 +678,7 @@ async def test_staged_compile_reuses_clusters_and_restores_saved_candidate(env, 
 
     first = await _wait_state(env, "awaiting_toc")
     writing = {**config, "pages_per_batch": 1, "writing_units_per_cluster": 16,
-               "special_page_limits": {"glossary": 1, "open_question": 1}}
+               "special_page_limits": {"glossary": 1, "open_question": 2}}
     reused = await advance("regenerate-toc", first, writing)
     assert reused.status_code == 200 and reused.json()["rerun_from"] == "writing_pages"
     saved_batch = await _wait_state(env, "awaiting_toc")
@@ -668,7 +702,8 @@ async def test_staged_compile_reuses_clusters_and_restores_saved_candidate(env, 
     assert ready["details"]["compile_config_snapshot"] == writing
     assert ready["batch_id"] != saved_batch["batch_id"] and len(calls) == 2
 
-    env.gen.queue = [_page_body("手动编辑后的页面", refs=("u0",), broken=False), _QUALITY_OK]
+    env.gen.queue = [{"body_md": _page_body("手动编辑后的页面", refs=("u0",), broken=False),
+                      "frontmatter": {}}, _QUALITY_OK]
     confirmed = await env.client.post(f"{url}/toc", json={
         "batch_id": ready["batch_id"], "toc_version": 1, "toc": candidate,
     })
@@ -676,8 +711,35 @@ async def test_staged_compile_reuses_clusters_and_restores_saved_candidate(env, 
     completed = await _wait_state(env, "completed")
     details = completed["details"]
     assert len(details["writing_materials"]["手动编辑后的页面"]) == 16
-    assert details["stats"]["glossary_limit"] == details["stats"]["open_question_limit"] == 1
-    assert details["stats"]["glossary_pages"] == details["stats"]["open_question_pages"] == 1
+    writing_prompt = env.gen.calls[-2]["messages"][1]["content"]
+    assert all(f"[[src:u{i}]]" in writing_prompt for i in range(16))
+    assert details["stats"]["glossary_limit"] == details["stats"]["glossary_pages"] == 1
+    assert details["stats"]["open_question_limit"] == details["stats"]["open_question_pages"] == 2
+
+    title = "手动编辑后的页面"
+    original = await env.wdb.get_page(WID, 0, title)
+    original_toc = await env.wdb.get_draft_toc(WID)
+    env.gen.queue = [{"body_md": _page_body(title, refs=("u0",), broken=False) + "\n\n重新写作的正文",
+                      "frontmatter": {}}, _QUALITY_OK]
+    settings = (await env.client.get(f"{url}/settings")).json()
+    status = (await env.client.get(f"{url}/status")).json()
+    assert status["can_rewrite"] and status["rewrite_scope"]["machine_pages"] == 1
+    rewritten = await env.client.post(f"{url}/{completed['batch_id']}/rewrite", json={
+        "schema_token": settings["schema_token"], "config": writing,
+    })
+    assert rewritten.status_code == 200, rewritten.text
+    result = await _wait_state(env, "completed")
+    assert result["batch_id"] != completed["batch_id"]
+    assert result["details"]["stats"]["page_candidates"] == 1
+    assert result["details"]["stats"]["pages_written"] == 0
+    assert await env.wdb.get_page(WID, 0, title) == original
+    assert await env.wdb.get_draft_toc(WID) == original_toc
+    assert len(calls) == 2 and env.gen.calls[-2]["expected_output_type"] == "json_object"
+    assert env.gen.calls[-2]["idempotency_key"] != env.gen.calls[-4]["idempotency_key"]
+    review = (await env.client.get(f"{url}/{result['batch_id']}/page-candidates")).json()["candidates"]
+    detail = (await env.client.get(f"{url}/{result['batch_id']}/page-candidates/{review[0]['candidate_id']}")).json()
+    assert detail["before"]["body_md"] == original["body_md"]
+    assert "重新写作的正文" in detail["after"]["body_md"]
 
 
 async def test_full_state_machine_happy_path(env):
@@ -777,10 +839,14 @@ async def test_cancel_awaiting_toc(env):
         await env.compile_svc.cancel(_user("u-alice"), WID)
 
 
-async def test_cancel_writing_stops_at_batch_boundary(env):
-    """writing 中途取消：批边界读 details.state=cancelled 即停——第 2 批首页
-    调用被 gate 卡住时 cancel，放行后第 2 批写完、第 3 批边界退出；终态
-    cancelled 且无 completed 覆写。"""
+async def _drain_compile_jobs() -> None:
+    from knowledge_mining.mining.kb.services.wiki_compile_service import _COMPILE_TASKS
+
+    await asyncio.wait_for(asyncio.gather(*list(_COMPILE_TASKS)), timeout=5)
+
+
+async def test_cancel_writing_blocks_inflight_page(env):
+    """A model response after cancellation cannot write its page or complete the batch."""
     titles = [f"页{i}" for i in range(51)]        # 3 批：25/25/1
     all_units = _seed_corpus(env, per_kb=26)       # 12+... 需 ≥ 簇成员引用
     await _bind_all(env)
@@ -809,20 +875,14 @@ async def test_cancel_writing_stops_at_batch_boundary(env):
     assert _details(await env.inputs.latest_compile_batch(WID))["state"] \
         == "cancelled"
     env.gen.release_gate()
-    # 等第 2 批写完（pages_written 稳定 50）——批 3 边界读到 cancelled 即退出
-    settle = loop.time() + 5.0
-    det = {}
-    while loop.time() < settle:
-        det = _details(await env.inputs.latest_compile_batch(WID))
-        if det.get("stats", {}).get("pages_written") == 50:
-            break
-        await asyncio.sleep(0.001)
-    await asyncio.sleep(0.01)   # 让批 3 边界检查与 finally 收尾跑完
+    await _drain_compile_jobs()
     batch = await env.inputs.latest_compile_batch(WID)
     det = _details(batch)
-    assert det["state"] == "cancelled", det         # completed 未覆写
-    assert det["stats"]["pages_written"] == 50, det  # 批1+批2；批3 未开写
-    assert det["progress"] == {"batch": "2/3", "pages_done": 50}, det
+    assert det["state"] == "cancelled", det
+    assert det["stats"]["pages_written"] == 25, det
+    assert det["progress"] == {"batch": "1/3", "pages_done": 25}, det
+    assert await env.wdb.get_page(WID, 0, "页25") is None
+    assert len(env.gen.calls) == 27
     assert batch["row_count"] == 0                  # complete_batch 未执行
 
 
@@ -857,12 +917,10 @@ async def test_zombie_writing_cross_round_stops_and_keeps_new_cache(env):
         == "cancelled"
     assert WID not in _PREPARE_CACHE       # F7：cancel 即释放本批缓存
 
-    # 立刻开新轮（旧僵尸仍在飞——守卫按 DB 在飞判定=旧批已 cancelled，放行；
-    # 进程内 in-flight 键不作前置）。队列：新 TOC 在前（call 28 消费），随后
-    # 25 条僵尸素材供旧任务批 2 放行后消费，最后新轮写作素材。
+    # 新批可先生成目录。旧任务会收到迟到的响应但停止写入。
     env.gen.queue = (
         [_toc_json(["新页A"], cid)]
-        + [_page_body("僵尸页", broken=False) for _ in range(25)]
+        + [_page_body("僵尸页", broken=False)]
         + [_page_body("新页A", broken=False), _quality("新页A", "新页A")])
     r2 = await _start(env)
     new_id = str(r2["batch_id"])
@@ -871,17 +929,11 @@ async def test_zombie_writing_cross_round_stops_and_keeps_new_cache(env):
     assert _PREPARE_CACHE[WID].batch_id == new_id
 
     env.gen.release_gate()
-    # 旧僵尸：写完批 2（25 条僵尸素材）→ 批 3 边界读**本批** state=cancelled 停
-    settle = loop.time() + 5.0
-    while loop.time() < settle:
-        old_det = env.inputs.batch_details[old_id]
-        if old_det.get("stats", {}).get("pages_written") == 50:
-            break
-        await asyncio.sleep(0.001)
-    await asyncio.sleep(0.02)               # 让批 3 边界检查与 finally 收尾跑完
+    await _drain_compile_jobs()
 
     old_now = await env.inputs.batch_state(old_id)
     assert _details(old_now)["state"] == "cancelled"   # 未被 completed 覆写
+    assert await env.wdb.get_page(WID, 0, "页25") is None
     assert old_now["row_count"] == 0
     assert _PREPARE_CACHE[WID].batch_id == new_id      # 僵尸未抹新轮缓存
 
@@ -922,19 +974,13 @@ async def test_cancel_after_last_batch_skips_quality(env):
         == "cancelled"
     env.gen.release_gate()
 
-    settle = loop.time() + 5.0              # 等末页写完+批后处理+复查退出
-    while loop.time() < settle:
-        det = _details(await env.inputs.latest_compile_batch(WID))
-        if det.get("stats", {}).get("pages_written") == 3:
-            break
-        await asyncio.sleep(0.001)
-    await asyncio.sleep(0.02)
-
+    await _drain_compile_jobs()
     batch = await env.inputs.latest_compile_batch(WID)
     det = _details(batch)
     assert det["state"] == "cancelled"      # F8 复查拦下 completed
-    assert det["stats"]["pages_written"] == 3
-    assert det["progress"] == {"batch": "1/1", "pages_done": 3}
+    assert det["stats"]["pages_written"] == 2
+    assert det["progress"] == {"batch": "1/1", "pages_done": 2}
+    assert await env.wdb.get_page(WID, 0, "页C") is None
     assert batch["row_count"] == 0
     assert len(env.gen.calls) == 4          # 质量 LLM 调用未发生
     assert det["stats"].get("glossary_pages") is None   # 专页未生成
@@ -1240,8 +1286,8 @@ async def test_failed_page_skipped_and_counted(env):
 
 # ------------------------------------------------------------ origin 保护
 
-async def test_origin_protection_manual_skip_machine_overwrite(env):
-    """manual 撞键 → 跳过 + conflicts 账；machine 同键 → 覆盖（重编译语义）。"""
+async def test_origin_protection_skips_manual_and_stages_machine_page(env):
+    """人工页跳过，机器页生成待确认的建议。"""
     titles = ["页A", "页B", "页C"]
     all_units = _seed_corpus(env)
     await _bind_all(env)
@@ -1255,7 +1301,7 @@ async def test_origin_protection_manual_skip_machine_overwrite(env):
         origin="machine", updated_by="system")
     env.gen.queue = [
         _toc_json(titles, cid),
-        _page_body("页A"), _page_body("页B"), _page_body("页C"),
+        _page_body("页B"), _page_body("页C"),
         _quality("页A", "页C")]
     await _start(env)
     await _wait_state(env, "awaiting_toc")
@@ -1267,15 +1313,17 @@ async def test_origin_protection_manual_skip_machine_overwrite(env):
     # manual 页未被触碰
     page_a = await env.wdb.get_page(WID, 0, "页A")
     assert page_a["origin"] == "manual" and page_a["body_md"] == "人工正文"
-    # machine 页被覆盖
+    # 机器页原正文保留，候选可以单独读出。
     page_b = await env.wdb.get_page(WID, 0, "页B")
-    assert page_b["origin"] == "machine" and page_b["body_md"] != "旧正文"
+    assert page_b["origin"] == "machine" and page_b["body_md"] == "旧正文"
+    assert det["page_candidates"]["candidate-页B"]["after"]["body_md"] == _page_body("页B")
     # conflicts 账
     assert det["conflicts"] == [
         {"page_key": "页A", "manual_title": "人工维护页A",
          "machine_title": "页A"}]
     assert det["stats"]["conflicts_n"] == 1
-    assert det["stats"]["pages_written"] == 2   # 页A 跳过
+    assert det["stats"]["pages_written"] == 1
+    assert det["stats"]["page_candidates"] == 1
 
 
 # ------------------------------------------------------------ 引用校验
@@ -1561,11 +1609,9 @@ async def test_completed_writes_draft_toc(env):
     ]}
 
 
-async def test_recompile_replaces_toc(env):
-    """Task 1.3：重编译 completed → toc 行被新目录整体替换（跳锁通道：
-    旧节名消失、新节名按新确认节序生效）。旧 machine 页未被覆盖（rev0
-    累积语义）仍进 manifest，按其 ordinal 归入新节序同位置的节——与发布
-    派生兜底同口径（目录永远覆盖全部现存页）。"""
+async def test_recompile_appends_unassigned_pages_without_replacing_toc(env):
+    from knowledge_mining.mining.kb.db_wiki_toc import toc_view
+
     all_units = _seed_corpus(env)
     await _bind_all(env)
     cid = _cluster_id(all_units)
@@ -1594,15 +1640,13 @@ async def test_recompile_replaces_toc(env):
     toc2 = _details(await env.inputs.latest_compile_batch(WID))["toc"]
     await _confirm(env, toc2)
     await _wait_state(env, "completed")
-    # 整体替换：旧节「第一版」消失；旧页 页A 保留归入新节序 0 的「第二版」
-    assert env.wdb.draft_tocs[WID]["toc"] == {"sections": [
-        {"section_title": "第二版", "page_keys": ["页A", "页B"]}]}
+    assert toc_view(env.wdb.draft_tocs[WID]["toc"])["sections"] == [
+        {"section_title": "第一版", "page_keys": ["页A"]},
+        {"section_title": "待归类", "page_keys": ["页B"]},
+    ]
 
 
-async def test_completed_toc_seed_failure_keeps_completed(env):
-    """审查 I-1：toc 首落 best-effort 契约锁定——upsert_draft_toc 抛异常
-    （真实场景=存储故障）时批次仍 completed 落地：state=completed、无
-    error、row_count 不回退；toc 行不落（发布按 ordinal 派生兜底）。"""
+async def test_toc_storage_failure_leaves_written_pages_and_fails_batch(env):
     all_units = _seed_corpus(env)
     await _bind_all(env)
     cid = _cluster_id(all_units)
@@ -1618,52 +1662,15 @@ async def test_completed_toc_seed_failure_keeps_completed(env):
         calls["n"] += 1
         raise RuntimeError("toc storage down")
 
-    env.wdb.upsert_draft_toc = _boom        # 实例级打桩（fixture 函数级无污染）
+    env.wdb.upsert_draft_toc = _boom
     await _confirm(env, toc)
-    batch = await _wait_state(env, "completed")
-    det = _details(batch)
-    # error 用 get（completed 路径从不写该键——status 端点同口径）
-    assert det["state"] == "completed" and det.get("error") is None
-    assert batch["row_count"] == 1          # complete_batch 已落且不回退
-    assert calls["n"] == 1                  # 钩子确实尝试过首落
-    assert WID not in env.wdb.draft_tocs    # toc 行未落（派生兜底场景）
+    batch = await _wait_state(env, "failed")
+    assert batch["details"]["error"] == "writing_failed:RuntimeError"
+    assert batch["row_count"] == 0
+    assert calls["n"] == 1
+    assert WID not in env.wdb.draft_tocs
+    assert await env.wdb.get_page(WID, 0, "页A") is not None
 
-
-def test_derive_compile_toc_section_title_fallback():
-    """审查 M-2：机器节名映射的回落——确认 toc 节名空白（strip 后空）与
-    节序越界（manifest 出现确认 toc 之外的节位）都回落「第N节」。"""
-    manifest = [
-        {"page_key": "机1", "ordinal": 1001, "origin": "machine"},
-        {"page_key": "机2", "ordinal": 2001, "origin": "machine"},
-        {"page_key": "机3", "ordinal": 3001, "origin": "machine"},
-    ]
-    confirmed = [
-        {"section_title": "对齐节", "page_hints": []},
-        {"section_title": "   ", "page_hints": []},    # 空白 → 回落
-    ]                                                   # idx=2 越界 → 回落
-    assert derive_compile_toc(manifest, confirmed) == {"sections": [
-        {"section_title": "对齐节", "page_keys": ["机1"]},
-        {"section_title": "第2节", "page_keys": ["机2"]},
-        {"section_title": "第3节", "page_keys": ["机3"]},
-    ]}
-
-
-def test_derive_compile_toc_manual_pages_section():
-    """审查 M-2：origin=manual 且不在专页段 → 「手工页」节（输出序在
-    机器节之后；页序=manifest 传参序）。"""
-    manifest = [
-        {"page_key": "机1", "ordinal": 1001, "origin": "machine"},
-        {"page_key": "手1", "ordinal": 0, "origin": "manual"},
-        {"page_key": "手2", "ordinal": 1002, "origin": "manual"},
-    ]
-    confirmed = [{"section_title": "节一", "page_hints": []}]
-    assert derive_compile_toc(manifest, confirmed) == {"sections": [
-        {"section_title": "节一", "page_keys": ["机1"]},
-        {"section_title": "手工页", "page_keys": ["手1", "手2"]},
-    ]}
-
-
-# ------------------------------------------------------------ 发布校验（决策7）
 
 async def _compile_clean(env) -> None:
     """干净语料编译到 completed（全部页带引用与 provenance）。"""

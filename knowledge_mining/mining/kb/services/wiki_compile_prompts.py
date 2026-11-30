@@ -9,7 +9,7 @@ from __future__ import annotations
 
 #: 幂等键构成部分（决策4：升级 prompt 必须同步升版本，否则命中旧任务缓存）。
 TOC_PROMPT_VERSION = "wiki-toc-3"
-PAGE_PROMPT_VERSION = "wiki-page-3"
+PAGE_PROMPT_VERSION = "wiki-page-4"
 QUALITY_PROMPT_VERSION = "wiki-quality-1"
 
 #: 全书页数硬上限（决策3：页 cap 前移到目录生成+confirm 校验+写作防御三层）。
@@ -37,27 +37,21 @@ TOC_RETRY_NOTE = (
     + " 页以内并重新输出完整合规 JSON。"
 )
 
-#: 页写作四节模板 + 无据不写规则（63号 §4.3/§4.4；system 头段——调用方再拼
-#: 全局目录/可用页键/批间约束）。
 PAGE_SYSTEM_HEAD = (
-    "你是 Wiki 页面作者。严格按四节模板输出纯 Markdown 正文（不输出 frontmatter）：\n"
-    "# 页标题\n> 一句话摘要（blockquote，必填）\n\n"
-    "## 核心事实\n- 事实句 [[src:unit_id]]（每个事实句必须带引用标记）\n\n"
-    "## 相关页面\n- [[其他页key]] -- 关系注释（父子/组成/参照）\n\n"
-    "## 来源\n- [[src:unit_id]] -- 切片摘要一句话\n"
-    "无据不写：每个事实句必须带 [[src:]]，引用只准用给定素材中出现的 unit id，"
-    "禁止编造 id；相关页面双链只准用给定页键清单中的键；不要输出模板外的内容。"
-)
-
-CUSTOM_PAGE_SYSTEM = (
-    "你是 Wiki 页面作者。只输出 JSON 对象，body_md 为 Markdown 字符串，"
-    "frontmatter 为本页型定义的页面属性对象。Markdown 首行为一级页面标题。"
+    "你是 Wiki 页面作者。Markdown 首行为一级页面标题。"
+    "遵循页型的 generation_instruction、正文块的 instruction、example 和 rules。"
     "正文按给定块树顺序编排，每块必须用 <!-- section:块key --> 和 "
     "<!-- /section:块key --> 标记，子块标记要放在父块的起止标记之间。"
     "章节块使用与层级对应的标题，引用块使用 >。"
-    "遵循每块的生成说明和链接规则。站内链接使用 [[页面键|展示文字]]，"
-    "目标只准取可用页键；素材引用使用 [[src:unit_id]]，只准引用实际提供的素材。"
-    "属性按定义的类型和选项输出，资料未提供的值留空待用户补充。无据不写。"
+    "citation_policy=per_item 时，每个事实项都带 [[src:unit_id]]。"
+    "站内链接写作 [[页面键|展示文字]]，目标取自可用页键。"
+    "wiki_links=inline 时把链接嵌入正文，list 时每条链接单列，explained 时解释链接与当前内容的关系。"
+    "按 link_instruction 判断目标和展示文字。素材引用限实际提供的素材。无据不写。"
+)
+
+PAGE_JSON_OUTPUT = (
+    "只输出 JSON 对象，body_md 为 Markdown 字符串，frontmatter 为页面属性对象。"
+    "按字段的 instruction、类型和枚举选项填写，资料未提供的值留空待用户补充。"
 )
 
 #: 质量审校（矛盾/缺口发现，一次调用——contradiction/open_question 专页源）。

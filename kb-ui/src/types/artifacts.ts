@@ -457,7 +457,10 @@ export interface WikiCandidateLeaf extends WikiTocPageHint {
   type: 'page'
   node_id: string
   page_key?: string
+  create_new?: boolean
 }
+
+export type WikiCandidateTarget = Pick<WikiCandidateLeaf, 'title' | 'page_type'> & { page_key: string }
 
 export interface WikiTocGroup<T> {
   type: 'group'
@@ -565,11 +568,47 @@ export interface WikiCompileStatus {
   toc_clusters?: WikiTocCluster[]
   toc_page_types?: string[]
   toc_type_labels?: Record<string, string>
+  toc_existing_pages?: WikiCandidateTarget[]
   clusters?: WikiTocCluster[]
   compile_config_snapshot?: WikiCompileConfig
+  can_rewrite?: boolean
+  rewrite_scope?: { machine_pages: number; manual_pages: number; missing_pages: number }
+  page_candidate_batches?: WikiPageCandidateBatch[]
   previous_candidate?: { batch_id: string; toc: WikiTocTree<WikiCandidateLeaf>; config?: WikiCompileConfig; stats: WikiCompileStats }
-  failed_toc_pages?: { node_id: string; title: string; page_key: string }[]
+  failed_toc_pages?: { node_id: string; title: string; page_key: string; failure_reason?: string }[]
   error?: string | null
+}
+
+export interface WikiPageCandidateBatch {
+  batch_id: string
+  created_at: string
+  state: string
+  candidate_count: number
+}
+
+export interface WikiPageCandidateSummary {
+  candidate_id: string
+  page_key: string
+  title: string
+  page_type: string
+  status: 'pending' | 'applied' | 'kept' | 'stale' | 'unavailable'
+}
+
+export interface WikiPageCandidateContent {
+  title: string
+  page_type: string
+  body_md: string
+  frontmatter: Record<string, unknown>
+  provenance: unknown[]
+}
+
+export interface WikiPageCandidateDetail extends WikiPageCandidateSummary {
+  before: WikiPageCandidateContent
+  after: WikiPageCandidateContent
+  expected_updated_at: string
+  diagnostics: WikiDiagnostic[]
+  diff_hunks: string[]
+  diff_truncated: boolean
 }
 
 // ── Wiki 目录（66号批次1 Task 1.4：toc 行读写，page_key 级定版形态）──

@@ -67,6 +67,10 @@ def validate_tree(value: Any, *, candidate: bool = False,
                     node.update(title=title.strip(),
                                 page_type=string(raw.get("page_type"), "页型"),
                                 cluster_ids=list(dict.fromkeys(string(v, "素材簇 ID") for v in ids)))
+                    if not assign_ids and raw.get("create_new") is True:
+                        if raw.get("page_key") is not None:
+                            raise ValueError("同一候选不能同时关联已有页和指定新建")
+                        node["create_new"] = True
                 key = raw.get("page_key")
                 if not candidate or (key is not None and not assign_ids):
                     key = string(key, "页面键", 512)

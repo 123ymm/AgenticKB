@@ -177,6 +177,36 @@ class FakeWikiDB:
         return wiki_page_diagnostics(pages, self.schemas.get(artifact_id),
                                      provenance_ids(pages), only_page=only_page)
 
+    async def stage_page_candidate(self, artifact_id, batch_id, page_key, base_updated_at, proposed):
+        from knowledge_mining.mining.kb.db_wiki_page_candidates import PAGE_FIELDS
+
+        batch = await self.compile_inputs.batch_state(batch_id)
+        if batch["details"]["state"] != "writing":
+            raise WikiError("invalid_compile_state")
+        page = await self.get_page(artifact_id, 0, page_key)
+        if not page or page["origin"] != "machine" or page["updated_at"] != base_updated_at:
+            return "conflict"
+        before = {key: page[key] for key in PAGE_FIELDS}
+        after = {key: proposed[key] for key in PAGE_FIELDS}
+        if before == after:
+            return "reused"
+        candidate_id = f"candidate-{page_key}"
+        candidates = dict(batch["details"].get("page_candidates") or {})
+        candidates[candidate_id] = {"candidate_id": candidate_id, "page_key": page_key,
+                                    "status": "pending", "before": before, "after": after,
+                                    "expected_updated_at": base_updated_at.isoformat(), "diagnostics": []}
+        await self.compile_inputs.update_batch_details(batch_id, {"page_candidates": candidates}, guard_states=["writing"])
+        return "candidate"
+
+    async def read_page_candidates(self, artifact_id, batch_id, candidate_id=None):
+        batch = await self.compile_inputs.batch_state(batch_id)
+        if not batch or batch["artifact_id"] != artifact_id:
+            raise WikiError("compile_not_found")
+        candidates = batch["details"].get("page_candidates") or {}
+        if candidate_id is None:
+            return {"batch_id": batch_id, "candidates": list(candidates.values())}
+        return candidates[candidate_id]
+
     async def delete_page(
         self, artifact_id: str, page_key: str, *, expected_updated_at=None,
     ) -> bool:
@@ -246,6 +276,15 @@ class FakeWikiDB:
         lst.extend(
             dict(e) for e in edges if str(e.get("from_page")) == from_page
         )
+
+    async def recompute_compile_links(self, artifact_id: str, batch_id: str) -> None:
+        from knowledge_mining.mining.kb.db_wiki import compute_page_edges
+
+        batch = await self.compile_inputs.batch_state(batch_id)
+        if not batch or batch["details"]["state"] != "writing":
+            raise WikiError("invalid_compile_state")
+        pages = self.pages.get(artifact_id, {}).get(0, {})
+        self.links.setdefault(artifact_id, {})[0] = compute_page_edges(list(pages.values()))
 
     async def list_links(
         self, artifact_id: str, *, revision: int, page_key: str | None = None,
@@ -443,7 +482,11 @@ class FakeWikiDB:
         self._touch(artifact_id)
         return dict(art)
 
-    async def ensure_draft(self, artifact_id: str) -> dict:
+    async def ensure_draft(self, artifact_id: str, *, compile_batch_id=None) -> dict:
+        if compile_batch_id is not None:
+            batch = await self.compile_inputs.batch_state(compile_batch_id)
+            if not batch or batch["details"]["state"] != "writing":
+                raise WikiError("invalid_compile_state")
         art = self.artifacts.get(artifact_id)
         if art is None:
             raise WikiError("artifact_not_found")

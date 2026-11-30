@@ -426,15 +426,16 @@ class ArtifactDB:
                 (artifact_id, user_id),
             )
 
-    async def artifact_role(self, artifact_id: str, user_id: str) -> str | None:
-        async with self._pool.connection() as conn:
-            cur = await conn.execute(
-                "SELECT role FROM kb_artifact_members"
-                " WHERE artifact_id = %s AND user_id = %s",
-                (artifact_id, user_id),
-            )
-            row = await cur.fetchone()
-            return str(row["role"]) if row else None
+    async def artifact_role(self, artifact_id: str, user_id: str, *, conn: Any = None) -> str | None:
+        if conn is None:
+            async with self._pool.connection() as connection:
+                return await self.artifact_role(artifact_id, user_id, conn=connection)
+        cur = await conn.execute(
+            "SELECT role FROM kb_artifact_members WHERE artifact_id = %s AND user_id = %s",
+            (artifact_id, user_id),
+        )
+        row = await cur.fetchone()
+        return str(row["role"]) if row else None
 
     async def get_user_status(self, user_id: str) -> str | None:
         """成员资格预检（对抗审查修复⑪）：kb_users 行存在且未软删 → status；
@@ -447,22 +448,22 @@ class ArtifactDB:
             row = await cur.fetchone()
             return str(row["status"]) if row else None
 
-    async def is_domain_admin(self, user_id: str, domain_id: str) -> bool:
+    async def is_domain_admin(self, user_id: str, domain_id: str, *, conn: Any = None) -> bool:
         """口径同 kb/db.py can_manage_domain：active site admin 全通 / 本域
         domain_role='admin'。以库为准（不信 user 对象缓存的域列表）。"""
-        async with self._pool.connection() as conn:
-            cur = await conn.execute(
-                """SELECT 1 FROM kb_users u
-                   WHERE u.id = %(uid)s AND u.status = 'active'
-                     AND u.deleted_at IS NULL
-                     AND (u.site_role = 'admin'
-                          OR EXISTS (SELECT 1 FROM user_domains ud
-                                     WHERE ud.user_id = u.id
-                                       AND ud.domain = %(dom)s
-                                       AND ud.domain_role = 'admin'))""",
-                {"uid": user_id, "dom": domain_id},
-            )
-            return await cur.fetchone() is not None
+        if conn is None:
+            async with self._pool.connection() as connection:
+                return await self.is_domain_admin(user_id, domain_id, conn=connection)
+        cur = await conn.execute(
+            """SELECT 1 FROM kb_users u
+               WHERE u.id = %(uid)s AND u.status = 'active'
+                 AND u.deleted_at IS NULL
+                 AND (u.site_role = 'admin'
+                      OR EXISTS (SELECT 1 FROM user_domains ud WHERE ud.user_id = u.id
+                                 AND ud.domain = %(dom)s AND ud.domain_role = 'admin'))""",
+            {"uid": user_id, "dom": domain_id},
+        )
+        return await cur.fetchone() is not None
 
     async def can_create_in_domain(self, user_id: str, domain_id: str) -> bool:
         """创建资格（61号创建域门禁）：active site admin 全通；其余须有该域
@@ -494,16 +495,17 @@ class ArtifactDB:
             row = await cur.fetchone()
             return str(row["domain"]) if row else None
 
-    async def user_in_domain(self, user_id: str, domain_id: str) -> bool:
+    async def user_in_domain(self, user_id: str, domain_id: str, *, conn: Any = None) -> bool:
         """当前域绑定存在性（codex二审批号⑧）：非 admin 成员路径的域外拦截
         依据——撤销域绑定后成员行残留不得继续放行（404 反探测口径，
         与 KB 面硬边界对齐）。admin 路径不走此检查（site/domain admin 自证）。"""
-        async with self._pool.connection() as conn:
-            cur = await conn.execute(
-                "SELECT 1 FROM user_domains WHERE user_id = %s AND domain = %s",
-                (user_id, domain_id),
-            )
-            return await cur.fetchone() is not None
+        if conn is None:
+            async with self._pool.connection() as connection:
+                return await self.user_in_domain(user_id, domain_id, conn=connection)
+        cur = await conn.execute(
+            "SELECT 1 FROM user_domains WHERE user_id = %s AND domain = %s", (user_id, domain_id),
+        )
+        return await cur.fetchone() is not None
 
     # ------------------------------------------------------------ 生命周期
 

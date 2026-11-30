@@ -233,6 +233,7 @@ class ArtifactService:
 
     async def _assert_role(
         self, user: dict[str, Any], artifact_id: str, *allowed: str,
+        locked_artifact: dict[str, Any] | None = None, conn: Any = None,
     ) -> tuple[dict[str, Any], str]:
         """返回 (artifact, role)。★非成员一律 ArtifactNotFound（含同域非成员，
         不暴露存在性）；成员角色不在 allowed → ArtifactForbidden。admin 旁路
@@ -241,16 +242,17 @@ class ArtifactService:
         codex二审批号⑧：非 admin 成员路径还必须当前绑定在制品域内——撤销
         域绑定后残留的成员行不放行（ArtifactNotFound 404，域外不可见口径，
         与 KB 面硬边界对齐）。"""
-        artifact = await self._db.get_artifact(artifact_id)
+        artifact = locked_artifact if locked_artifact is not None else await self._db.get_artifact(artifact_id)
         if artifact is None:
             raise ArtifactNotFound(artifact_id)
         if _is_site_admin(user):
             return artifact, "admin"
-        if await self._db.is_domain_admin(_uid(user), artifact["domain_id"]):
+        options = {"conn": conn} if conn is not None else {}
+        if await self._db.is_domain_admin(_uid(user), artifact["domain_id"], **options):
             return artifact, "domain_admin"
-        if not await self._db.user_in_domain(_uid(user), artifact["domain_id"]):
+        if not await self._db.user_in_domain(_uid(user), artifact["domain_id"], **options):
             raise ArtifactNotFound(artifact_id)
-        role = await self._db.artifact_role(artifact_id, _uid(user))
+        role = await self._db.artifact_role(artifact_id, _uid(user), **options)
         if role is None and artifact.get("owner_user_id") == _uid(user):
             role = "owner"
         if role is None:

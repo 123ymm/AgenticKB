@@ -39,6 +39,8 @@ import type {
   WikiStatus,
   WikiCandidateLeaf,
   WikiCandidatePayload,
+  WikiPageCandidateSummary,
+  WikiPageCandidateDetail,
   WikiCompileAction,
   WikiCompileSettings,
   WikiCompileStagePayload,
@@ -576,6 +578,30 @@ export function useArtifactsApi() {
     async advanceWikiCompile(artifactId: string, action: WikiCompileAction,
       payload: WikiCompileStagePayload): Promise<{ batch_id: string; state: string; rerun_from: string }> {
       const { data } = await client.post(`/api/artifacts/${artifactId}/wiki/compile/${action}`, payload)
+      return data
+    },
+
+    async rewriteWikiPages(artifactId: string, batchId: string,
+      payload: Pick<WikiCompileStagePayload, 'schema_token' | 'config'>): Promise<{ batch_id: string; state: string }> {
+      const { data } = await client.post(`/api/artifacts/${artifactId}/wiki/compile/${batchId}/rewrite`, payload)
+      return data
+    },
+
+    async listWikiPageCandidates(artifactId: string, batchId: string): Promise<{ candidates: WikiPageCandidateSummary[] }> {
+      const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/compile/${batchId}/page-candidates`)
+      return data
+    },
+
+    async getWikiPageCandidate(artifactId: string, batchId: string, candidateId: string): Promise<WikiPageCandidateDetail> {
+      const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/compile/${batchId}/page-candidates/${candidateId}`)
+      return data
+    },
+
+    async decideWikiPageCandidate(artifactId: string, batchId: string, candidateId: string,
+      decision: 'apply' | 'keep', expectedUpdatedAt: string): Promise<{ status: 'applied' | 'kept' }> {
+      const { data } = await client.post(
+        `/api/artifacts/${artifactId}/wiki/compile/${batchId}/page-candidates/${candidateId}/${decision}`,
+        { expected_updated_at: expectedUpdatedAt })
       return data
     },
 

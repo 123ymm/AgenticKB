@@ -213,41 +213,51 @@ def compiled_tree(candidate: dict[str, Any], manifest: list[dict[str, Any]],
 
 
 def merge_compiled_tree(current: Any, generated: dict[str, Any]) -> dict[str, Any]:
-    """Keep the arrangement of existing pages and add newly compiled branches."""
-    if not current:
-        return generated
-    prior = toc_view(current)["nodes"]
+    """Keep existing page positions and append new pages to their default groups."""
+    prior = toc_view(current)["nodes"] if current else []
     if not prior:
         return generated
-    current_keys = {node["page_key"] for node in walk_pages(prior)}
+    current_keys = {page["page_key"] for page in walk_pages(prior)}
+    special_ids = {node_id(f"special/{title}"): title for _, title in _SPECIAL_BASES}
+    groups = {title: [] for title in (*special_ids.values(), "待归类")}
+    legacy_groups = set(special_ids.values()) if "nodes" not in generated else set()
     ids: set[str] = set()
+    existing_groups: dict[str, dict[str, Any]] = {}
 
-    def collect_ids(nodes: list[dict[str, Any]]) -> None:
+    def collect(nodes: list[dict[str, Any]]) -> None:
         for node in nodes:
-            ids.add(node["node_id"])
-            if node["type"] == "group":
-                collect_ids(node["children"])
-
-    collect_ids(prior)
-
-    def new_branches(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        new = []
-        for node in nodes:
-            if node["type"] == "group":
-                children = new_branches(node["children"])
-                if not children:
-                    continue
-                node = {**node, "children": children}
-            elif node["page_key"] in current_keys:
-                continue
             ident = node["node_id"]
-            while ident in ids:
-                ident = node_id(ident)
             ids.add(ident)
-            new.append({**node, "node_id": ident})
-        return new
+            if node["type"] == "group":
+                title = special_ids.get(ident, node["title"])
+                if title in groups:
+                    existing_groups.setdefault(title, node)
+                collect(node["children"])
 
-    return tree(prior + new_branches(generated["nodes"]))
+    def assign(nodes: list[dict[str, Any]], group: str = "待归类") -> None:
+        for node in nodes:
+            if node["type"] == "group":
+                title = node["title"]
+                assign(node["children"], special_ids.get(node["node_id"], title if title in legacy_groups else group))
+            elif node["page_key"] not in current_keys:
+                current_keys.add(node["page_key"])
+                groups[group].append({**node, "node_id": available_id(node["node_id"])})
+
+    def available_id(ident: str) -> str:
+        while ident in ids:
+            ident = node_id(ident)
+        ids.add(ident)
+        return ident
+
+    collect(prior)
+    assign(toc_view(generated)["nodes"])
+    for title, children in groups.items():
+        if children and title not in existing_groups:
+            prior.append({"type": "group", "node_id": available_id(node_id(f"special/{title}")),
+                          "title": title, "children": children})
+        elif children:
+            existing_groups[title]["children"].extend(children)
+    return tree(prior)
 
 
 def _resolve_tree(draft: dict[str, Any], keys: list[str]) -> tuple[dict[str, Any], list[str]]:

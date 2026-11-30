@@ -491,7 +491,8 @@ class CompileInputsDB:
                     artifact_id, generated, updated_by = draft_toc
                     row = await get_draft_toc(conn, artifact_id)
                     final = merge_compiled_tree(row["toc"] if row else None, generated)
-                    await upsert_draft_toc(conn, artifact_id, final, updated_by=updated_by)
+                    if not row or row["toc"] != final:
+                        await upsert_draft_toc(conn, artifact_id, final, updated_by=updated_by)
                 return done
 
     async def try_start_guard(
@@ -659,7 +660,7 @@ class CompileInputsDB:
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 """SELECT batch_id, artifact_id, channel, file_name, sheet_name,
-                          row_count, created_by, created_at, details
+                          row_count, created_by, created_at, details - 'page_candidates' AS details
                    FROM kb_artifact_batches
                    WHERE artifact_id = %s AND channel = 'wiki_compile'
                    ORDER BY created_at DESC, batch_id DESC
@@ -677,13 +678,24 @@ class CompileInputsDB:
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 """SELECT batch_id, artifact_id, channel, file_name, sheet_name,
-                          row_count, created_by, created_at, details
+                          row_count, created_by, created_at, details - 'page_candidates' AS details
                    FROM kb_artifact_batches
                    WHERE batch_id = %s""",
                 (batch_id,),
             )
             row = await cur.fetchone()
             return dict(row) if row else None
+
+    async def page_candidate_batches(self, artifact_id: str) -> list[dict]:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                """SELECT batch_id, created_at, details->>'state' AS state,
+                       (SELECT COUNT(*) FROM jsonb_each(details->'page_candidates')) AS candidate_count
+                   FROM kb_artifact_batches WHERE artifact_id = %s AND channel = 'wiki_compile'
+                   AND details ? 'page_candidates' AND details->>'state' IN ('completed', 'failed', 'cancelled')
+                   ORDER BY created_at DESC, batch_id DESC LIMIT 20""", (artifact_id,),
+            )
+            return [dict(row) for row in await cur.fetchall()]
 
     # ------------------------------------------------------------ 内部共用
 

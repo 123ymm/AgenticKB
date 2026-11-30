@@ -258,6 +258,8 @@ _ORDINAL_CONTRADICTION = 910000
 _ORDINAL_OPEN_QUESTION = 920000
 _ORDINAL_GLOSSARY = 930000
 
+_READ_BASELINE = object()
+
 
 async def write_machine_page(
     wdb: Any, artifact_id: str, *, page_key: str, title: str,
@@ -265,16 +267,20 @@ async def write_machine_page(
     provenance: list[Any], flags: dict[str, Any], ordinal: int, user: str,
     preserve_existing: bool = False,
     compile_batch_id: str | None = None,
+    baseline: Any = _READ_BASELINE,
 ) -> str:
-    """origin 保护写（§3.2）：rev0 同键 manual → 'conflict'（不碰）；否则
-    machine UPSERT（覆盖旧 machine 页=重编译语义）。expected_updated_at 恒
-    None（跳比对仍 touch——批次2 已核实的编译口径）。"""
-    existing = await wdb.get_page(artifact_id, 0, page_key)
+    """保留同键人工页，暂存已有机器页的编译建议，新页直接写入草稿。"""
+    existing = await wdb.get_page(artifact_id, 0, page_key) if baseline is _READ_BASELINE else baseline
     if existing is not None and str(existing.get("origin") or "") == "manual":
         return "conflict"
+    if existing is not None and compile_batch_id is not None:
+        return await wdb.stage_page_candidate(artifact_id, compile_batch_id, page_key, existing["updated_at"], {
+            "title": title, "page_type": page_type, "frontmatter": frontmatter,
+            "body_md": body_md, "provenance": provenance, "flags": flags,
+        })
     if preserve_existing and existing is not None:
         return "reused"
-    options = {"insert_only": True} if preserve_existing else {}
+    options = {"insert_only": True} if preserve_existing or compile_batch_id is not None else {}
     if compile_batch_id is not None:
         options["compile_batch_id"] = compile_batch_id
     try:
@@ -286,7 +292,7 @@ async def write_machine_page(
             expected_updated_at=None, **options,
         )
     except WikiError as exc:
-        if preserve_existing and exc.code == "stale_artifact":
+        if (preserve_existing or compile_batch_id is not None) and exc.code == "stale_artifact":
             return "conflict"
         raise
     return "written"
@@ -315,6 +321,8 @@ async def write_derived_pages(
     conflicts_note: list[str] = []   # 专页撞 manual 键跳过（计数不阻断）
     question_conflicts = 0
     glossary_conflicts = 0
+    candidate_count = 0
+    candidate_failures = []
 
     for entry in quality.get("contradictions") or []:
         if not isinstance(entry, dict):
@@ -357,6 +365,10 @@ async def write_derived_pages(
             contradictions += 1
         elif outcome == "conflict":
             conflicts_note.append(title)
+        elif outcome == "candidate":
+            candidate_count += 1
+        elif outcome == "candidate_too_large":
+            candidate_failures.append(title)
 
     # 待解页：质量缺口在前 + prepare 开放问题在后，cap 合计 20
     merged_questions: list[dict[str, str]] = []
@@ -401,6 +413,10 @@ async def write_derived_pages(
         elif outcome == "conflict":
             conflicts_note.append(title)
             question_conflicts += 1
+        elif outcome == "candidate":
+            candidate_count += 1
+        elif outcome == "candidate_too_large":
+            candidate_failures.append(title)
 
     # 术语页：prepare 术语表逐条，cap 30
     valid_glossary = [item for item in glossary if str(item.get("term") or "").strip()]
@@ -430,6 +446,10 @@ async def write_derived_pages(
         elif outcome == "conflict":
             conflicts_note.append(title)
             glossary_conflicts += 1
+        elif outcome == "candidate":
+            candidate_count += 1
+        elif outcome == "candidate_too_large":
+            candidate_failures.append(title)
 
     if conflicts_note:
         logger.info("wiki 专页撞 manual 键跳过 artifact=%s pages=%s",
@@ -444,4 +464,7 @@ async def write_derived_pages(
         "open_question_limit": question_limit,
         "glossary_conflicts": glossary_conflicts,
         "open_question_conflicts": question_conflicts,
+        "special_page_candidates": candidate_count,
+        "special_page_candidate_failures": candidate_failures,
+        "special_page_conflicts": conflicts_note,
     }

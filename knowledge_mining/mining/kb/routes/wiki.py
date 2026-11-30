@@ -129,6 +129,15 @@ class WikiCompileStageReq(BaseModel):
     directory_instruction: str | None = Field(default=None, max_length=4000)
 
 
+class WikiCompileRewriteReq(BaseModel):
+    schema_token: str | None = None
+    config: dict[str, Any] | None = None
+
+
+class WikiPageCandidateDecision(BaseModel):
+    expected_updated_at: str | None = None
+
+
 class WikiTocPageHint(BaseModel):
     """确认目录的页提示（用户可编辑增删）。cluster_ids 是提示性来源簇，
     指向不存在簇 → 该页无取材（引用校验兜底）。"""
@@ -205,6 +214,8 @@ _WIKI_HTTP_STATUS: dict[str, int] = {
     "invalid_compile_state": 409,
     "compile_material_changed": 409,
     "compile_candidate_unavailable": 409,
+    "page_candidate_not_found": 404,
+    "page_candidate_stale": 409,
     "invalid_compile_config": 422,
     "invalid_page_key": 422,
     "invalid_page_type": 422,
@@ -238,6 +249,8 @@ _WIKI_MESSAGES: dict[str, str] = {
     "compile_not_found": "该制品尚无编译批次（先启动编译）",
     "compile_material_changed": "来源或聚类结果已变化。已保存的目录仍可查看，请重新聚类并生成目录",
     "compile_candidate_unavailable": "原候选的页型定义已变化，或候选已不可用，请重新生成目录",
+    "page_candidate_not_found": "该批次不存在此页面更新建议",
+    "page_candidate_stale": "页面、草稿版本或页型定义已变化，请重新生成并审阅更新建议",
     "toc_not_found": "该制品尚无已发布目录（先发布或切草稿视图编辑）",
     # 质量审查 M-2：无后缀 404 码统一走 {code,message} 信封（与 toc_not_found
     # 同面）；带细节后缀的 422 码（invalid_toc_shape/toc_unknown_page_keys）
@@ -746,5 +759,46 @@ async def compile_stage(artifact_id: str,
                         svc: Any = Depends(get_compile_service)):
     try:
         return await svc.change_stage(user, artifact_id, action=action, **body.model_dump())
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.post("/{artifact_id}/wiki/compile/{batch_id}/rewrite")
+async def rewrite_pages(artifact_id: str, batch_id: str, body: WikiCompileRewriteReq,
+                        user: dict[str, Any] = Depends(current_user), svc: Any = Depends(get_compile_service)):
+    try:
+        return await svc.rewrite(user, artifact_id, batch_id=batch_id, **body.model_dump())
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.get("/{artifact_id}/wiki/compile/{batch_id}/page-candidates")
+async def read_page_candidates(artifact_id: str, batch_id: str,
+                               user: dict[str, Any] = Depends(current_user),
+                               svc: Any = Depends(get_compile_service)):
+    try:
+        return await svc.page_candidates(user, artifact_id, batch_id)
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.get("/{artifact_id}/wiki/compile/{batch_id}/page-candidates/{candidate_id}")
+async def read_page_candidate(artifact_id: str, batch_id: str, candidate_id: str,
+                              user: dict[str, Any] = Depends(current_user),
+                              svc: Any = Depends(get_compile_service)):
+    try:
+        return await svc.page_candidates(user, artifact_id, batch_id, candidate_id)
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.post("/{artifact_id}/wiki/compile/{batch_id}/page-candidates/{candidate_id}/{decision}")
+async def decide_page_candidate(artifact_id: str, batch_id: str, candidate_id: str,
+                                decision: Literal["apply", "keep"], body: WikiPageCandidateDecision,
+                                user: dict[str, Any] = Depends(current_user),
+                                svc: Any = Depends(get_compile_service)):
+    try:
+        return await svc.decide_page_candidate(user, artifact_id, batch_id, candidate_id,
+                                               decision, body.expected_updated_at)
     except (ArtifactError, WikiError) as exc:
         raise _map_error(exc) from None

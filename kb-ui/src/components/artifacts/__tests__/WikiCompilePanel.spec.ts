@@ -14,6 +14,10 @@ const state = vi.hoisted(() => ({
     advanceWikiCompile: vi.fn(),
     confirmToc: vi.fn(),
     cancelCompile: vi.fn(),
+    rewriteWikiPages: vi.fn(),
+    listWikiPageCandidates: vi.fn(),
+    getWikiPageCandidate: vi.fn(),
+    decideWikiPageCandidate: vi.fn(),
   },
   kbApi: { listKbs: vi.fn() },
   domainStore: {
@@ -41,8 +45,12 @@ import WikiCompilePanel from '../WikiCompilePanel.vue'
 import WikiCandidateEditor from '../WikiCandidateEditor.vue'
 import WikiCompileSettingsDialog from '../WikiCompileSettingsDialog.vue'
 import WikiCompileReport from '../WikiCompileReport.vue'
+import WikiPageCandidateReview from '../WikiPageCandidateReview.vue'
 import WikiTocEditor from '../WikiTocEditor.vue'
-import type { WikiCandidateLeaf, WikiCompileConfig, WikiCompileStatus, WikiSource, WikiTocSection, WikiTocTree } from '@/types/artifacts'
+import type {
+  WikiCandidateLeaf, WikiCompileConfig, WikiCompileStatus, WikiPageCandidateDetail, WikiSource,
+  WikiTocSection, WikiTocTree,
+} from '@/types/artifacts'
 
 const TOKEN = '2026-10-16T08:00:00+00:00'
 
@@ -128,6 +136,73 @@ afterEach(() => {
 })
 
 describe('WikiCompilePanel', () => {
+  it('沿用确认目录重写时提交本轮参数，并可打开历史更新建议', async () => {
+    const config: WikiCompileConfig = {
+      cluster: { assignment_threshold: 0.62, merge_threshold: 0.85, max_cluster_size: 100 },
+      toc_top_clusters: 150, toc_target_pages: null, writing_units_per_cluster: 12,
+      pages_per_batch: 25, special_page_limits: { glossary: 30, open_question: 20 },
+    }
+    const batches = [{ batch_id: 'b0', state: 'completed', created_at: TOKEN, candidate_count: 1 }]
+    const scope = { machine_pages: 1, manual_pages: 1, missing_pages: 0 }
+    state.api.compileStatus.mockResolvedValueOnce({
+      batch_id: 'b0', state: 'completed', can_rewrite: true, compile_config_snapshot: config,
+      page_candidate_batches: batches, rewrite_scope: scope,
+    })
+    state.api.wikiCompileSettings.mockResolvedValueOnce({
+      config: { ...config, pages_per_batch: 10 }, defaults: config, limits: {}, schema_token: TOKEN,
+    })
+    state.api.rewriteWikiPages.mockResolvedValueOnce({ batch_id: 'b1', state: 'writing' })
+    const wrapper = mountPanel()
+    await flush()
+    await wrapper.get('[data-test="wiki-review-page-candidates"]').trigger('click')
+    const review = wrapper.getComponent(WikiPageCandidateReview)
+    expect(review.props('batches')).toEqual(batches)
+    review.vm.$emit('close')
+    await wrapper.get('[data-test="wiki-rewrite-pages"]').trigger('click')
+    await flush()
+    const dialog = wrapper.getComponent(WikiCompileSettingsDialog)
+    expect(dialog.props('mode')).toBe('rewrite')
+    expect(dialog.props('settings')?.config).toEqual(config)
+    expect(dialog.props('rewriteScope')).toEqual(scope)
+    const edited = { ...config, writing_units_per_cluster: 16 }
+    dialog.vm.$emit('submit', edited)
+    await flush()
+    expect(state.api.rewriteWikiPages).toHaveBeenCalledWith('art-1', 'b0', { schema_token: TOKEN, config: edited })
+    wrapper.unmount()
+  })
+
+  it('审阅时展示新旧正文，用户点击应用后才提交页面令牌', async () => {
+    const summary = { candidate_id: 'c1', page_key: 'supply', title: '供电', page_type: 'topic' }
+    const before = { title: '供电', page_type: 'topic', body_md: '原页面内容', frontmatter: {}, provenance: [] }
+    const detail: WikiPageCandidateDetail = {
+      ...summary, status: 'pending', before, after: { ...before, body_md: '建议页面内容' },
+      expected_updated_at: TOKEN, diagnostics: [], diff_hunks: ['- 原页面内容', '+ 建议页面内容'], diff_truncated: false,
+    }
+    state.api.listWikiPageCandidates.mockReset()
+      .mockResolvedValueOnce({ candidates: [{ ...summary, status: 'pending' }] })
+      .mockResolvedValueOnce({ candidates: [{ ...summary, status: 'applied' }] })
+    state.api.getWikiPageCandidate.mockReset()
+      .mockResolvedValueOnce(detail).mockResolvedValueOnce({ ...detail, status: 'applied' })
+    state.api.decideWikiPageCandidate.mockReset().mockResolvedValueOnce({ status: 'applied' })
+    const wrapper = shallowMount(WikiPageCandidateReview, {
+      props: { artifactId: 'art-1', batches: [{ batch_id: 'b0', state: 'completed', created_at: TOKEN, candidate_count: 1 }] },
+      global: { stubs: {
+        ElDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+        ElButton: { template: '<button><slot /></button>' },
+      }, directives: { loading: () => {} } },
+    })
+    await flush()
+    expect(wrapper.text()).toContain('原页面内容')
+    expect(wrapper.text()).toContain('建议页面内容')
+    expect(state.api.decideWikiPageCandidate).not.toHaveBeenCalled()
+    await wrapper.get('[data-test="wiki-page-candidate-apply"]').trigger('click')
+    await flush(16)
+    expect(state.api.decideWikiPageCandidate).toHaveBeenCalledWith('art-1', 'b0', 'c1', 'apply', TOKEN)
+    expect(wrapper.emitted('applied')).toHaveLength(1)
+    expect(wrapper.find('[data-test="wiki-page-candidate-apply"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('聚类后显示独立生成入口，并提交当前批次和 schema 令牌', async () => {
     const config: WikiCompileConfig = {
       cluster: { assignment_threshold: 0.62, merge_threshold: 0.85, max_cluster_size: 100 },

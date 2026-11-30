@@ -366,13 +366,7 @@ class WikiDB:
             async with conn.transaction():
                 art = await self._lock_wiki_artifact(conn, artifact_id)
                 if compile_batch_id is not None:
-                    active = await conn.execute(
-                        """SELECT 1 FROM kb_artifact_batches WHERE artifact_id = %s AND batch_id = %s
-                           AND channel = 'wiki_compile' AND details->>'state' = 'writing' FOR UPDATE""",
-                        (artifact_id, compile_batch_id),
-                    )
-                    if await active.fetchone() is None:
-                        raise WikiError("invalid_compile_state")
+                    await self._require_compile_writing(conn, artifact_id, compile_batch_id)
                 if expected_updated_at is not None and art["updated_at"] != expected_updated_at:
                     raise WikiError("stale_artifact")
                 schema, _ = await self._effective_draft_schema(conn, art)
@@ -467,6 +461,26 @@ class WikiDB:
                     e for e in edges if str(e.get("from_page")) == from_page
                 ]
                 await self._insert_links(conn, artifact_id, revision, own)
+
+    async def recompute_compile_links(self, artifact_id: str, batch_id: str) -> None:
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                await self._lock_wiki_artifact(conn, artifact_id)
+                await self._require_compile_writing(conn, artifact_id, batch_id)
+                await self._refresh_draft_links(conn, artifact_id, await self._draft_pages(conn, artifact_id))
+
+    @staticmethod
+    async def _require_compile_writing(conn: Any, artifact_id: str, batch_id: str) -> None:
+        cur = await conn.execute(
+            """SELECT 1 FROM kb_artifact_batches WHERE artifact_id = %s AND batch_id = %s
+               AND channel = 'wiki_compile' AND details->>'state' = 'writing' FOR UPDATE""", (artifact_id, batch_id),
+        )
+        if await cur.fetchone() is None:
+            raise WikiError("invalid_compile_state")
+
+    async def _refresh_draft_links(self, conn: Any, artifact_id: str, pages: list[dict]) -> None:
+        await conn.execute("DELETE FROM kb_wiki_page_links WHERE artifact_id = %s AND revision = 0", (artifact_id,))
+        await self._insert_links(conn, artifact_id, 0, compute_page_edges(pages))
 
     @staticmethod
     async def _insert_links(conn: Any, artifact_id: str, revision: int, edges: list[dict]) -> None:
@@ -830,9 +844,35 @@ class WikiDB:
             art = await cur.fetchone()
             if art is None:
                 raise WikiError("artifact_not_found")
-            schema, _ = await self._effective_draft_schema(conn, art)
+            schema, token = await self._effective_draft_schema(conn, art)
             pages = await self._draft_pages(conn, artifact_id, only_page=only_page)
-            return await self._diagnose_pages(conn, artifact_id, pages, schema, only_page=only_page)
+            diagnostics = await self._diagnose_pages(conn, artifact_id, pages, schema, only_page=only_page)
+            if only_page is None and art["draft_open"]:
+                from .db_wiki_page_candidates import pending_count
+
+                pending = await pending_count(conn, artifact_id, art["current_revision"], token)
+                if pending:
+                    diagnostics.append({"severity": "warning", "code": "unapplied_page_candidates",
+                                        "message": f"有 {pending} 条页面更新建议尚待处理，发布将使用当前草稿正文。"})
+            return diagnostics
+
+    async def stage_page_candidate(self, artifact_id: str, batch_id: str, page_key: str,
+                                   base_updated_at: Any, proposed: dict) -> str:
+        from .db_wiki_page_candidates import stage
+
+        return await stage(self, artifact_id, batch_id, page_key, base_updated_at, proposed)
+
+    async def read_page_candidates(self, artifact_id: str, batch_id: str,
+                                   candidate_id: str | None = None) -> dict:
+        from .db_wiki_page_candidates import list_or_get
+
+        return await list_or_get(self, artifact_id, batch_id, candidate_id)
+
+    async def decide_page_candidate(self, artifact_id: str, batch_id: str, candidate_id: str, user: str,
+                                     decision: str, expected: Any, authorize: Any) -> dict:
+        from .db_wiki_page_candidates import decide
+
+        return await decide(self, artifact_id, batch_id, candidate_id, user, decision, expected, authorize)
 
     @staticmethod
     async def _draft_pages(conn: Any, artifact_id: str, *, only_page: str | None = None) -> list[dict]:
@@ -1088,11 +1128,13 @@ class WikiDB:
                     raise WikiError("artifact_not_found")
                 return dict(row)
 
-    async def ensure_draft(self, artifact_id: str) -> dict[str, Any]:
+    async def ensure_draft(self, artifact_id: str, *, compile_batch_id: str | None = None) -> dict[str, Any]:
         """Checkout the current Wiki version without advancing its artifact token."""
         async with self._pool.connection() as conn:
             async with conn.transaction():
                 art = await self._lock_wiki_artifact(conn, artifact_id)
+                if compile_batch_id is not None:
+                    await self._require_compile_writing(conn, artifact_id, compile_batch_id)
                 return await self._checkout_draft(conn, art)
 
     async def _checkout_draft(self, conn: Any, art: dict) -> dict[str, Any]:

@@ -2,6 +2,10 @@
   <el-dialog :model-value="true" :title="title" width="min(680px, 94vw)" :close-on-click-modal="false"
     :close-on-press-escape="!busy" :show-close="!busy" @close="emit('close')">
     <form class="compile-settings" @submit.prevent="submit">
+      <p v-if="mode === 'rewrite' && rewriteScope">
+        {{ rewriteScope.machine_pages }} 个机器页将生成待确认的更新，{{ rewriteScope.manual_pages }} 个人工页将保留原文。
+        <template v-if="rewriteScope.missing_pages"> 已缺失 {{ rewriteScope.missing_pages }} 页。</template>
+      </p>
       <fieldset v-for="group in visibleGroups" :key="group.name">
         <legend>{{ group.name }}</legend>
         <label v-for="field in group.fields" :key="field.key">
@@ -33,9 +37,10 @@
 import { computed, ref } from 'vue'
 import type { WikiCompileAction, WikiCompileConfig, WikiCompileSettings } from '@/types/artifacts'
 
-type Mode = 'start' | Extract<WikiCompileAction, 'recluster' | 'generate-toc' | 'regenerate-toc'>
+type Mode = 'start' | 'rewrite' | Extract<WikiCompileAction, 'recluster' | 'generate-toc' | 'regenerate-toc'>
 type Field = { key: string; label: string; step?: number }
-const props = defineProps<{ settings: WikiCompileSettings; mode: Mode; busy: boolean }>()
+const props = defineProps<{ settings: WikiCompileSettings; mode: Mode; busy: boolean;
+  rewriteScope?: { machine_pages: number; manual_pages: number; missing_pages: number } }>()
 const emit = defineEmits<{
   close: []
   submit: [config: WikiCompileConfig, directoryInstruction?: string]
@@ -62,6 +67,7 @@ const groups: { name: string; fields: Field[] }[] = [
 const titles: Record<Mode, string> = {
   start: '开始取材和聚类', recluster: '调整参数并重新聚类',
   'generate-toc': '生成目录', 'regenerate-toc': '应用参数',
+  rewrite: '沿用目录重新写作',
 }
 const title = computed(() => titles[props.mode])
 const copy = (config: WikiCompileConfig): WikiCompileConfig => JSON.parse(JSON.stringify(config))
@@ -71,6 +77,7 @@ const automatic = ref(values.value.toc_target_pages === null)
 const visibleGroups = computed(() => groups.filter(group => {
   if (props.mode === 'recluster') return group.name === '聚类'
   if (props.mode === 'generate-toc') return group.name !== '聚类'
+  if (props.mode === 'rewrite') return group.name === '正文写作' || group.name === '系统专页'
   return true
 }))
 
