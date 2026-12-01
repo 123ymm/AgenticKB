@@ -250,13 +250,15 @@ class CompileService:
         previous = batch.get("details") or {}
         states = {"generate-toc": ("awaiting_clusters",), "recluster": ("awaiting_clusters",),
                   "back-to-clusters": ("awaiting_toc",), "regenerate-toc": ("awaiting_toc",),
+                  "adjust-writing": ("awaiting_toc",),
                   "restore-toc": ("awaiting_clusters", "awaiting_toc", "failed", "cancelled")}[action]
         if previous.get("state") not in states:
             raise WikiError("invalid_compile_state")
         if previous.get("state") == "awaiting_toc" and previous.get("toc_version") != toc_version:
             raise WikiError("stale_artifact")
-        fallback_id = (batch_id if previous.get("state") == "awaiting_toc" and previous.get("toc_candidate")
-                       else previous.get("fallback_batch_id"))
+        fallback_id = previous.get("fallback_batch_id")
+        if action != "adjust-writing" and previous.get("state") == "awaiting_toc" and previous.get("toc_candidate"):
+            fallback_id = batch_id
         base = previous
         base_id = batch_id
         if action == "restore-toc":
@@ -302,6 +304,13 @@ class CompileService:
                 raise WikiError("compile_material_changed")
             if action == "generate-toc" and (not compatible or selected_stage == "clustering"):
                 raise WikiError("compile_material_changed")
+            if action == "adjust-writing":
+                if selected_stage != "writing_pages":
+                    raise WikiError("invalid_compile_config:此操作只接受正文写作和系统专页参数")
+                if not compatible:
+                    raise WikiError("compile_material_changed")
+                if not base.get("toc_candidate") or not base.get("schema_snapshot"):
+                    raise WikiError("compile_candidate_unavailable")
 
             snapshot = {**frozen, "directory": directory, "compile_config": resolved}
             values = {**self._planning_metadata(resolved, scopes), "fallback_batch_id": fallback_id}
@@ -323,7 +332,9 @@ class CompileService:
             if action == "back-to-clusters":
                 selected_stage = "awaiting_clusters"
                 return {**values, "state": "awaiting_clusters", "phase": "awaiting_clusters"}
-            if action == "restore-toc" or (action == "regenerate-toc" and selected_stage == "writing_pages"):
+            # 兼容原先通过 regenerate-toc 提交仅写作参数的客户端。
+            writing_only = action == "regenerate-toc" and selected_stage == "writing_pages" and resolved != old
+            if action in ("restore-toc", "adjust-writing") or writing_only:
                 return {**values, **{key: base[key] for key in _CANDIDATE_FIELDS if key in base},
                         "schema_snapshot": snapshot, "toc_version": 1,
                         "state": "awaiting_toc", "phase": "awaiting_toc"}
@@ -757,7 +768,10 @@ class CompileService:
             definitions = [p for p in schema["page_types"] if p["key"] not in SPECIAL_TYPES]
             top_clusters = self._planning_clusters(prepared, config["toc_top_clusters"])
             units_lookup = {u["representation_id"]: u for u in prepared.units}
-            result = await self._toc_llm(artifact_id, prepared, units_lookup, definitions, schema)
+            result = await self._toc_llm(
+                artifact_id, prepared, units_lookup, definitions, schema,
+                regeneration_id=batch_id if details.get("fallback_batch_id") else None,
+            )
             if result is None:
                 await self._fail(batch_id, "toc_generation_failed", ("generating_toc",))
                 return
@@ -788,7 +802,7 @@ class CompileService:
 
     async def _toc_llm(
         self, artifact_id: str, result: Any, units_lookup: dict[str, Any],
-        definitions: list[dict[str, Any]], schema: dict[str, Any],
+        definitions: list[dict[str, Any]], schema: dict[str, Any], *, regeneration_id: str | None = None,
     ) -> dict[str, Any] | None:
         """目录 LLM：一次生成 + 至多一次修复重试（页数超限/解析失败重发带
         压缩注记——payload 含注记故幂等键不同，不命中旧缓存）。返回归一对象
@@ -807,9 +821,12 @@ class CompileService:
         page_types = [p["key"] for p in definitions]
         for attempt in range(2):
             note = "" if attempt == 0 else "\n\n" + TOC_RETRY_NOTE
+            key_data = {"payload": payload, "retry_note": note}
+            if regeneration_id:
+                key_data["regeneration_id"] = regeneration_id
             idem = _generation_key(
                 "wiki-toc", TOC_PROMPT_VERSION, "json_object",
-                {"payload": payload, "retry_note": note},
+                key_data,
             )
             messages = [
                 {"role": "system", "content": TOC_SYSTEM},

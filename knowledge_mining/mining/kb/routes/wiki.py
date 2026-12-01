@@ -274,8 +274,11 @@ _WIKI_MESSAGES: dict[str, str] = {
 
 
 def _map_wiki_error(exc: WikiError) -> HTTPException:
-    code = str(exc.code).split(":", 1)[0]
+    code, _, message = str(exc.code).partition(":")
     status = _WIKI_HTTP_STATUS.get(code, 400)
+    if exc.diagnostics:
+        return HTTPException(status, {"code": code, "message": _WIKI_MESSAGES.get(code, message or code),
+                                      "diagnostics": exc.diagnostics})
     if code in _WIKI_MESSAGES:
         return HTTPException(status, {"code": code,
                                       "message": _WIKI_MESSAGES[code]})
@@ -754,7 +757,8 @@ async def cancel_compile(
 
 @router.post("/{artifact_id}/wiki/compile/{action}")
 async def compile_stage(artifact_id: str,
-                        action: Literal["generate-toc", "recluster", "regenerate-toc", "back-to-clusters", "restore-toc"],
+                        action: Literal["generate-toc", "recluster", "regenerate-toc", "back-to-clusters",
+                                        "restore-toc", "adjust-writing"],
                         body: WikiCompileStageReq, user: dict[str, Any] = Depends(current_user),
                         svc: Any = Depends(get_compile_service)):
     try:

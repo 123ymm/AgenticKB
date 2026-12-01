@@ -670,6 +670,16 @@ async def test_staged_compile_reuses_clusters_and_restores_saved_candidate(env, 
     assert len(calls) == 2
     assert any("约 2 页" in m["content"] for m in env.gen.calls[0]["messages"])
     candidate = first["details"]["toc_candidate"]
+    duplicate = {**candidate["nodes"][0]["children"][0], "node_id": "duplicate", "title": "聚类页面！"}
+    conflict = await env.client.post(f"{url}/toc", json={
+        "batch_id": first["batch_id"], "toc_version": 1,
+        "toc": {**candidate, "nodes": [*candidate["nodes"], duplicate]},
+    })
+    assert conflict.status_code == 422, conflict.text
+    detail = conflict.json()["detail"]
+    assert detail["code"] == "invalid_toc_shape"
+    assert detail["diagnostics"][0]["code"] == "wiki_toc_target_required"
+    assert detail["diagnostics"][0]["node_id"] == "duplicate"
     candidate["nodes"][0]["children"][0]["title"] = "手动编辑后的页面"
     saved = await env.client.put(f"{url}/toc", json={
         "batch_id": first["batch_id"], "toc_version": 1, "toc": candidate,
@@ -685,10 +695,22 @@ async def test_staged_compile_reuses_clusters_and_restores_saved_candidate(env, 
     assert saved_batch["details"]["toc_candidate"] == candidate
     assert len(env.gen.calls) == 1 and len(calls) == 2
 
+    adjusted = {**writing, "pages_per_batch": 2}
+    rejected = await advance("adjust-writing", saved_batch, {**adjusted, "toc_target_pages": 3})
+    assert rejected.status_code == 422 and "invalid_compile_config" in rejected.text
+    applied = await advance("adjust-writing", saved_batch, adjusted)
+    assert applied.status_code == 200 and applied.json()["rerun_from"] == "writing_pages"
+    saved_batch = await _wait_state(env, "awaiting_toc")
+    assert saved_batch["details"]["compile_config_snapshot"] == adjusted
+    assert saved_batch["details"]["toc_candidate"] == candidate
+    assert len(env.gen.calls) == 1 and len(calls) == 2
+
     env.gen.queue = [{"invalid": True}, {"invalid": True}]
-    rerun = await advance("regenerate-toc", saved_batch, {**writing, "toc_target_pages": 3})
+    rerun = await advance("regenerate-toc", saved_batch, adjusted)
     assert rerun.status_code == 200 and rerun.json()["rerun_from"] == "toc_generation"
     failed = await _wait_state(env, "failed")
+    assert env.gen.calls[1]["messages"] == env.gen.calls[0]["messages"]
+    assert env.gen.calls[1]["idempotency_key"] != env.gen.calls[0]["idempotency_key"]
     older = (await env.client.get(f"{url}/status")).json()["previous_candidate"]
     assert older["batch_id"] == saved_batch["batch_id"] and older["toc"] == candidate
     drop_prepare_cache(WID)
@@ -699,7 +721,7 @@ async def test_staged_compile_reuses_clusters_and_restores_saved_candidate(env, 
     restored = await advance("restore-toc", failed)
     assert restored.status_code == 200, restored.text
     ready = await _wait_state(env, "awaiting_toc")
-    assert ready["details"]["compile_config_snapshot"] == writing
+    assert ready["details"]["compile_config_snapshot"] == adjusted
     assert ready["batch_id"] != saved_batch["batch_id"] and len(calls) == 2
 
     env.gen.queue = [{"body_md": _page_body("手动编辑后的页面", refs=("u0",), broken=False),

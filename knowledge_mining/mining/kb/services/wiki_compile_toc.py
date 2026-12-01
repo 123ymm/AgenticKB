@@ -69,7 +69,11 @@ def validate_candidate(value: Any, details: dict[str, Any], *, confirm: bool,
         if confirm and not key:
             base = normalize_page_key(page["title"])
             if not page.get("create_new") and (base in reserved or page["title"] in titles):
-                raise WikiError(f"invalid_toc_shape:「{page['title']}」与已有页面或同批页面重名，请关联已有页面或选择「新建页面」")
+                message = f"「{page['title']}」与已有页面或同批页面重名，请关联已有页面或选择「新建页面」"
+                raise WikiError(f"invalid_toc_shape:{message}", diagnostics=[{
+                    "code": "wiki_toc_target_required", "severity": "error", "message": message,
+                    "node_id": page["node_id"],
+                }])
             reserved.add(base)
     return candidate
 

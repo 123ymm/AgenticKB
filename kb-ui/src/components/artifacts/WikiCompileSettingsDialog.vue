@@ -18,17 +18,18 @@
           <el-checkbox v-if="field.key === 'toc_target_pages'" :model-value="automatic" :disabled="busy"
             @change="setAutomatic($event === true)">自动</el-checkbox>
         </label>
-        <label v-if="group.name === '目录' && mode !== 'start'" class="compile-settings__instruction">
+        <label v-if="group.name === '目录'" class="compile-settings__instruction">
           <span>目录组织说明</span>
           <el-input v-model="instruction" type="textarea" :rows="2" maxlength="4000" :disabled="busy" />
         </label>
       </fieldset>
-      <p v-if="mode === 'regenerate-toc'" role="status">{{ rerunLabel }}</p>
+      <p v-if="mode === 'regenerate-toc'">沿用可复用的聚类结果，上一份目录草案可恢复。</p>
+      <p v-if="mode === 'adjust-writing'">保存后继续使用当前目录和素材选择，确认目录后开始写作。</p>
     </form>
     <template #footer>
       <el-button :disabled="busy" @click="reset">恢复默认</el-button>
       <el-button :disabled="busy" @click="emit('close')">取消</el-button>
-      <el-button type="primary" :loading="busy" :disabled="!valid" @click="submit">{{ title }}</el-button>
+      <el-button type="primary" :loading="busy" :disabled="!valid" @click="submit">{{ submitLabel }}</el-button>
     </template>
   </el-dialog>
 </template>
@@ -37,7 +38,7 @@
 import { computed, ref } from 'vue'
 import type { WikiCompileAction, WikiCompileConfig, WikiCompileSettings } from '@/types/artifacts'
 
-type Mode = 'start' | 'rewrite' | Extract<WikiCompileAction, 'recluster' | 'generate-toc' | 'regenerate-toc'>
+type Mode = 'start' | 'rewrite' | Extract<WikiCompileAction, 'recluster' | 'generate-toc' | 'regenerate-toc' | 'adjust-writing'>
 type Field = { key: string; label: string; step?: number }
 const props = defineProps<{ settings: WikiCompileSettings; mode: Mode; busy: boolean;
   rewriteScope?: { machine_pages: number; manual_pages: number; missing_pages: number } }>()
@@ -65,20 +66,25 @@ const groups: { name: string; fields: Field[] }[] = [
   ] },
 ]
 const titles: Record<Mode, string> = {
-  start: '开始取材和聚类', recluster: '调整参数并重新聚类',
-  'generate-toc': '生成目录', 'regenerate-toc': '应用参数',
-  rewrite: '沿用目录重新写作',
+  start: '调整聚类参数', recluster: '调整聚类参数',
+  'generate-toc': '调整目录参数', 'regenerate-toc': '调整目录参数',
+  'adjust-writing': '调整写作参数', rewrite: '调整写作参数',
+}
+const submitLabels: Record<Mode, string> = {
+  start: '开始取材和聚类', recluster: '重新聚类',
+  'generate-toc': '生成目录', 'regenerate-toc': '重新生成目录',
+  'adjust-writing': '保存参数', rewrite: '沿用目录重新写作',
 }
 const title = computed(() => titles[props.mode])
+const submitLabel = computed(() => submitLabels[props.mode])
 const copy = (config: WikiCompileConfig): WikiCompileConfig => JSON.parse(JSON.stringify(config))
 const values = ref(copy(props.settings.config))
 const instruction = ref(props.settings.directory_instruction)
 const automatic = ref(values.value.toc_target_pages === null)
 const visibleGroups = computed(() => groups.filter(group => {
-  if (props.mode === 'recluster') return group.name === '聚类'
-  if (props.mode === 'generate-toc') return group.name !== '聚类'
-  if (props.mode === 'rewrite') return group.name === '正文写作' || group.name === '系统专页'
-  return true
+  if (props.mode === 'start' || props.mode === 'recluster') return group.name === '聚类'
+  if (props.mode === 'generate-toc' || props.mode === 'regenerate-toc') return group.name === '目录'
+  return group.name === '正文写作' || group.name === '系统专页'
 }))
 
 function fieldValue(config: WikiCompileConfig, path: string): number | undefined {
@@ -108,15 +114,6 @@ const valid = computed(() => groups.every(group => group.fields.every(field => {
   return value !== undefined && Number.isFinite(value) && value >= min && value <= max &&
     (field.step !== undefined || Number.isInteger(value))
 })))
-
-const rerunLabel = computed(() => {
-  const changed = (field: Field) => getValue(field.key) !== fieldValue(props.settings.config, field.key)
-  if (groups[0].fields.some(changed)) return '将重新聚类并生成目录，原目录可恢复。'
-  if (groups[1].fields.some(changed) || instruction.value !== props.settings.directory_instruction) {
-    return '将复用有效的聚类并生成目录，原目录可恢复。'
-  }
-  return '将沿用当前目录和素材选择，确认后应用写作参数。'
-})
 
 function reset(): void {
   for (const group of visibleGroups.value) for (const field of group.fields) {

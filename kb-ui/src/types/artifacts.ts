@@ -507,7 +507,8 @@ export interface WikiCompileSettings {
   directory_instruction: string
 }
 
-export type WikiCompileAction = 'generate-toc' | 'recluster' | 'regenerate-toc' | 'back-to-clusters' | 'restore-toc'
+export type WikiCompileAction =
+  | 'generate-toc' | 'recluster' | 'regenerate-toc' | 'back-to-clusters' | 'restore-toc' | 'adjust-writing'
 
 export interface WikiCompileStagePayload {
   batch_id: string
