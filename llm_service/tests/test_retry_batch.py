@@ -4,6 +4,10 @@
 status/task_type/created_after/limit 圈定；重排语义与单任务 retry_task
 完全一致（queued + attempt_count=0 + 清 started/finished/lease）；圈定
 与执行之间的状态漂移计入 skipped；非可重试 status 与非法时间戳 400。
+
+BUG-18（2026-12-01 生产实测）：attempt_count 清零后 worker 的 attempt_no
+从 1 重新编起，历史 attempt 行必须随重排同事务删除——否则 INSERT 撞
+(task_id, attempt_no) 唯一键，安全网 fail 白烧重试次数直落死信。
 """
 from types import SimpleNamespace
 
@@ -39,6 +43,9 @@ class _FakeConnection:
         self._db = db
 
     async def execute(self, sql, params):
+        if sql.startswith("DELETE FROM agent_llm_attempts"):
+            self._db.deletes.append(list(params[0]))
+            return _FakeCursor([])
         return _FakeCursor(self._db.apply_update(sql, params))
 
 
@@ -66,6 +73,7 @@ class _FakeDB:
     def __init__(self, tasks=()):
         self._tasks = {t["id"]: dict(t) for t in tasks}
         self.updates = []
+        self.deletes = []
         self.pool = _FakePool(self)
 
     async def fetchall(self, sql, params):
@@ -150,6 +158,7 @@ async def test_dry_run_previews_matched_without_touching_db(bus):
     assert data["requeued"] == 0
     assert sorted(data["task_ids"]) == ["t-dl-1", "t-dl-2"]
     assert db.updates == []  # 预览不得动库
+    assert db.deletes == []  # BUG-18：预览也不得清 attempt 历史
     assert bus.events == []
     assert db._tasks["t-dl-1"]["status"] == "dead_letter"
 
@@ -179,6 +188,9 @@ async def test_ids_mode_requeues_only_retryable_and_resets_attempts(bus):
     # 未圈定的运行中/成功任务原样
     assert db._tasks["t-run"]["status"] == "running"
     assert db._tasks["t-ok"]["status"] == "succeeded"
+    # BUG-18：真实重排同事务清历史 attempt 行（只清 RETURNING 命中的任务）
+    assert len(db.deletes) == 1
+    assert sorted(db.deletes[0]) == ["t-dl", "t-failed"]
     assert [(t, e) for t, e, _ in bus.events] == [("t-failed", "submitted"), ("t-dl", "submitted")]
     assert all(msg == "task retried (batch)" for _, _, msg in bus.events)
 
@@ -202,6 +214,9 @@ async def test_status_drift_between_select_and_update_counts_as_skipped(bus):
     assert data["skipped"] == 1
     assert data["task_ids"] == ["t-dl"]  # 漂移任务不出现在重排结果里
     assert db._tasks["t-failed"]["status"] == "running"
+    # BUG-18：漂移任务未被重排，其 attempt 历史保留——DELETE 只圈重排命中者
+    assert len(db.deletes) == 1
+    assert db.deletes[0] == ["t-dl"]
 
 
 async def test_filter_mode_applies_type_time_window_and_limit(bus):
@@ -223,6 +238,29 @@ async def test_filter_mode_applies_type_time_window_and_limit(bus):
     data = out["data"]
     assert data["matched"] == 2  # 窗口外/异类型排除，limit 截断
     assert data["task_ids"] == ["t-new-emb-1", "t-new-emb-2"]
+
+
+async def test_real_run_clears_historical_attempts_for_requeued_tasks(bus):
+    """BUG-18 回归锚：带历史 attempt 的死信重排后必须能重新从 attempt_no=1 执行。
+
+    生产实测（2026-12-01）：重排只清 attempt_count 不清 agent_llm_attempts 行，
+    worker INSERT (task_id, attempt_no=1) 撞唯一键 → 安全网 fail 白烧次数直落
+    死信——重放功能对一切"曾经失败过"的任务（即全部可重试任务）失效。
+    """
+    db = _FakeDB(tasks=[
+        _task_row("t-dl-hist", "dead_letter", attempt_count=3),
+        _task_row("t-failed-hist", "failed", attempt_count=2),
+    ])
+    out = await retry_batch_tasks(
+        RetryBatchRequest(status=["dead_letter", "failed"], dry_run=False),
+        _request(db, bus),
+    )
+    assert out["data"]["requeued"] == 2
+    assert len(db.deletes) == 1
+    assert sorted(db.deletes[0]) == ["t-dl-hist", "t-failed-hist"]
+    # 重排后任务回到全新执行形态
+    assert all(t["attempt_count"] == 0 and t["status"] == "queued"
+               for t in db._tasks.values())
 
 
 async def test_real_run_with_no_match_skips_update_entirely(bus):
