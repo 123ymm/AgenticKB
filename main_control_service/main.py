@@ -1,14 +1,26 @@
 from __future__ import annotations
 
+import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
+import yaml
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
+from main_control_service import audit
 from main_control_service.auth import AuthMiddleware, SiteAdminValidator
+from main_control_service.auth_rate_limit import FixedWindowRateLimiter, LoginThrottle
 from main_control_service.config import MainControlSettings
+from main_control_service.config_masking import (
+    MaskMergeError,
+    mask_structured,
+    mask_yaml_text,
+    merge_masked_yaml,
+)
 from main_control_service.ip_whitelist import IpWhitelistMiddleware
 from main_control_service.proxy import (
     create_proxy_client,
@@ -23,6 +35,66 @@ from main_control_service.release_info import (
     load_current_release,
 )
 
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# BUG-05：配置敏感值掩码（读）+ 掩码回传合并（写）。
+# 掩码归 handler 层：service 返回原值，内部调用方（X-Internal-Auth，
+# request.state.internal_call）拿原值，浏览器/admin JWT 拿掩码值。
+# ---------------------------------------------------------------------------
+
+def _browser_masked(request: Request) -> bool:
+    return not getattr(request.state, "internal_call", False)
+
+
+def _masked_raw_response(request: Request, text: str, label: str) -> Response:
+    if _browser_masked(request):
+        try:
+            text, masked_paths = mask_yaml_text(text)
+        except yaml.YAMLError:
+            # 宁可拒读不可漏掩：文件本身坏了让管理员去服务器修。
+            raise HTTPException(status_code=503, detail="config_file_unparsable")
+        except MaskMergeError:
+            raise HTTPException(status_code=503, detail="config_masking_unsupported")
+        audit.log_config_read(request, masked_paths, label)
+    return Response(content=text, media_type="text/yaml")
+
+
+def _masked_json(request: Request, obj: Any, label: str) -> Any:
+    if _browser_masked(request):
+        obj, masked_paths = mask_structured(obj)
+        audit.log_config_read(request, masked_paths, label)
+    return obj
+
+
+def _merge_masked_or_400(incoming: str, disk_text: str) -> tuple[str, list[str]]:
+    """PUT 写路径合并：掩码回传 → 恢复磁盘原值；无法恢复 → 400（fail-closed）。"""
+    try:
+        return merge_masked_yaml(incoming, disk_text)
+    except MaskMergeError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"masked_value_not_restorable: {exc.reason}: "
+                f"{', '.join(exc.paths) if exc.paths else '(root)'}"
+            ),
+        ) from exc
+    except yaml.YAMLError as exc:
+        # 与 _save_yaml_text 同形态报文：非法 YAML 在合并层就 400。
+        raise HTTPException(status_code=400, detail=f"Invalid YAML: {exc}") from exc
+
+
+def _disk_text_or_empty(read_disk) -> str:
+    """读当前磁盘文本做合并基底；新建文件（404）返回空串——空基底上
+    任何掩码值都无原值可恢复，merge 会对其 400（fail-closed）。"""
+    try:
+        return read_disk()
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        return ""
+
 
 def _find_auth_mw(request: Request) -> AuthMiddleware | None:
     """在中间件栈中找 AuthMiddleware 实例（模块级，供 login/me/reload-auth 与测试复用）。"""
@@ -31,6 +103,49 @@ def _find_auth_mw(request: Request) -> AuthMiddleware | None:
         if isinstance(layer, AuthMiddleware):
             return layer
         layer = layer.app
+    return None
+
+
+def _client_ip(request: Request) -> str:
+    """客户端 IP：与 IP 白名单同一解析规则——仅可信代理的 X-Forwarded-For
+    左值，其余一律取直连地址（防伪造）。BUG-04 限流锁键用它。"""
+    layer = getattr(request.app, "middleware_stack", None) or request.app
+    while hasattr(layer, "app"):
+        if isinstance(layer, IpWhitelistMiddleware):
+            return layer._resolve_client_ip(request)
+        layer = layer.app
+    return request.client.host if request.client else "unknown"
+
+
+async def _json_object(request: Request) -> dict:
+    """解析 JSON 对象 body。非法 JSON / 非对象根 → 400（BUG-03：此前是裸 500）。"""
+    try:
+        body = await request.json()
+    except Exception as exc:  # noqa: BLE001 — json.JSONDecodeError / UnicodeDecodeError
+        raise HTTPException(status_code=400, detail="invalid JSON body") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON body must be an object")
+    return body
+
+
+def _first_enabled_mining_url(service: YamlConfigService) -> str | None:
+    """任一启用域的 mining_url（auth 是全局的，验密码/identify 与域无关）。
+
+    list_domains 每请求读 registry+pack；读侧带快照回退（BUG-03），仍失败时
+    抛出，由 login/identify 的兜底转成可诊断 503。
+    """
+    for entry in service.list_domains():
+        if not entry.get("enabled", True):
+            continue
+        did = entry.get("domain_id")
+        if not did:
+            continue
+        try:
+            svcs = service.get_domain_services(did)
+        except Exception:  # noqa: BLE001
+            continue
+        if svcs.get("mining_url"):
+            return str(svcs["mining_url"]).rstrip("/")
     return None
 
 
@@ -149,76 +264,133 @@ def create_app(
     # Auth — login / me（SKIP_PATHS 免 token）/ reload-auth（admin-only）
     # ------------------------------------------------------------------
 
+    # BUG-03 可观测：auth 入口最小进程内指标（重启归零；GET /api/v1/admin/auth-stats）。
+    auth_stats: dict[str, dict[str, float]] = {
+        name: {"total": 0, "errors_5xx": 0, "total_seconds": 0.0, "throttled_429": 0}
+        for name in ("login", "identify")
+    }
+
+    def _note_auth_5xx(name: str) -> None:
+        auth_stats[name]["errors_5xx"] += 1
+
+    # BUG-04 限流（进程内，重启归零；多实例部署需换 Redis/共享存储）：
+    # login 连续失败 5 次/5 分钟 → 锁 5 分钟（键含 username+IP）；identify 同
+    # IP 30 次/分钟（防批量枚举）。挂 app.state 供测试与运维观测。
+    login_throttle = LoginThrottle(fail_limit=5, fail_window=300.0, lock_seconds=300.0)
+    identify_limiter = FixedWindowRateLimiter(limit=30, window=60.0)
+    app.state.login_throttle = login_throttle
+    app.state.identify_limiter = identify_limiter
+
     @app.post("/api/v1/auth/login")
     async def login(request: Request) -> Response:
-        body = await request.json()
+        body = await _json_object(request)
         username = str(body.get("username") or "").strip()
         password = body.get("password")  # 可空：工号 member 无密码
         if not username:
             return JSONResponse(status_code=400, content={"detail": "username required"})
-        # auth 是全局的 —— 取任一启用域的 mining_url 即可（验密码与域无关）。
-        mining_url: str | None = None
-        for entry in service.list_domains():
-            if not entry.get("enabled", True):
-                continue
-            did = entry.get("domain_id")
-            if not did:
-                continue
-            try:
-                svcs = service.get_domain_services(did)
-            except Exception:  # noqa: BLE001
-                continue
-            if svcs.get("mining_url"):
-                mining_url = str(svcs["mining_url"]).rstrip("/")
-                break
-        if not mining_url:
-            return JSONResponse(status_code=503, content={"detail": "mining backend unavailable"})
-        result = await verify_user_via_mining(
-            mining_url, request.app.state.internal_verify_secret, username, password,
-        )
-        if not result or not result.get("ok"):
-            return JSONResponse(status_code=401, content={"detail": "invalid credentials"})
-        u = result["user"]
-        auth_mw = _find_auth_mw(request)
-        secret = auth_mw.jwt_secret if auth_mw else ""
-        ttl = auth_mw.token_ttl_seconds if auth_mw else 43200
-        from main_control_service.jwt_util import encode as jwt_encode
-        token = jwt_encode(
-            {"sub": u["username"], "uid": u.get("id"), "role": u["site_role"],
-             "name": u.get("display_name") or u["username"]},
-            secret, ttl=int(ttl),
-        )
-        return JSONResponse(content={"token": token, "user": u})
+        # BUG-04：锁定期间直接 429——连正确密码也不放行，且不回源 mining
+        # （防借 429/401 差异探测锁定窗口，也省上游调用）。
+        ip = _client_ip(request)
+        throttle_key = (username.lower(), ip)
+        locked = login_throttle.locked_for(throttle_key)
+        if locked > 0:
+            auth_stats["login"]["throttled_429"] += 1
+            logger.warning(
+                "login throttled username=%s ip=%s retry_after=%.0fs", username, ip, locked,
+            )
+            return JSONResponse(
+                status_code=429,
+                headers={"Retry-After": str(max(1, round(locked)))},
+                content={"detail": "too many failed attempts, try again later",
+                         "code": "auth_rate_limited"},
+            )
+        auth_stats["login"]["total"] += 1
+        started = time.monotonic()
+        try:
+            # auth 是全局的 —— 取任一启用域的 mining_url 即可（验密码与域无关）。
+            mining_url = _first_enabled_mining_url(service)
+            if not mining_url:
+                _note_auth_5xx("login")
+                return JSONResponse(status_code=503, content={"detail": "mining backend unavailable"})
+            result = await verify_user_via_mining(
+                mining_url, request.app.state.internal_verify_secret, username, password,
+            )
+            if not result or not result.get("ok"):
+                # BUG-04：失败计数 + 日志（username/ip/结果；不记密码）。
+                tripped = login_throttle.record_failure(throttle_key)
+                logger.warning(
+                    "login failed username=%s ip=%s result=invalid_credentials%s",
+                    username, ip, " lockout_engaged" if tripped else "",
+                )
+                return JSONResponse(status_code=401, content={"detail": "invalid credentials"})
+            login_throttle.record_success(throttle_key)
+            u = result["user"]
+            auth_mw = _find_auth_mw(request)
+            secret = auth_mw.jwt_secret if auth_mw else ""
+            ttl = auth_mw.token_ttl_seconds if auth_mw else 43200
+            from main_control_service.jwt_util import encode as jwt_encode
+            token = jwt_encode(
+                {"sub": u["username"], "uid": u.get("id"), "role": u["site_role"],
+                 "name": u.get("display_name") or u["username"]},
+                secret, ttl=int(ttl),
+            )
+            return JSONResponse(content={"token": token, "user": u})
+        except HTTPException:
+            raise
+        except Exception:  # noqa: BLE001 — BUG-03 兜底：配置瞬时坏态等未知异常不再裸 500
+            logger.exception("auth.login failed username=%s", username)
+            _note_auth_5xx("login")
+            return JSONResponse(status_code=503, content={
+                "detail": "auth backend temporarily unavailable",
+                "code": "auth_upstream_unavailable",
+            })
+        finally:
+            auth_stats["login"]["total_seconds"] += time.monotonic() - started
 
     @app.post("/api/v1/auth/identify")
     async def identify(request: Request) -> Response:
         """登录第一步：按用户名判定模式（password/member/not_found）。透传 mining。"""
-        body = await request.json()
+        # BUG-04：同 IP 固定窗口限流（30 次/分钟），防未鉴权批量枚举账号。
+        # 正常登录流程 1 次 identify + 1 次 login，不受影响。
+        ip = _client_ip(request)
+        if not identify_limiter.allow(ip):
+            auth_stats["identify"]["throttled_429"] += 1
+            logger.warning("identify throttled ip=%s", ip)
+            return JSONResponse(
+                status_code=429,
+                headers={"Retry-After": str(max(1, round(identify_limiter.retry_after(ip))))},
+                content={"detail": "too many identify requests, try again later",
+                         "code": "auth_rate_limited"},
+            )
+        body = await _json_object(request)
         username = str(body.get("username") or "").strip()
         if not username:
             return JSONResponse(status_code=400, content={"detail": "username required"})
-        mining_url: str | None = None
-        for entry in service.list_domains():
-            if not entry.get("enabled", True):
-                continue
-            did = entry.get("domain_id")
-            if not did:
-                continue
-            try:
-                svcs = service.get_domain_services(did)
-            except Exception:  # noqa: BLE001
-                continue
-            if svcs.get("mining_url"):
-                mining_url = str(svcs["mining_url"]).rstrip("/")
-                break
-        if not mining_url:
-            return JSONResponse(status_code=503, content={"detail": "mining backend unavailable"})
-        result = await identify_via_mining(
-            mining_url, request.app.state.internal_verify_secret, username,
-        )
-        if result is None:
-            return JSONResponse(status_code=502, content={"detail": "mining identify unavailable"})
-        return JSONResponse(content=result)
+        auth_stats["identify"]["total"] += 1
+        started = time.monotonic()
+        try:
+            mining_url = _first_enabled_mining_url(service)
+            if not mining_url:
+                _note_auth_5xx("identify")
+                return JSONResponse(status_code=503, content={"detail": "mining backend unavailable"})
+            result = await identify_via_mining(
+                mining_url, request.app.state.internal_verify_secret, username,
+            )
+            if result is None:
+                _note_auth_5xx("identify")
+                return JSONResponse(status_code=502, content={"detail": "mining identify unavailable"})
+            return JSONResponse(content=result)
+        except HTTPException:
+            raise
+        except Exception:  # noqa: BLE001 — BUG-03 兜底：配置瞬时坏态等未知异常不再裸 500
+            logger.exception("auth.identify failed username=%s", username)
+            _note_auth_5xx("identify")
+            return JSONResponse(status_code=503, content={
+                "detail": "auth backend temporarily unavailable",
+                "code": "auth_upstream_unavailable",
+            })
+        finally:
+            auth_stats["identify"]["total_seconds"] += time.monotonic() - started
 
     @app.get("/api/v1/auth/me")
     def me(request: Request) -> Response:
@@ -240,27 +412,45 @@ def create_app(
         return {"items": service.list_system_configs()}
 
     @app.get("/api/v1/system/{service_name}")
-    def get_system_config(service_name: str) -> dict:
-        return service.get_system_config(service_name)
+    def get_system_config(service_name: str, request: Request) -> dict:
+        return _masked_json(
+            request, service.get_system_config(service_name),
+            f"/api/v1/system/{service_name}")
 
     @app.get("/api/v1/system/{service_name}/raw")
-    def get_system_config_raw(service_name: str) -> Response:
-        return Response(content=service.get_system_config_yaml(service_name), media_type="text/yaml")
+    def get_system_config_raw(service_name: str, request: Request) -> Response:
+        return _masked_raw_response(
+            request, service.get_system_config_yaml(service_name),
+            f"/api/v1/system/{service_name}/raw")
 
     @app.put("/api/v1/system/{service_name}/raw")
     async def update_system_config_raw(service_name: str, request: Request) -> dict:
         body = await request.body()
         text = body.decode("utf-8")
+        disk_text = _disk_text_or_empty(
+            lambda: service.get_system_config_yaml(service_name))
+        merged, preserved = _merge_masked_or_400(text, disk_text)
+        audit.log_config_write(
+            request, preserved, f"/api/v1/system/{service_name}/raw")
         if service_name == "onenet":
             # 结构校验（键白名单+类型）——修复此前盲写、写坏后 mining 静默 503 的暗病。
-            service.validate_onenet_global_yaml(text)
-        service.update_system_config_yaml(service_name, text)
-        out: dict = {"ok": True}
+            # 校验放在 merge 之后：校验器看到的是恢复原值后的最终落盘文本。
+            service.validate_onenet_global_yaml(merged)
+        service.update_system_config_yaml(service_name, merged)
+        out: dict = {"ok": True, "preserved": preserved}
         if service_name == "llm_service":
             # 保存即生效：通知 llm_service 热加载（失败不影响保存，结果回显 UI）。
             out["llm_reload"] = await service.notify_llm_reload(
                 getattr(request.app.state, "internal_verify_secret", ""))
         return out
+
+    @app.post("/api/v1/system/auth/consume-bootstrap")
+    def consume_bootstrap_admin_password(request: Request) -> dict:
+        """BUG-05：mining 播种成功后调用（X-Internal-Auth），删除 auth.yaml 的
+        bootstrap.admin_password 行。仅限内部调用——admin JWT 也不行。"""
+        if not getattr(request.state, "internal_call", False):
+            raise HTTPException(status_code=403, detail="internal_only")
+        return {"ok": True, "removed": service.consume_bootstrap_admin_password()}
 
     # ------------------------------------------------------------------
     # LLM domain overrides — 62号第一期：chat+rerank 按域覆盖。
@@ -273,17 +463,22 @@ def create_app(
         return {"items": service.list_llm_domain_overrides()}
 
     @app.get("/api/v1/system/llm_service/domains/{domain_id}/raw")
-    def get_llm_domain_override_raw(domain_id: str) -> Response:
-        return Response(
-            content=service.get_llm_domain_override_yaml(domain_id),
-            media_type="text/yaml",
-        )
+    def get_llm_domain_override_raw(domain_id: str, request: Request) -> Response:
+        return _masked_raw_response(
+            request, service.get_llm_domain_override_yaml(domain_id),
+            f"/api/v1/system/llm_service/domains/{domain_id}/raw")
 
     @app.put("/api/v1/system/llm_service/domains/{domain_id}/raw")
     async def update_llm_domain_override_raw(domain_id: str, request: Request) -> dict:
         body = await request.body()
-        service.update_llm_domain_override_yaml(domain_id, body.decode("utf-8"))
-        return {"ok": True, "llm_reload": await service.notify_llm_reload(
+        disk_text = _disk_text_or_empty(
+            lambda: service.get_llm_domain_override_yaml(domain_id))
+        merged, preserved = _merge_masked_or_400(body.decode("utf-8"), disk_text)
+        audit.log_config_write(
+            request, preserved,
+            f"/api/v1/system/llm_service/domains/{domain_id}/raw")
+        service.update_llm_domain_override_yaml(domain_id, merged)
+        return {"ok": True, "preserved": preserved, "llm_reload": await service.notify_llm_reload(
             getattr(request.app.state, "internal_verify_secret", ""))}
 
     @app.delete("/api/v1/system/llm_service/domains/{domain_id}/raw")
@@ -297,8 +492,10 @@ def create_app(
         return out
 
     @app.get("/api/v1/system/llm_service/effective/{domain_id}")
-    def get_llm_effective_config(domain_id: str) -> dict:
-        return service.llm_effective_config(domain_id)
+    def get_llm_effective_config(domain_id: str, request: Request) -> dict:
+        return _masked_json(
+            request, service.llm_effective_config(domain_id),
+            f"/api/v1/system/llm_service/effective/{domain_id}")
 
     # ------------------------------------------------------------------
     # Onenet domain overrides —— 一张网凭据按域差异（镜像 62号 LLM 域覆盖）。
@@ -311,25 +508,32 @@ def create_app(
         return {"items": service.list_onenet_domain_overrides()}
 
     @app.get("/api/v1/system/onenet/domains/{domain_id}/raw")
-    def get_onenet_domain_override_raw(domain_id: str) -> Response:
-        return Response(
-            content=service.get_onenet_domain_override_yaml(domain_id),
-            media_type="text/yaml",
-        )
+    def get_onenet_domain_override_raw(domain_id: str, request: Request) -> Response:
+        return _masked_raw_response(
+            request, service.get_onenet_domain_override_yaml(domain_id),
+            f"/api/v1/system/onenet/domains/{domain_id}/raw")
 
     @app.put("/api/v1/system/onenet/domains/{domain_id}/raw")
     async def update_onenet_domain_override_raw(domain_id: str, request: Request) -> dict:
         body = await request.body()
-        service.update_onenet_domain_override_yaml(domain_id, body.decode("utf-8"))
-        return {"ok": True}
+        disk_text = _disk_text_or_empty(
+            lambda: service.get_onenet_domain_override_yaml(domain_id))
+        merged, preserved = _merge_masked_or_400(body.decode("utf-8"), disk_text)
+        audit.log_config_write(
+            request, preserved,
+            f"/api/v1/system/onenet/domains/{domain_id}/raw")
+        service.update_onenet_domain_override_yaml(domain_id, merged)
+        return {"ok": True, "preserved": preserved}
 
     @app.delete("/api/v1/system/onenet/domains/{domain_id}/raw")
     def delete_onenet_domain_override(domain_id: str) -> dict:
         return {"ok": True, "deleted": service.delete_onenet_domain_override(domain_id)}
 
     @app.get("/api/v1/system/onenet/effective/{domain_id}")
-    def get_onenet_effective_config(domain_id: str) -> dict:
-        return service.onenet_effective_config(domain_id)
+    def get_onenet_effective_config(domain_id: str, request: Request) -> dict:
+        return _masked_json(
+            request, service.onenet_effective_config(domain_id),
+            f"/api/v1/system/onenet/effective/{domain_id}")
 
     # ------------------------------------------------------------------
     # Domains — JSON list + YAML text CRUD
@@ -404,12 +608,15 @@ def create_app(
     @app.get("/api/v1/domains/{domain_id}")
     async def get_domain(domain_id: str, request: Request) -> dict:
         await require_domain_access(request, domain_id)
-        return service.get_domain(domain_id)
+        return _masked_json(
+            request, service.get_domain(domain_id), f"/api/v1/domains/{domain_id}")
 
     @app.get("/api/v1/domains/{domain_id}/raw")
     async def get_domain_raw(domain_id: str, request: Request) -> Response:
         await require_domain_access(request, domain_id)
-        return Response(content=service.get_domain_yaml(domain_id), media_type="text/yaml")
+        return _masked_raw_response(
+            request, service.get_domain_yaml(domain_id),
+            f"/api/v1/domains/{domain_id}/raw")
 
     @app.post("/api/v1/domains")
     async def create_domain(request: Request) -> dict:
@@ -422,9 +629,12 @@ def create_app(
     @app.put("/api/v1/domains/{domain_id}/raw")
     async def update_domain_raw(domain_id: str, request: Request) -> dict:
         body = await request.body()
-        text = body.decode("utf-8")
-        service.update_domain_yaml(domain_id, text)
-        return {"ok": True}
+        merged, preserved = _merge_masked_or_400(
+            body.decode("utf-8"), service.get_domain_yaml(domain_id))
+        audit.log_config_write(
+            request, preserved, f"/api/v1/domains/{domain_id}/raw")
+        service.update_domain_yaml(domain_id, merged)
+        return {"ok": True, "preserved": preserved}
 
     @app.delete("/api/v1/domains/{domain_id}")
     async def delete_domain(domain_id: str, request: Request) -> dict:
@@ -469,8 +679,8 @@ def create_app(
     # ------------------------------------------------------------------
 
     @app.get("/api/v1/serving-config")
-    def get_serving_config() -> dict:
-        return service.get_serving_config()
+    def get_serving_config(request: Request) -> dict:
+        return _masked_json(request, service.get_serving_config(), "/api/v1/serving-config")
 
     # ------------------------------------------------------------------
     # Service logs — read-only tail of /app/logs (written by supervisor)
@@ -647,6 +857,18 @@ def create_app(
                 except Exception as exc:  # noqa: BLE001 — best-effort fan-out
                     mining_hits.append({"url": base, "ok": False, "error": str(exc)})
         return {**result, "mining": mining_hits}
+
+    @app.get("/api/v1/admin/auth-stats")
+    def get_auth_stats() -> dict:
+        """BUG-03 可观测：login/identify 累计指标（进程内计数，重启归零）。"""
+        return {
+            name: {
+                **entry,
+                "avg_ms": round(entry["total_seconds"] / entry["total"] * 1000, 2)
+                if entry["total"] else 0.0,
+            }
+            for name, entry in auth_stats.items()
+        }
 
     return app
 
