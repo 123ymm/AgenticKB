@@ -172,13 +172,21 @@ async def retry_task(task_id: str, request: Request):
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
     async with db.pool.connection() as conn:
-        await conn.execute(
+        cur = await conn.execute(
             """UPDATE agent_llm_tasks
                SET status = 'queued', attempt_count = 0, available_at = %s,
                    started_at = NULL, finished_at = NULL, lease_expires_at = NULL, updated_at = %s
-               WHERE id = %s""",
-            (now, now, task_id),
+               WHERE id = %s AND status = ANY(%s)""",
+            (now, now, task_id, list(_RETRYABLE_STATUSES)),
         )
+        # 状态守卫下沉进 UPDATE（与批量侧同模式）：上面的 SELECT 只是 UX
+        # 预检；检查与提交之间任务漂移（如已被 worker 认领为 running）时
+        # rowcount=0，拒绝重放——不删该任务在跑的 attempt 记录、不 emit。
+        if cur.rowcount == 0:
+            raise HTTPException(
+                status_code=409,
+                detail=f"task state changed since check; not retryable anymore",
+            )
         # BUG-18：重放即重生——attempt_count 清零后 worker 以 attempt_no =
         # attempt_count+1 从 1 重新编起，历史 attempt 行不清会撞
         # agent_llm_attempts 的 (task_id, attempt_no) 唯一键，异常落入安全网
@@ -215,6 +223,7 @@ async def batch_cancel_tasks(body: BatchCancelRequest, request: Request):
 
 
 # 与 retry_task 的单任务守卫保持同集：只有这三种终态允许重排。
+# （retry_task 的 UPDATE 守卫也用这张表——预检 SELECT 只是 UX，真守卫在事务内。）
 _RETRYABLE_STATUSES = ("failed", "dead_letter", "cancelled")
 
 
