@@ -9,7 +9,7 @@ from __future__ import annotations
 
 #: 幂等键构成部分（决策4：升级 prompt 必须同步升版本，否则命中旧任务缓存）。
 TOC_PROMPT_VERSION = "wiki-toc-3"
-PAGE_PROMPT_VERSION = "wiki-page-4"
+PAGE_PROMPT_VERSION = "wiki-page-5"
 QUALITY_PROMPT_VERSION = "wiki-quality-1"
 
 #: 全书页数硬上限（决策3：页 cap 前移到目录生成+confirm 校验+写作防御三层）。
@@ -44,6 +44,8 @@ PAGE_SYSTEM_HEAD = (
     "<!-- /section:块key --> 标记，子块标记要放在父块的起止标记之间。"
     "章节块使用与层级对应的标题，引用块使用 >。"
     "citation_policy=per_item 时，每个事实项都带 [[src:unit_id]]。"
+    "单独列出来源时，默认在每个引用标记旁写一句基于该切片的简短摘要，"
+    "格式如 - [[src:unit_id]] — 切片摘要。正文块明确要求其他来源格式时，按该块的要求写。"
     "站内链接写作 [[页面键|展示文字]]，目标取自可用页键。"
     "wiki_links=inline 时把链接嵌入正文，list 时每条链接单列，explained 时解释链接与当前内容的关系。"
     "按 link_instruction 判断目标和展示文字。素材引用限实际提供的素材。无据不写。"

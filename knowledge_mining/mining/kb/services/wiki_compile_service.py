@@ -214,9 +214,10 @@ class CompileService:
             raise WikiError("no_sources")
         batch = guard.get("batch")
         if batch is None:
-            # 守卫内已过在飞/源检查，建批为空只剩护栏超限一种可能
-            raise WikiError(
-                f"too_many_units:{int(guard.get('unit_total') or 0)}")
+            unit_total = int(guard.get("unit_total") or 0)
+            if unit_total == 0:
+                raise WikiError("no_units")
+            raise WikiError(f"too_many_units:{unit_total}")
         batch_id = str(batch["batch_id"])
         self._spawn(artifact_id, self._run_prepare(batch_id, artifact_id))
         return {"batch_id": batch_id, "state": "preparing"}

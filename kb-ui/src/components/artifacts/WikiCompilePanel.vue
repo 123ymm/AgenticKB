@@ -332,6 +332,9 @@ const activeStep = computed(() => {
 })
 const flowDetail = computed(() => {
   if (state.value === 'completed') return '编译完成'
+  if (state.value === 'failed' && status.value?.error === 'no_units') {
+    return '取材失败，绑定范围内没有可用切片。请先完成文档入库，或调整绑定来源。'
+  }
   if (state.value === 'failed') return '编译失败，详情见下方报告'
   if (state.value === 'cancelled') return '编译已取消'
   if (state.value === 'awaiting_toc') return '目录已生成，等待确认后继续写作'

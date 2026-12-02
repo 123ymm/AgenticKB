@@ -263,7 +263,7 @@ class FakeCompileInputsDB:
                         ((src.get("scope") or {}).get("directories") or [])]
                 fp = await self.current_fingerprint(str(src["kb_id"]), dirs)
                 total += sum(int(s["unit_count"]) for s in fp["snapshots"])
-            if total > int(max_units):
+            if total == 0 or total > int(max_units):
                 return {"in_flight": None, "batch": None,
                         "sources": sources, "unit_total": total}
             if self.guard_yield:
@@ -598,6 +598,7 @@ async def test_tree_candidate_persists_edits_and_writes_selected_type(env):
     assert page["page_type"] == "faq" and page["frontmatter"]["question"] == "怎么配置？"
     system_prompt = env.gen.calls[-2]["messages"][0]["content"]
     assert "先概括供电条件" in system_prompt and "关键词使用实际配置项名称" in system_prompt
+    assert "[[src:unit_id]] — 切片摘要" in system_prompt
     result = (await env.wdb.get_draft_toc(WID))["toc"]
     assert result["nodes"][0]["children"][0]["children"][0] == {
         "node_id": leaf["node_id"], "type": "page", "page_key": "供电常见问题",
@@ -828,16 +829,26 @@ async def test_full_state_machine_happy_path(env):
     assert env.adb.artifacts[WID]["draft_open"] is True
 
 
-async def test_failed_path_no_units(env):
-    """绑定源取材为空 → failed + error=no_units（指纹有快照但零单元）。"""
+async def test_start_requires_units_across_bound_sources(env):
+    """所有来源都没有切片时拒绝建批，有任一可用来源时允许继续。"""
     env.inputs.collected["kb-1"] = []
     env.inputs.kb_fingerprints["kb-1"] = {
         "snapshots": [{"snapshot_id": "snap-1", "unit_count": 0,
                        "directory_path": "方案"}], "computed_at": "X"}
     await _bind(env)
-    await _start(env)
-    batch = await _wait_state(env, "failed")
-    assert _details(batch)["error"] == "no_units"
+    url = f"/api/artifacts/{WID}/wiki/compile"
+    response = await env.client.post(url, json={})
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["code"] == "no_units"
+    assert await env.inputs.latest_compile_batch(WID) is None
+    assert not env.gen.calls
+
+    _seed_corpus(env, kb_ids=("kb-2",))
+    await _bind(env, "kb-2")
+    response = await env.client.post(url, json={})
+    assert response.status_code == 200, response.text
+    batch = await _wait_state(env, "awaiting_clusters")
+    assert _details(batch)["stats"]["unit_count"] == 6
 
 
 async def test_cancel_awaiting_toc(env):
@@ -1923,10 +1934,10 @@ async def test_routes_four_endpoints_happy_and_errors(env):
 
 
 async def test_status_error_state_surfaced(env):
-    """failed 态 status 携带 error 字段。"""
+    """预检有记录但取材拿不到有效切片时，status 仍返回失败原因。"""
     env.inputs.collected["kb-1"] = []
     env.inputs.kb_fingerprints["kb-1"] = {
-        "snapshots": [{"snapshot_id": "snap-1", "unit_count": 0,
+        "snapshots": [{"snapshot_id": "snap-1", "unit_count": 1,
                        "directory_path": "方案"}], "computed_at": "X"}
     await _bind(env)
     r = await env.client.post(f"/api/artifacts/{WID}/wiki/compile", json={})

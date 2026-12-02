@@ -507,8 +507,8 @@ class CompileInputsDB:
         ② 查 active 源；无源 → 返回空 sources（service 翻 422 no_sources，
            **不建批**——不留孤儿批次行）；
         ③ Σ 各源 scope 内单元数（口径同 current_fingerprint 的 CTE/LATERAL/
-           FILTER 常量——同一连接内联执行，免嵌套取池）超 max_units → 返回
-           unit_total（service 翻 422 too_many_units，同样不建批）；
+           FILTER 常量——同一连接内联执行，免嵌套取池）为 0 或超 max_units 时，
+           返回 unit_total 供 service 翻译错误，不建批；
         ④ INSERT 新批次（channel=wiki_compile，file_name/sheet_name 空串——
            NOT NULL DEFAULT '' 列的显式放行口径，对齐 db_artifacts.create_batch
            的 wiki_compile 分支）。**details 随 INSERT 原子携带
@@ -559,7 +559,7 @@ class CompileInputsDB:
                         (src.get("scope") or {}).get("directories") or [])
                     unit_total += await self._scope_unit_count_in_conn(
                         conn, str(src["kb_id"]), dirs)
-                if unit_total > int(max_units):
+                if unit_total == 0 or unit_total > int(max_units):
                     return {"in_flight": None, "batch": None,
                             "sources": sources, "unit_total": unit_total}
                 details = await prepare(conn, art, source_scopes(sources)) if prepare else {}

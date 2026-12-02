@@ -1092,7 +1092,7 @@ watch(() => props.artifactId, () => {
   tocUpdatedAt = undefined
 })
 
-/** 正文点击委托：双链 → 切页；溯源角标 → 复制切片 ID。 */
+/** 正文点击委托：双链切页，独立来源条目打开切片，行内角标复制切片 ID。 */
 function onContentClick(event: MouseEvent): void {
   const navKey = extractWikiNavTarget(event.target)
   if (navKey !== null) {
@@ -1103,7 +1103,11 @@ function onContentClick(event: MouseEvent): void {
   const unitId = extractWikiSrcUnit(event.target)
   if (unitId !== null) {
     event.preventDefault()
-    void copyUnitId(unitId)
+    if (event.target instanceof Element && event.target.closest('button.wiki-src-entry')) {
+      void openUnitSource(unitId)
+    } else {
+      void copyUnitId(unitId)
+    }
   }
 }
 

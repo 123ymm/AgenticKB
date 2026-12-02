@@ -61,8 +61,10 @@ const REPORT_ROWS = [
 const props = defineProps<{ status: WikiCompileStatus }>()
 
 /** 失败原因只在 failed 态展示（completed/cancelled 无 error 语义）。 */
-const errorText = computed(() =>
-  String(props.status.state) === 'failed' ? (props.status.error ?? '') : '')
+const errorText = computed(() => {
+  if (String(props.status.state) !== 'failed') return ''
+  return props.status.error === 'no_units' ? '绑定范围内没有可用切片' : (props.status.error ?? '')
+})
 
 const conflicts = computed<WikiCompileConflict[]>(() => props.status.conflicts ?? [])
 const specialConflicts = computed(() => {

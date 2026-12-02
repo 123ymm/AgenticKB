@@ -932,4 +932,10 @@ describe('WikiCompileReport', () => {
       .toContain('writing_failed:TimeoutError')
     expect(wrapper.find('[data-test="wiki-compile-conflicts"]').exists()).toBe(false)
   })
+
+  it('没有可用切片时显示中文失败原因', () => {
+    const wrapper = mountReport({ batch_id: 'b1', state: 'failed', error: 'no_units' })
+    expect(wrapper.get('[data-test="wiki-compile-error"]').text()).toContain('绑定范围内没有可用切片')
+    wrapper.unmount()
+  })
 })

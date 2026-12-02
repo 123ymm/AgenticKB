@@ -574,6 +574,21 @@ describe('WikiReaderPanel 溯源回原文（Q01）', () => {
     expect(state.routerPush).toHaveBeenCalledWith('/kb/kb-1')
   })
 
+  it('正文的独立来源条目打开原文', async () => {
+    state.api.getWikiPage.mockResolvedValueOnce({
+      ...glossaryPage, body_md: `${glossaryPage.body_md}\n\n## 来源\n\n- [[src:unit-9]]`,
+    })
+    state.api.getWikiUnitSource.mockResolvedValueOnce(unitSource)
+    const wrapper = mountReader()
+    await flushPromises()
+
+    await wrapper.get('button.wiki-src-entry[data-unit-id="unit-9"]').trigger('click')
+    await flushPromises()
+    expect(state.api.getWikiUnitSource).toHaveBeenCalledWith('art-1', 'unit-9')
+    expect(wrapper.get('[data-test="wiki-unit-source-dialog"]').text()).toContain('MOP 是移动对外门户')
+    expect(state.clipboard.writeText).not.toHaveBeenCalled()
+  })
+
   it('无权/失效（404 unit_not_found 同面）→ 弹层显示后端文案，不崩不白屏', async () => {
     state.apiErrorDetail.mockResolvedValueOnce('来源单元不存在或无权限访问')
     state.api.getWikiUnitSource.mockRejectedValueOnce({

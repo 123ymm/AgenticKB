@@ -50,6 +50,16 @@ describe('renderWikiMarkdown', () => {
     expect(sup?.textContent).toBe('¶')
   })
 
+  it('为纯引文来源项提供可点击的切片名称，并保留带摘要的来源文本', () => {
+    const host = renderToHost('## 来源\n\n- [[src:abcdef0123456789abcd]]\n- [[src:u2]] — 供电切片摘要\n- `[[src:u3]]`')
+    const button = host.querySelector('button.wiki-src-entry')
+    expect(button?.textContent).toBe('查看来源切片 · abcdef01…abcd')
+    expect(extractWikiSrcUnit(button)).toBe('abcdef0123456789abcd')
+    expect(host.querySelector('li sup[data-unit-id="u2"]')?.parentElement?.textContent).toContain('供电切片摘要')
+    expect(host.querySelector('code')?.textContent).toBe('[[src:u3]]')
+    expect(host.querySelectorAll('button.wiki-src-entry')).toHaveLength(1)
+  })
+
   it('key/锚文本/unit_id 含 HTML 特殊字符时先转义——属性值 round-trip 原文且无逃逸标签', () => {
     const host = renderToHost('[[a<b"c]] 与 [[x|锚<>&文本]] 以及 [[src:u"1]]')
     // 属性值按原文读回（转义在序列化层完成，语义不丢）

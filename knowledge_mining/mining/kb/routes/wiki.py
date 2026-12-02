@@ -227,6 +227,7 @@ _WIKI_HTTP_STATUS: dict[str, int] = {
     "invalid_toc": 422,
     "invalid_query": 422,
     "no_sources": 422,
+    "no_units": 422,
     "too_many_units": 422,
     "too_many_pages": 422,
     # 批次4 Task 4：serving 转发故障族——网关类基础设施错误统一 502
@@ -259,6 +260,7 @@ _WIKI_MESSAGES: dict[str, str] = {
     # Q01：与「不存在」同面——不向无源库读权者泄露 unit 存在性。
     "unit_not_found": "来源单元不存在或无权限访问",
     "no_sources": "未绑定任何知识库来源，请先在来源面板绑定",
+    "no_units": "绑定范围内没有可用于编译的切片。请先完成文档入库，或绑定已有可用切片的知识库",
     # 上限数从服务常量派生（审查 Minor：文案与 MAX_UNITS 不双源漂移）。
     "too_many_units": f"绑定范围内检索单元超上限（{MAX_UNITS}），"
                       "请收窄目录范围",

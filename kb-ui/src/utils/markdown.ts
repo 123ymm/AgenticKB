@@ -6,6 +6,7 @@
  * 消费方：WikiEditorPanel 预览、WikiReaderPanel 正文等制品渲染面。
  */
 import { Marked, marked } from 'marked'
+import type { Token, Tokens } from 'marked'
 import DOMPurify from 'dompurify'
 
 export function renderMarkdown(md: string): string {
@@ -27,8 +28,23 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;')
 }
 
+type SourceReference = Tokens.Generic & { target: string; standalone?: boolean }
+
+function isSourceReference(token: Token): token is SourceReference {
+  return token.type === 'wikiReference' && String(token.target).startsWith('src:')
+}
+
 const wikiMarkdown = new Marked()
 wikiMarkdown.use({
+  walkTokens(token) {
+    if (token.type !== 'list_item' || token.task || token.tokens?.length !== 1) return
+    const [content] = token.tokens
+    if (content.type !== 'text' && content.type !== 'paragraph') return
+    const inline: Token[] = content.tokens ?? []
+    if (inline.every(part => isSourceReference(part) || (part.type === 'text' && !part.raw.trim()))) {
+      for (const reference of inline.filter(isSourceReference)) reference.standalone = true
+    }
+  },
   extensions: [{
     name: 'wikiReference',
     level: 'inline',
@@ -47,8 +63,13 @@ wikiMarkdown.use({
     },
     renderer(token) {
       const target = String(token.target)
-      if (target.startsWith('src:')) {
-        const unit = escapeHtml(target.slice(4).trim())
+      if (isSourceReference(token)) {
+        const id = target.slice(4).trim()
+        const unit = escapeHtml(id)
+        if (token.standalone) {
+          const label = escapeHtml(id.length > 16 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id)
+          return `<button type="button" class="wiki-src wiki-src-entry" data-unit-id="${unit}" title="${unit}">查看来源切片 · ${label}</button>`
+        }
         return '<sup class="wiki-src" data-unit-id="' + unit + '" title="' + unit + '">¶</sup>'
       }
       return '<a href="#" data-wiki-page="' + escapeHtml(target) + '">'
@@ -69,8 +90,8 @@ export function extractWikiNavTarget(el: EventTarget | null): string | null {
   return el.closest('a[data-wiki-page]')?.getAttribute('data-wiki-page') ?? null
 }
 
-/** 点击委托：命中溯源角标（sup.wiki-src）→ 切片 unit_id；否则 null。 */
+/** 点击委托：命中正文引用或独立来源条目 → 切片 unit_id；否则 null。 */
 export function extractWikiSrcUnit(el: EventTarget | null): string | null {
   if (!(el instanceof Element)) return null
-  return el.closest('sup.wiki-src')?.getAttribute('data-unit-id') ?? null
+  return el.closest('.wiki-src[data-unit-id]')?.getAttribute('data-unit-id') ?? null
 }

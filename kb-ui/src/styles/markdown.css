@@ -143,6 +143,20 @@
   background: var(--kb-accent-soft, rgba(8, 145, 178, 0.08));
   color: var(--kb-accent, #0891b2);
 }
+.markdown-body .wiki-src-entry {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--kb-accent, #0891b2);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.markdown-body .wiki-src-entry:focus-visible {
+  outline: 2px solid var(--kb-accent, #0891b2);
+  outline-offset: 3px;
+}
 
 /* 强调 */
 .markdown-body strong { font-weight: 600; }
