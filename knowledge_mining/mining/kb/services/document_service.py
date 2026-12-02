@@ -32,7 +32,9 @@ from knowledge_mining.mining.contracts.storage.types import ObjectLocation, PutO
 from knowledge_mining.mining.infra.object_store.keys import build_object_key
 from knowledge_mining.mining.kb.db import KbDB
 from knowledge_mining.mining.kb.services.folder_service import FolderService
-from knowledge_mining.mining.kb.services.kb_service import Duplicate, Forbidden, KbService, NotFound
+from knowledge_mining.mining.kb.services.kb_service import (
+    DOC_404, DOC_READ_403, KB_404, Duplicate, Forbidden, KbService, NotFound,
+)
 from knowledge_mining.mining.kb.storage import build_document_key, build_storage_path
 
 
@@ -90,6 +92,48 @@ def resolve_upload_mime(filename: str, declared: str | None) -> str:
     if declared not in _GENERIC_MIME:
         return declared
     return "application/octet-stream"
+
+
+#: 上传扩展名白名单（BUG-02）：从 MIME 回落表派生，两者永不脱节
+#: （.chm/.hdx 是正式支持的归档格式，见 UploadConfig.archive_exts_set）。
+_ALLOWED_EXTS = frozenset(_EXTENSION_MIME)
+
+#: 归档成员的资产格式豁免集（BUG-02 口径 2026-11-26）：真实 hdx/chm 包
+#: 天然内嵌图片与 CHM 索引部件——批次2b 决策"全部入库，含图片等资产"
+#: 继续成立。成员白名单 = 文档格式 ∪ 资产格式；可执行/任意二进制整包拒。
+_ARCHIVE_ASSET_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".bmp", ".webp", ".ico",
+    ".hhc", ".hhk", ".hhp", ".css",
+})
+
+
+def _validate_extension(filename: str) -> None:
+    """上传入口前置白名单（BUG-02）：扩展名不在支持集合 → ValueError
+    （上传/替换/MCP 三条路由均映射 400）。此前未知扩展名回落
+    octet-stream 照常入库，只能等挖掘层失败兜底。"""
+    ext = Path(filename).suffix.lower()
+    if ext not in _ALLOWED_EXTS:
+        raise ValueError(
+            f"不支持的文件类型 {ext or '(无扩展名)'}；"
+            f"支持：{'、'.join(sorted(e[1:] for e in _ALLOWED_EXTS))}"
+        )
+
+
+def _reject_disallowed_members(extracted_files: list[str]) -> None:
+    """归档成员整包预检（BUG-02）：任一成员既非文档格式也非资产格式 →
+    整包 ValueError。须在建目录/入库之前调用，拒绝时不留任何残留；
+    越界成员在错误中列出（前 10 个 + 总数）。"""
+    member_ok = _ALLOWED_EXTS | _ARCHIVE_ASSET_EXTS
+    bad = [rel for rel in extracted_files
+           if Path(rel).suffix.lower() not in member_ok]
+    if bad:
+        shown = "、".join(bad[:10])
+        if len(bad) > 10:
+            shown += f" 等 {len(bad)} 个文件"
+        raise ValueError(
+            f"归档包含不支持的文件类型：{shown}；"
+            f"支持：{'、'.join(sorted(e[1:] for e in member_ok))}"
+        )
 
 
 #: 同步解压的成员数阈值（批次2c）：≤ 此值的归档在 HTTP 请求内同步完成，
@@ -282,7 +326,7 @@ class DocumentService:
     ) -> dict[str, Any]:
         kb = await self._db.get_kb(kb_id)
         if kb is None:
-            raise NotFound(kb_id)
+            raise NotFound(KB_404)
         await self._svc._assert_write(kb_id, owner_id)  # IDOR 防护：写权限校验（admin/owner/editor）
         # Preserve the existing traversal validation without writing bytes to
         # the legacy upload root.  Object keys are content-addressed and never
@@ -312,7 +356,7 @@ class DocumentService:
         """
         kb = await self._db.get_kb(kb_id)
         if kb is None:
-            raise NotFound(kb_id)
+            raise NotFound(KB_404)
         await self._svc._assert_write(kb_id, owner_id)
         build_storage_path(self._upload_root, kb_id, directory_path, filename)
         normalized_directory = _normalize_directory(directory_path)
@@ -352,6 +396,9 @@ class DocumentService:
         归档分支不透传 directory（网页在子文件夹传 ZIP 落到库根目录的现存
         bug，本方法即为修复点：服务层修一遍，网页+MCP 同时受益）。
         """
+        # BUG-02：上传入口前置白名单——网页与 MCP 同源收敛于此，未过审的
+        # 扩展名在触碰任何存储/DB 之前拒绝（路由映射 400）。
+        _validate_extension(filename)
         cfg = UploadConfig()
         # 归一一次，两个分支共用同一目录口径（upload_stream 内还会再归一，幂等）
         normalized_directory = _normalize_directory(directory_path)
@@ -437,7 +484,9 @@ class DocumentService:
             kb_id, normalized_directory, normalized_filename, include_deleted=True,
         )
         if soft_deleted is not None and soft_deleted.get("deleted_at") is None:
-            raise Duplicate("同目录已存在该文件；更新内容请使用替换当前文件。")
+            raise Duplicate(
+                f"同目录已存在同名文件「{normalized_filename}」；"
+                "更新内容请使用「替换当前文件」。")
         if soft_deleted is not None and soft_deleted.get("deleted_at") is not None:
             revived = await self._db.revive_document_from_storage(
                 soft_deleted["id"],
@@ -530,7 +579,7 @@ class DocumentService:
         """有界读取对象字节（onenet 预览渲染用；legacy 本地文档返回 None）."""
         doc = await self._db.get_document_identity(document_id)
         if doc is None:
-            raise NotFound(document_id)
+            raise NotFound(DOC_404)
         await self._assert_document_read(doc, user_id)
         if not doc.get("storage_object_id"):
             return None
@@ -538,7 +587,7 @@ class DocumentService:
             raise RuntimeError("KB object storage is not configured")
         record = await self._storage_objects.get(doc["storage_object_id"])
         if record is None or record.state != "AVAILABLE":
-            raise NotFound(document_id)
+            raise NotFound(DOC_404)
         from knowledge_mining.mining.contracts.storage.types import ObjectLocation
 
         stream = self._object_store.get_stream(ObjectLocation(
@@ -703,7 +752,7 @@ class DocumentService:
 
         kb = await self._db.get_kb(kb_id)
         if kb is None:
-            raise NotFound(kb_id)
+            raise NotFound(KB_404)
         await self._svc._assert_write(kb_id, owner_id)  # IDOR 防护：写权限校验（admin/owner/editor）
         # codex P2-2（58号二审）：base_directory 解压前复核存在——签票后目录被删时，
         # 普通文件路径会被 assert_directory_exists 拒，而归档的 ensure_folder_path
@@ -748,6 +797,10 @@ class DocumentService:
                 if result.error:
                     raise ValueError(result.error)
                 extracted_files = result.extracted_files
+
+            # BUG-02：成员整包预检（文档格式 ∪ 资产格式）——置于建目录与
+            # 成员入库之前，拒绝时不留任何残留（整包 400，列出越界成员）。
+            _reject_disallowed_members(extracted_files)
 
             # 统一以压缩包名建总文件夹（批次2b 决策）：成员目录 = 包名/内部路径；
             # 58号§2.5：指定目录上传时前缀 base_directory → {目录}/{包名}/…
@@ -870,12 +923,12 @@ class DocumentService:
             return
         if await self._db.document_readable_by_user(str(doc["id"]), user_id):
             return
-        raise Forbidden(str(doc["id"]))
+        raise Forbidden(DOC_READ_403)
 
     async def get_document(self, *, document_id: str, user_id: str) -> dict[str, Any]:
         doc = await self._db.get_document_identity(document_id)
         if doc is None:
-            raise NotFound(document_id)
+            raise NotFound(DOC_404)
         await self._assert_document_read(doc, user_id)
         self._fill_meta(doc)
         return doc
@@ -891,7 +944,7 @@ class DocumentService:
         """
         doc = await self._db.get_document_identity(document_id)
         if doc is None:
-            raise NotFound(document_id)
+            raise NotFound(DOC_404)
         kb_id = doc["kb_id"]
         await self._svc._assert_write(kb_id, user_id)
         base = (self._upload_root / kb_id).resolve()
@@ -911,7 +964,7 @@ class DocumentService:
         """恢复软删文档：身份行与对象指针原样回来。"""
         doc = await self._db.get_document_identity(document_id, include_deleted=True)
         if doc is None:
-            raise NotFound(document_id)
+            raise NotFound(DOC_404)
         await self._svc._assert_write(doc["kb_id"], user_id)
         if doc.get("deleted_at") is None:
             return doc  # 幂等：本来就没删
@@ -929,7 +982,7 @@ class DocumentService:
     ) -> dict[str, Any]:
         doc = await self._db.get_document_identity(document_id)
         if doc is None:
-            raise NotFound(document_id)
+            raise NotFound(DOC_404)
         await self._svc._assert_write(doc["kb_id"], user_id)
         try:
             return await self._db.update_document_identity(
@@ -948,7 +1001,7 @@ class DocumentService:
             raise ValueError("expected_revision must be a non-negative integer")
         doc = await self._db.get_document_identity(document_id)
         if doc is None or doc["kb_id"] != kb_id:
-            raise NotFound(document_id)
+            raise NotFound(DOC_404)
         await self._svc._assert_write(kb_id, user_id)
         if doc.get("content_revision") != expected_revision:
             raise ContentRevisionConflict("文件已发生变化，请刷新后重新选择替换。")
@@ -984,7 +1037,7 @@ class DocumentService:
         """
         doc = await self._db.get_document_identity(document_id)
         if doc is None:
-            raise NotFound(document_id)
+            raise NotFound(DOC_404)
         await self._assert_document_read(doc, user_id)
         if not doc.get("storage_object_id"):
             return None
@@ -992,7 +1045,7 @@ class DocumentService:
             raise RuntimeError("KB object storage is not configured")
         record = await self._storage_objects.get(doc["storage_object_id"])
         if record is None or record.state != "AVAILABLE":
-            raise NotFound(document_id)
+            raise NotFound(DOC_404)
         from knowledge_mining.mining.contracts.storage.types import (
             ObjectLocation,
         )
@@ -1016,7 +1069,7 @@ class DocumentService:
         """
         doc = await self._db.get_document_identity(document_id)
         if doc is None:
-            raise NotFound(document_id)
+            raise NotFound(DOC_404)
         await self._assert_document_read(doc, user_id)
         if not doc.get("storage_object_id"):
             return None
@@ -1024,7 +1077,7 @@ class DocumentService:
             raise RuntimeError("KB object storage is not configured")
         record = await self._storage_objects.get(doc["storage_object_id"])
         if record is None or record.state != "AVAILABLE":
-            raise NotFound(document_id)
+            raise NotFound(DOC_404)
         from knowledge_mining.mining.contracts.storage.types import (
             ObjectLocation,
         )
@@ -1042,14 +1095,14 @@ class DocumentService:
     async def download_path(self, *, document_id: str, user_id: str) -> Path:
         doc = await self._db.get_document_identity(document_id)
         if doc is None:
-            raise NotFound(document_id)
+            raise NotFound(DOC_404)
         await self._assert_document_read(doc, user_id)
         p = Path(doc["storage_path"])
         base = (self._upload_root / doc["kb_id"]).resolve()
         try:
             p.resolve().relative_to(base)
         except ValueError as exc:
-            raise NotFound(document_id) from exc
+            raise NotFound(DOC_404) from exc
         if not p.exists():
-            raise NotFound(document_id)
+            raise NotFound(DOC_404)
         return p
