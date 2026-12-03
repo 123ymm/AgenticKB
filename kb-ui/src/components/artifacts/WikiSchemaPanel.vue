@@ -36,19 +36,28 @@
       </el-table-column>
     </el-table>
 
-    <el-dialog v-model="dialog" :title="readOnly ? '查看页型' : editingKey ? '编辑页型' : '新增页型'" width="min(900px, 94vw)" append-to-body>
-      <el-form label-position="top" @submit.prevent="saveType">
+    <el-dialog v-model="dialog" class="wiki-schema__type-dialog" top="6vh" width="min(900px, 94vw)"
+      :title="readOnly ? '查看页型' : editingKey ? '编辑页型' : '新增页型'" append-to-body>
+      <el-form class="wiki-schema__type-form" label-position="top" size="small" @submit.prevent="saveType">
         <el-form-item label="页型名称" required>
-          <el-input v-model="form.name" maxlength="120" :disabled="readOnly || busy || BUILTIN.has(editingKey)" data-test="wiki-type-name" />
+          <el-input v-model="form.name" placeholder="例如，常见问题" maxlength="120"
+            :disabled="readOnly || busy || BUILTIN.has(editingKey)" data-test="wiki-type-name" />
         </el-form-item>
         <el-form-item label="页型标识" required>
           <el-input v-model="form.key" placeholder="例如 faq，使用小写英文字母、数字、下划线或连字符" maxlength="64"
             :disabled="readOnly || !!editingKey || busy" data-test="wiki-type-key" />
         </el-form-item>
         <el-form-item label="用途">
-          <el-input v-model="form.description" type="textarea" maxlength="4000" :disabled="readOnly || busy" />
+          <el-input v-model="form.description" type="textarea" placeholder="例如，回答设备使用中的常见问题"
+            :autosize="{ minRows: 1, maxRows: 4 }"
+            maxlength="4000" :disabled="readOnly || busy" />
         </el-form-item>
-        <el-alert v-if="formError" :title="formError" type="error" :closable="false" />
+        <el-form-item label="整页写作说明">
+          <el-input v-model="structure.generation_instruction" type="textarea" placeholder="例如，根据给定材料回答问题，语言简洁，分步骤说明"
+            :autosize="{ minRows: 1, maxRows: 4 }"
+            maxlength="4000" :disabled="readOnly || busy || !view?.editable" />
+        </el-form-item>
+        <el-alert v-if="formError" class="wiki-schema__form-error" :title="formError" type="error" :closable="false" />
       </el-form>
       <WikiSchemaStructureEditor v-if="dialog" v-model="structure" :disabled="readOnly || busy || !view?.editable"
         :locks="baseline?.system_locks?.[editingKey]" />
@@ -192,4 +201,14 @@ async function remove(row: WikiPageTypeDefinition) {
 .wiki-schema__header { justify-content: space-between; }
 .wiki-schema__header h2 { margin: 0; font-size: 15px; }
 .wiki-schema__tag { margin-left: 8px; }
+:global(.wiki-schema__type-dialog) { display: flex; flex-direction: column; max-height: 88vh; }
+:global(.wiki-schema__type-dialog > .el-dialog__body) { min-height: 0; overflow-y: auto; }
+.wiki-schema__type-form {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px; margin-bottom: 8px;
+}
+.wiki-schema__type-form :deep(.el-form-item) { min-width: 0; margin-bottom: 0; }
+.wiki-schema__type-form :deep(.el-form-item__label) { margin-bottom: 4px; line-height: 1.45; }
+.wiki-schema__form-error { grid-column: 1 / -1; }
+@media (max-width: 600px) { .wiki-schema__type-form { grid-template-columns: 1fr; } }
 </style>

@@ -1,5 +1,22 @@
 <template>
   <div class="wiki-compile" data-test="wiki-compile-panel">
+    <section v-if="status" class="wiki-compile__sec wiki-compile__flow" data-test="wiki-compile-flow" aria-label="编译流程进度">
+      <h2 class="wiki-compile__sec-head">编译进度</h2>
+      <div class="wiki-compile__steps">
+        <div
+          v-for="(step, index) in compileSteps"
+          :key="step"
+          class="wiki-compile__step"
+          :class="stepClass(index)"
+          :aria-current="index === activeStep && !isTerminal ? 'step' : undefined"
+        >
+          <span class="wiki-compile__step-dot">{{ index < activeStep || state === 'completed' ? '✓' : index + 1 }}</span>
+          <span class="wiki-compile__step-label">{{ step }}</span>
+        </div>
+      </div>
+      <p class="wiki-compile__flow-detail" data-test="wiki-compile-flow-detail">{{ flowDetail }}</p>
+    </section>
+
     <!-- ── 区块一：来源绑定（编译取材范围）── -->
     <section class="wiki-compile__sec" data-test="wiki-sources-stage">
       <h2 class="wiki-compile__sec-head">绑定来源</h2>
@@ -57,21 +74,6 @@
 
     <section class="wiki-compile__sec" data-test="wiki-clustering-stage">
       <h2 class="wiki-compile__sec-head">取材和聚类</h2>
-      <div v-if="status" class="wiki-compile__flow" data-test="wiki-compile-flow" aria-label="编译流程进度">
-        <div class="wiki-compile__steps">
-          <div
-            v-for="(step, index) in compileSteps"
-            :key="step"
-            class="wiki-compile__step"
-            :class="stepClass(index)"
-            :aria-current="index === activeStep && !isTerminal ? 'step' : undefined"
-          >
-            <span class="wiki-compile__step-dot">{{ index < activeStep || state === 'completed' ? '✓' : index + 1 }}</span>
-            <span class="wiki-compile__step-label">{{ step }}</span>
-          </div>
-        </div>
-        <p class="wiki-compile__flow-detail" data-test="wiki-compile-flow-detail">{{ flowDetail }}</p>
-      </div>
       <div v-if="state === 'preparing'" class="wiki-compile__phase" data-test="wiki-compile-preparing">
         <el-icon class="is-loading"><Loading /></el-icon>
         <span>正在取材与聚类…</span>
@@ -160,6 +162,9 @@
             @click="restoreCandidate">使用上一份目录</el-button>
         </div>
       </div>
+      <p v-if="state === 'awaiting_toc' && status?.rebuild" class="wiki-compile__hint">
+        全量重编成功后，新目录和机器页将替换旧稿，人工页归入「人工维护」。
+      </p>
       <WikiCandidateEditor
         v-if="state === 'awaiting_toc' && status?.toc_candidate"
         ref="candidateEditor"
@@ -189,7 +194,7 @@
         @confirm="confirmToc"
         @cancel="cancelCompile"
       />
-      <p v-else-if="state !== 'awaiting_clusters' && state !== 'generating_toc'" class="wiki-compile__hint">{{ state === 'writing' || state === 'completed'
+      <p v-else-if="state !== 'awaiting_clusters' && state !== 'generating_toc'" class="wiki-compile__hint">{{ state === 'writing' || state === 'completed' || state === 'awaiting_rebuild_apply'
         ? '本轮目录已确认' : '聚类完成后，可按已定义的页型生成目录草案。' }}</p>
     </section>
 
@@ -213,6 +218,18 @@
       <p v-if="state === 'writing' && status?.compile_config_snapshot" class="wiki-compile__hint">
         本批每批 {{ status.compile_config_snapshot.pages_per_batch }} 页，每簇最多 {{ status.compile_config_snapshot.writing_units_per_cluster }} 条切片。
       </p>
+      <div v-if="state === 'awaiting_rebuild_apply'" class="wiki-compile__review" data-test="wiki-rebuild-decision">
+        <el-alert title="部分页面写作失败，当前仍显示旧草稿" type="warning" :closable="false" />
+        <ul>
+          <li v-for="page in status?.failed_toc_pages ?? []" :key="page.node_id">{{ page.title }}</li>
+        </ul>
+        <p class="wiki-compile__hint">应用后，新目录和成功生成的机器页会替换原目录和旧机器页，人工页归入「人工维护」。</p>
+        <div v-if="canWrite" class="wiki-compile__idle">
+          <el-button size="small" :disabled="workflowBusy" @click="cancelCompile">保留旧草稿</el-button>
+          <el-button size="small" type="primary" :loading="applyingRebuild" :disabled="workflowBusy"
+            data-test="wiki-rebuild-apply" @click="applyRebuild">应用已生成的结果</el-button>
+        </div>
+      </div>
       <div v-if="canWrite && (status?.can_rewrite || status?.page_candidate_batches?.length)" class="wiki-compile__idle">
         <el-button v-if="canWrite && status?.can_rewrite" :disabled="workflowBusy" size="small"
           data-test="wiki-rewrite-pages" @click="openSettings('rewrite')">沿用目录重新写作</el-button>
@@ -253,7 +270,7 @@ import type { WikiCandidateLeaf, WikiCompileAction, WikiCompileConfig, WikiCompi
 /** 轮询周期（批次3 口径：5s）。 */
 const POLL_MS = 5000
 const compileSteps = ['取材', '聚类', '生成目录', '确认目录', '页面写作', '质量收尾'] as const
-const IN_FLIGHT = new Set(['preparing', 'awaiting_clusters', 'generating_toc', 'awaiting_toc', 'writing'])
+const IN_FLIGHT = new Set(['preparing', 'awaiting_clusters', 'generating_toc', 'awaiting_toc', 'writing', 'awaiting_rebuild_apply'])
 const TERMINAL = new Set(['completed', 'failed', 'cancelled'])
 /** 轮询态=preparing/writing——**不含 awaiting_toc**：该态服务端在等用户
  * 输入无状态变化，轮询响应会以新 toc 引用重置编辑器、静默清空半程编辑。 */
@@ -305,8 +322,9 @@ const clusterPageSize = 10
 const visibleClusters = computed(() => (status.value?.clusters ?? []).slice(
   (clusterPage.value - 1) * clusterPageSize, clusterPage.value * clusterPageSize))
 watch(() => status.value?.batch_id, () => { clusterPage.value = 1 })
+const applyingRebuild = ref(false)
 const workflowBusy = computed(() => starting.value || confirming.value || savingCandidate.value ||
-  cancelling.value || advancing.value || loadingSettings.value)
+  cancelling.value || advancing.value || loadingSettings.value || applyingRebuild.value)
 
 const state = computed(() => String(status.value?.state ?? ''))
 const directoryAction = computed<DirectoryAction | undefined>(() => {
@@ -322,6 +340,7 @@ const activeStep = computed(() => {
   if (state.value === 'completed') return compileSteps.length
   if (state.value === 'awaiting_toc') return 3
   if (state.value === 'awaiting_clusters' || state.value === 'generating_toc') return 2
+  if (state.value === 'awaiting_rebuild_apply') return 5
   if (state.value === 'writing') return phase === 'quality_check' || phase === 'finishing' ? 5 : 4
   if (phase === 'clustering') return 1
   if (phase === 'toc_generation') return 2
@@ -337,6 +356,7 @@ const flowDetail = computed(() => {
   }
   if (state.value === 'failed') return '编译失败，详情见下方报告'
   if (state.value === 'cancelled') return '编译已取消'
+  if (state.value === 'awaiting_rebuild_apply') return '部分页面写作失败，等待确认是否替换旧草稿'
   if (state.value === 'awaiting_toc') return '目录已生成，等待确认后继续写作'
   if (state.value === 'awaiting_clusters') return '聚类已完成，可以定义页型并生成目录'
   if (state.value === 'generating_toc') return '正在生成目录草案'
@@ -658,6 +678,23 @@ async function confirmToc(toc: WikiTocSection[] | WikiTocTree<WikiCandidateLeaf>
   }
 }
 
+async function applyRebuild(): Promise<void> {
+  const aid = props.artifactId
+  const batchId = status.value?.batch_id
+  if (!batchId || workflowBusy.value) return
+  applyingRebuild.value = true
+  try {
+    const res = await api.applyWikiRebuild(aid, batchId)
+    if (aid !== props.artifactId || batchId !== status.value?.batch_id) return
+    applyStatus({ ...status.value, state: res.state })
+    await fetchStatus()
+  } catch (error) {
+    if (aid === props.artifactId) await actionFailed('应用编译结果失败', error)
+  } finally {
+    applyingRebuild.value = false
+  }
+}
+
 async function cancelCompile(): Promise<void> {
   cancelling.value = true
   try {
@@ -741,10 +778,7 @@ function errorCode(error: unknown): string | undefined {
 .wiki-compile__previous-directory summary { cursor: pointer; padding: 3px 0; }
 
 /* ── 六步流程条：连接线 + 状态点 ── */
-.wiki-compile__flow {
-  padding: 14px 16px 12px; border: 1px solid var(--kb-border, #e2e8f0); border-radius: 8px;
-  background: var(--kb-bg-card, #fff);
-}
+.wiki-compile__flow { gap: 12px; }
 .wiki-compile__steps { display: flex; align-items: center; gap: 0; flex-wrap: wrap; }
 .wiki-compile__step {
   display: inline-flex; align-items: center; gap: 7px; min-width: 0;
@@ -776,7 +810,7 @@ function errorCode(error: unknown): string | undefined {
   border-color: var(--kb-warning, #f59e0b); color: var(--kb-warning, #f59e0b);
 }
 .wiki-compile__flow-detail {
-  margin: 10px 0 0; padding-top: 9px; border-top: 1px solid var(--kb-border-light, #f1f5f9);
+  margin: 0; padding-top: 9px; border-top: 1px solid var(--kb-border-light, #f1f5f9);
   color: var(--kb-text-secondary, #64748b); font-size: 12.5px;
 }
 @media (max-width: 1100px) { .wiki-compile__steps { gap: 8px; } .wiki-compile__step + .wiki-compile__step { margin-left: 0; } .wiki-compile__step + .wiki-compile__step::before { display: none; } }

@@ -15,6 +15,7 @@ const state = vi.hoisted(() => ({
     confirmToc: vi.fn(),
     cancelCompile: vi.fn(),
     rewriteWikiPages: vi.fn(),
+    applyWikiRebuild: vi.fn(),
     listWikiPageCandidates: vi.fn(),
     getWikiPageCandidate: vi.fn(),
     decideWikiPageCandidate: vi.fn(),
@@ -134,6 +135,7 @@ beforeEach(() => {
   state.api.advanceWikiCompile.mockReset()
   state.api.confirmToc.mockReset().mockResolvedValue({ state: 'writing' })
   state.api.cancelCompile.mockReset().mockResolvedValue({ state: 'cancelled' })
+  state.api.applyWikiRebuild.mockReset().mockResolvedValue({ state: 'completed' })
   state.kbApi.listKbs.mockReset().mockResolvedValue(kbFixture)
   state.ui.confirm.mockReset().mockResolvedValue('confirm')
   state.ui.success.mockReset()
@@ -146,6 +148,24 @@ afterEach(() => {
 })
 
 describe('WikiCompilePanel', () => {
+  it('部分重编失败时展示缺失页并允许应用成功结果', async () => {
+    state.api.compileStatus.mockResolvedValueOnce({
+      batch_id: 'rebuild-1', state: 'awaiting_rebuild_apply',
+      failed_toc_pages: [{ node_id: 'node-1', page_key: 'missing', title: '缺失的页面' }],
+    })
+    const wrapper = mountPanel()
+    await flush()
+
+    const decision = wrapper.get('[data-test="wiki-rebuild-decision"]')
+    expect(decision.text()).toContain('缺失的页面')
+    expect(decision.text()).toContain('保留旧草稿')
+    await decision.get('[data-test="wiki-rebuild-apply"]').trigger('click')
+    await flush()
+    expect(state.api.applyWikiRebuild).toHaveBeenCalledWith('art-1', 'rebuild-1')
+    expect(wrapper.emitted('changed')).toHaveLength(1)
+    expect(wrapper.find('[data-test="wiki-rebuild-decision"]').exists()).toBe(false)
+  })
+
   it('沿用确认目录重写时提交本轮参数，并可打开历史更新建议', async () => {
     const config: WikiCompileConfig = {
       cluster: { assignment_threshold: 0.62, merge_threshold: 0.85, max_cluster_size: 100 },

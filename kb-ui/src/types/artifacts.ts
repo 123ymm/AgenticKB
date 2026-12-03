@@ -521,7 +521,7 @@ export interface WikiCompileStagePayload {
 /** 编译状态机全集（批次3 决策1；无批时后端 404 compile_not_found）。 */
 export type WikiCompileState =
   | 'preparing' | 'awaiting_clusters' | 'generating_toc' | 'awaiting_toc' | 'writing'
-  | 'completed' | 'failed' | 'cancelled'
+  | 'awaiting_rebuild_apply' | 'completed' | 'failed' | 'cancelled'
 
 /** 编译报告计数（prepare 与 writing 两段合并；缺项由端点补 0/省略）。 */
 export interface WikiCompileStats {
@@ -559,6 +559,7 @@ export interface WikiCompileConflict {
 export interface WikiCompileStatus {
   batch_id: string
   state: WikiCompileState | string
+  rebuild?: boolean
   /** 当前流程节点，复用批次 details JSONB；旧批次可缺省。 */
   phase?: 'clustering' | 'toc_generation' | 'awaiting_toc' | 'writing_pages'
     | 'quality_check' | 'finishing' | 'completed' | string

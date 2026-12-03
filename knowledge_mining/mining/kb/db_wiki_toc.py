@@ -212,6 +212,25 @@ def compiled_tree(candidate: dict[str, Any], manifest: list[dict[str, Any]],
     return resolve_toc_payload(tree(result), manifest)[0]
 
 
+def rebuilt_tree(candidate: dict[str, Any], manifest: list[dict[str, Any]]) -> dict[str, Any]:
+    machine = [page for page in manifest if page["origin"] == "machine"]
+    ordinary_keys = {page["page_key"] for page in walk_pages(candidate["nodes"])}
+    result = compiled_tree(candidate, machine, ordinary_keys & {page["page_key"] for page in machine})
+    manual = [page for page in manifest if page["origin"] == "manual"]
+    if manual:
+        result["nodes"].append({
+            "node_id": node_id("rebuild/manual"),
+            "type": "group",
+            "title": "人工维护",
+            "children": [
+                {"node_id": node_id(f"rebuild/manual/{page['page_key']}"),
+                 "type": "page", "page_key": page["page_key"]}
+                for page in manual
+            ],
+        })
+    return validate_tree(result)
+
+
 def merge_compiled_tree(current: Any, generated: dict[str, Any]) -> dict[str, Any]:
     """Keep existing page positions and append new pages to their default groups."""
     prior = toc_view(current)["nodes"] if current else []

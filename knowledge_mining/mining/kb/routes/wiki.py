@@ -778,6 +778,16 @@ async def rewrite_pages(artifact_id: str, batch_id: str, body: WikiCompileRewrit
         raise _map_error(exc) from None
 
 
+@router.post("/{artifact_id}/wiki/compile/{batch_id}/apply-rebuild")
+async def apply_compile_rebuild(artifact_id: str, batch_id: str,
+                                user: dict[str, Any] = Depends(current_user),
+                                svc: Any = Depends(get_compile_service)):
+    try:
+        return await svc.apply_rebuild(user, artifact_id, batch_id)
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
 @router.get("/{artifact_id}/wiki/compile/{batch_id}/page-candidates")
 async def read_page_candidates(artifact_id: str, batch_id: str,
                                user: dict[str, Any] = Depends(current_user),

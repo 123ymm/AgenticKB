@@ -587,6 +587,11 @@ export function useArtifactsApi() {
       return data
     },
 
+    async applyWikiRebuild(artifactId: string, batchId: string): Promise<{ state: string }> {
+      const { data } = await client.post(`/api/artifacts/${artifactId}/wiki/compile/${batchId}/apply-rebuild`)
+      return data
+    },
+
     async listWikiPageCandidates(artifactId: string, batchId: string): Promise<{ candidates: WikiPageCandidateSummary[] }> {
       const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/compile/${batchId}/page-candidates`)
       return data

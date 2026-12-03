@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 #: changed 的 body_md hunks 同口径截前 100 行）。
 _DIFF_SAMPLE_LIMIT = 100
 
-_SCHEMA_LOCKED_STATES = {"preparing", "generating_toc", "awaiting_toc", "writing"}
+_SCHEMA_LOCKED_STATES = {"preparing", "generating_toc", "awaiting_toc", "writing", "awaiting_rebuild_apply"}
 
 #: diff changed 元素 body_md 预览长度（old/new_preview 各截前 N 字符——
 #: 长正文不全量进载荷，弹窗用 hunks 看差异、preview 看上下文）。
@@ -135,7 +135,8 @@ def extract_wiki_links(body_md: str) -> list[tuple[str, str]]:
     ))
 
 
-def compute_page_edges(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def compute_page_edges(pages: list[dict[str, Any]], *,
+                       targets: dict[str, str] | None = None) -> list[dict[str, Any]]:
     """[{page_key, frontmatter, body_md}] → 边表
     [{from_page, to_page, anchor_text, status}]（63号 §2.4）。
 
@@ -144,7 +145,7 @@ def compute_page_edges(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     alias；两页争同一 alias 时文档序前者胜）；未命中 → to_page 原样、
     status='broken'。归一是反向链接（WHERE to_page=?）与阅读器跳转（前端按
     canonical key 找页）的正确性前提；anchor_text 保留书写原文。"""
-    resolve = wiki_page_targets(pages)
+    resolve = wiki_page_targets(pages) if targets is None else targets
     edges: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
     for page in pages:

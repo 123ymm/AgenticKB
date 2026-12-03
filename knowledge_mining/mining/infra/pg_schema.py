@@ -197,6 +197,9 @@ _KB_WORKSPACES_DDL = (
 _KB_WIKI_DRAFT_SCHEMAS_DDL = (
     _REPO_ROOT / "databases" / "kb" / "schemas" / "022_kb_wiki_draft_schemas.sql"
 )
+_KB_WIKI_COMPILE_PAGES_DDL = (
+    _REPO_ROOT / "databases" / "kb" / "schemas" / "023_kb_wiki_compile_pages.sql"
+)
 _WORKFLOW_CONTROL_DDL = _REPO_ROOT / "databases" / "mining_control" / "schemas" / "001_mining_workflow_postgresql.sql"
 
 
@@ -317,6 +320,7 @@ def domain_schema_paths() -> tuple[Path, ...]:
         # 67号工作台 MVP：kb_workspace_* 七表（自包含，挂链尾）。
         _KB_WORKSPACES_DDL,
         _KB_WIKI_DRAFT_SCHEMAS_DDL,
+        _KB_WIKI_COMPILE_PAGES_DDL,
     )
 
 

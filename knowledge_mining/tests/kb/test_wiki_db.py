@@ -155,6 +155,60 @@ async def test_tree_toc_publish_checkout_discard_and_batch_cas(async_pool) -> No
     assert (await wdb.get_revision_snapshot(aid, 1))["toc"] == toc
 
 
+@pytest.mark.parametrize("published", [False, True])
+async def test_rebuild_swaps_draft_and_recomputes_links_in_transaction(async_pool, published) -> None:
+    from knowledge_mining.mining.kb.db_wiki_rebuild import rebuild_base
+    from knowledge_mining.mining.kb.wiki_toc import tree, walk_pages
+
+    adb, wdb, aid = await _make_wiki(async_pool)
+    await _upsert(wdb, aid, _page("old", "旧机器页", "旧稿", origin="machine",
+                                  provenance=[{"kb_id": "kb-1", "snapshot_id": "snap-1", "unit_ids": ["u1"]}]))
+    await _upsert(wdb, aid, _page("manual", "人工页", "人工原文"))
+    await wdb.upsert_draft_toc(aid, tree([
+        {"type": "page", "node_id": "old-node", "page_key": "old"},
+        {"type": "page", "node_id": "old-manual-node", "page_key": "manual"},
+    ]))
+    if published:
+        await wdb.publish(aid)
+    artifact = await adb.get_artifact(aid)
+    actor = artifact["owner_user_id"]
+    batch = await adb.create_batch(aid, channel="wiki_compile", file_name="", sheet_name="",
+                                   row_count=0, created_by=actor)
+    batch_id = batch["batch_id"]
+    inputs = CompileInputsDB(async_pool)
+    candidate = tree([
+        {"type": "page", "node_id": "new-node", "page_key": "new"},
+        {"type": "page", "node_id": "candidate-manual-node", "page_key": "manual"},
+        {"type": "page", "node_id": "failed-node", "page_key": "failed"},
+    ])
+    await inputs.update_batch_details(batch_id, {"state": "writing", "rebuild": True, "toc_candidate": candidate})
+    page = _page("new", "新机器页", "[[manual|人工]] [[old|原页]]", origin="machine")
+    assert await inputs.stage_rebuild_page(aid, batch_id, page) == "written"
+    old_toc = await wdb.get_draft_toc(aid)
+    result = {"rebuild_base": rebuild_base(artifact, (old_toc or {}).get("updated_at")),
+              "stats": {"pages_written": 1},
+              "failed_toc_pages": [{"title": "未生成"}]}
+    assert await inputs.finish_rebuild(aid, batch_id, actor, result=result) == "awaiting_rebuild_apply"
+    old_revision = 1 if published else 0
+    assert await wdb.get_page(aid, old_revision, "old") is not None
+    assert await wdb.get_page(aid, 0, "new") is None
+
+    assert await inputs.finish_rebuild(aid, batch_id, actor) == "completed"
+    assert await wdb.get_page(aid, 0, "old") is None
+    assert (await wdb.get_page(aid, 0, "manual"))["body_md"] == "人工原文"
+    toc = (await wdb.get_draft_toc(aid))["toc"]
+    assert [page["page_key"] for page in walk_pages(toc["nodes"])] == ["new", "manual"]
+    assert toc["nodes"][1]["title"] == "人工维护"
+    assert {edge["to_page"]: edge["status"] for edge in await wdb.list_links(aid, revision=0)} == {
+        "manual": "valid", "old": "broken",
+    }
+    if published:
+        assert await wdb.get_page(aid, 1, "old") is not None
+    async with async_pool.connection() as conn:
+        remaining = await conn.execute("SELECT 1 FROM kb_wiki_compile_pages WHERE batch_id = %s", (batch_id,))
+        assert await remaining.fetchone() is None
+
+
 async def test_compile_stage_freeze_and_cancelled_page_write_guard(async_pool) -> None:
     from knowledge_mining.mining.kb.wiki_compile_config import DEFAULT_COMPILE_CONFIG
 

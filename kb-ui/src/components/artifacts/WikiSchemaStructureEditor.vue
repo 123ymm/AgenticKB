@@ -1,10 +1,6 @@
 <template>
-  <el-tabs v-model="tab">
+  <el-tabs v-model="tab" class="wiki-shape__tabs">
     <el-tab-pane label="正文块" name="blocks">
-      <label class="wiki-shape__field">
-        <span>整页写作说明</span>
-        <el-input v-model="model.generation_instruction" type="textarea" maxlength="4000" :disabled="disabled" />
-      </label>
       <div class="wiki-shape__body">
         <div>
           <div class="wiki-shape__actions">
@@ -22,7 +18,7 @@
         <div v-if="selected" class="wiki-shape__fields">
           <label class="wiki-shape__field">
             <span>块名称</span>
-            <el-input v-model="selected.block.name" :disabled="blockLocked(selected.block)" maxlength="120" />
+            <el-input v-model="selected.block.name" placeholder="例如，处理步骤" :disabled="blockLocked(selected.block)" maxlength="120" />
           </label>
           <div class="wiki-shape__actions">
             <code>{{ selected.block.key }}</code>
@@ -31,11 +27,13 @@
           </div>
           <label class="wiki-shape__field">
             <span>本块写作说明</span>
-            <el-input v-model="selected.block.instruction" type="textarea" maxlength="4000" :disabled="blockLocked(selected.block)" />
+            <el-input v-model="selected.block.instruction" type="textarea" placeholder="例如，按照操作顺序列出处理步骤"
+              maxlength="4000" :disabled="blockLocked(selected.block)" />
           </label>
           <label class="wiki-shape__field">
             <span>格式示例</span>
-            <el-input v-model="selected.block.example" type="textarea" maxlength="4000" :disabled="blockLocked(selected.block)" />
+            <el-input v-model="selected.block.example" type="textarea" placeholder="例如，1. 检查电源状态&#10;2. 确认告警信息"
+              maxlength="4000" :disabled="blockLocked(selected.block)" />
           </label>
           <el-checkbox :model-value="selected.block.rules?.citation_policy === 'per_item'"
             :disabled="blockLocked(selected.block)" @change="(value: boolean) => changeRule({ citation_policy: value ? 'per_item' : null })">
@@ -75,10 +73,10 @@
       <section v-for="(item, index) in model.metadata_fields" :key="index" class="wiki-shape__attribute">
         <div class="wiki-shape__attribute-row">
           <label class="wiki-shape__field"><span>名称</span>
-            <el-input v-model="item.name" maxlength="120" :disabled="fieldLocked(item)" />
+            <el-input v-model="item.name" placeholder="例如，优先级" maxlength="120" :disabled="fieldLocked(item)" />
           </label>
           <label class="wiki-shape__field"><span>标识</span>
-            <el-input v-model="item.key" maxlength="64" :disabled="fieldLocked(item) || !newFields.has(item)" />
+            <el-input v-model="item.key" placeholder="例如，priority" maxlength="64" :disabled="fieldLocked(item) || !newFields.has(item)" />
           </label>
           <label class="wiki-shape__field"><span>类型</span>
             <el-select v-model="item.type" :disabled="fieldLocked(item)" @change="resetOptions(item)">
@@ -92,15 +90,16 @@
           <el-button size="small" plain type="danger" :disabled="fieldLocked(item)" @click="model.metadata_fields?.splice(index, 1)">删除字段</el-button>
         </div>
         <label v-if="item.type === 'enum'" class="wiki-shape__field"><span>枚举选项，每行一项</span>
-          <el-input type="textarea" :model-value="enumInput.get(item) ?? item.options?.join('\n')" :disabled="fieldLocked(item)"
+          <el-input type="textarea" placeholder="例如：&#10;高&#10;中&#10;低"
+            :model-value="enumInput.get(item) ?? item.options?.join('\n')" :disabled="fieldLocked(item)"
             @update:model-value="(value: string) => changeOptions(item, value)" />
         </label>
         <div class="wiki-shape__attribute-row">
           <label class="wiki-shape__field"><span>字段说明</span>
-            <el-input v-model="item.description" maxlength="4000" :disabled="fieldLocked(item)" />
+            <el-input v-model="item.description" placeholder="例如，标识问题的处理优先级" maxlength="4000" :disabled="fieldLocked(item)" />
           </label>
           <label class="wiki-shape__field"><span>自动填写说明</span>
-            <el-input v-model="item.instruction" maxlength="4000" :disabled="fieldLocked(item)" />
+            <el-input v-model="item.instruction" placeholder="例如，根据问题影响程度填写高、中或低" maxlength="4000" :disabled="fieldLocked(item)" />
           </label>
         </div>
       </section>
@@ -199,8 +198,10 @@ function resetOptions(item: WikiMetadataFieldDefinition) {
 </script>
 
 <style scoped>
+.wiki-shape__tabs { --el-tabs-header-height: 34px; }
+.wiki-shape__tabs :deep(.el-tabs__header) { margin-bottom: 8px; }
 .wiki-shape__body, .wiki-shape__attribute-row { display: grid; gap: 10px; }
-.wiki-shape__body { grid-template-columns: minmax(145px, 29%) minmax(0, 1fr); margin-top: 10px; }
+.wiki-shape__body { grid-template-columns: minmax(145px, 29%) minmax(0, 1fr); }
 .wiki-shape__attribute-row { grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); align-items: end; }
 .wiki-shape__fields, .wiki-shape__field, .wiki-shape__attribute { display: grid; gap: 6px; min-width: 0; }
 .wiki-shape__field { font-size: 13px; }

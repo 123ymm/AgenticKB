@@ -32,6 +32,8 @@ def model_candidate(raw: Any, cluster_ids: set[str], page_types: list[str]) -> d
     if not pages or any(not page["title"] for page in pages):
         return None
     for page in pages:
+        page.pop("page_key", None)
+        page.pop("create_new", None)
         page["cluster_ids"] = [cid for cid in page["cluster_ids"] if cid in cluster_ids]
         if page["page_type"] not in page_types:
             page["page_type"] = page_types[0] if page_types else ""
@@ -82,8 +84,10 @@ def match_existing(candidate: dict[str, Any], manifest: list[dict[str, Any]]) ->
     by_title: dict[tuple[str, str], list[str]] = {}
     for row in manifest:
         by_title.setdefault((row["title"], row["page_type"]), []).append(row["page_key"])
-    taken: set[str] = set()
+    taken = {page["page_key"] for page in walk_pages(candidate["nodes"]) if "page_key" in page}
     for page in walk_pages(candidate["nodes"]):
+        if page.get("page_key") or page.get("create_new"):
+            continue
         matches = by_title.get((page["title"], page["page_type"]), [])
         if len(matches) == 1 and (key := matches[0]) not in taken:
             page["page_key"] = key

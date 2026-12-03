@@ -398,7 +398,8 @@ const publishVisible = ref(false)
 const wikiStatus = ref<WikiStatus | null>(null)
 const wikiCompileState = ref('')
 const wikiCompileActive = computed(() => artifact.value?.kind === 'wiki' &&
-  ['preparing', 'awaiting_clusters', 'generating_toc', 'awaiting_toc', 'writing'].includes(wikiCompileState.value))
+  ['preparing', 'awaiting_clusters', 'generating_toc', 'awaiting_toc', 'writing', 'awaiting_rebuild_apply']
+    .includes(wikiCompileState.value))
 const wikiRepairing = ref(false)
 
 const EMPTY_UNITS: WikiUnitsStatus = { total: 0, done: 0, failed: 0, pending: 0 }

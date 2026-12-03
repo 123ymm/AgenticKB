@@ -8,6 +8,7 @@ service 转出、WikiLifecycle.publish 复用——仅 kind=wiki 走该路径）
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from knowledge_mining.mining.kb.db_wiki import WikiError, normalize_page_key
@@ -259,6 +260,7 @@ _ORDINAL_OPEN_QUESTION = 920000
 _ORDINAL_GLOSSARY = 930000
 
 _READ_BASELINE = object()
+PageStager = Callable[[dict[str, Any]], Awaitable[str]]
 
 
 async def write_machine_page(
@@ -268,8 +270,14 @@ async def write_machine_page(
     preserve_existing: bool = False,
     compile_batch_id: str | None = None,
     baseline: Any = _READ_BASELINE,
+    stage_page: PageStager | None = None,
 ) -> str:
     """保留同键人工页，暂存已有机器页的编译建议，新页直接写入草稿。"""
+    if stage_page is not None:
+        return await stage_page({
+            "page_key": page_key, "title": title, "page_type": page_type, "frontmatter": frontmatter,
+            "body_md": body_md, "provenance": provenance, "flags": flags, "ordinal": ordinal,
+        })
     existing = await wdb.get_page(artifact_id, 0, page_key) if baseline is _READ_BASELINE else baseline
     if existing is not None and str(existing.get("origin") or "") == "manual":
         return "conflict"
@@ -306,6 +314,7 @@ async def write_derived_pages(
     written: list[dict[str, Any]], *, preserve_existing: bool = False,
     glossary_limit: int = GLOSSARY_CAP, question_limit: int = OPEN_QUESTION_CAP,
     compile_batch_id: str | None = None,
+    stage_page: PageStager | None = None,
 ) -> dict[str, Any]:
     """专页生成（代码模板非逐页 LLM）：contradiction（质量步）/open_question
     （质量缺口+prepare 问题合并，cap 20）/glossary（prepare 术语表，cap 30）。
@@ -359,7 +368,7 @@ async def write_derived_pages(
                 list(provenance_by_key.get(key_a) or [])
                 + list(provenance_by_key.get(key_b) or [])),
             flags={}, ordinal=_ORDINAL_CONTRADICTION + contradictions,
-            user=user, preserve_existing=preserve_existing, compile_batch_id=compile_batch_id,
+            user=user, preserve_existing=preserve_existing, compile_batch_id=compile_batch_id, stage_page=stage_page,
         )
         if outcome == "written":
             contradictions += 1
@@ -406,7 +415,7 @@ async def write_derived_pages(
             },
             body_md=body, provenance=[], flags={},
             ordinal=_ORDINAL_OPEN_QUESTION + open_question_pages, user=user,
-            preserve_existing=preserve_existing, compile_batch_id=compile_batch_id,
+            preserve_existing=preserve_existing, compile_batch_id=compile_batch_id, stage_page=stage_page,
         )
         if outcome == "written":
             open_question_pages += 1
@@ -439,7 +448,7 @@ async def write_derived_pages(
             },
             body_md=body, provenance=[], flags={},
             ordinal=_ORDINAL_GLOSSARY + glossary_pages, user=user,
-            preserve_existing=preserve_existing, compile_batch_id=compile_batch_id,
+            preserve_existing=preserve_existing, compile_batch_id=compile_batch_id, stage_page=stage_page,
         )
         if outcome == "written":
             glossary_pages += 1

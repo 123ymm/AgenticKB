@@ -41,7 +41,8 @@ from knowledge_mining.mining.kb.wiki_validation import WIKI_SOURCE_OWNERSHIP
 
 logger = logging.getLogger(__name__)
 
-ACTIVE_COMPILE_STATES = ("preparing", "awaiting_clusters", "generating_toc", "awaiting_toc", "writing")
+ACTIVE_COMPILE_STATES = ("preparing", "awaiting_clusters", "generating_toc", "awaiting_toc",
+                         "writing", "awaiting_rebuild_apply")
 
 #: 单 kb 版「当前知识」CTE——latest 段与 kb/db.KbDB._CURRENT_SNAPSHOT_CTE
 #: 同构（``ANY(%(kb)s)`` 收窄为标量 ``%(kb)s``）；cur 段在单 kb 版加
@@ -459,7 +460,21 @@ class CompileInputsDB:
                    WHERE batch_id = %(b)s""" + guard,
                 {**params, "b": batch_id},
             )
-            return int(cur.rowcount or 0) > 0
+            updated = int(cur.rowcount or 0) > 0
+            if updated and patch.get("state") in ("failed", "cancelled"):
+                await conn.execute("DELETE FROM kb_wiki_compile_pages WHERE batch_id = %s", (batch_id,))
+            return updated
+
+    async def stage_rebuild_page(self, artifact_id: str, batch_id: str, page: dict[str, Any]) -> str:
+        from .db_wiki_rebuild import stage_rebuild_page
+
+        return await stage_rebuild_page(self._pool, artifact_id, batch_id, page)
+
+    async def finish_rebuild(self, artifact_id: str, batch_id: str, actor: str, *,
+                             result: dict[str, Any] | None = None) -> str:
+        from .db_wiki_rebuild import finish_rebuild
+
+        return await finish_rebuild(self._pool, artifact_id, batch_id, actor, result=result)
 
     async def complete_batch(
         self, batch_id: str, patch: dict[str, Any], *, row_count: int,
@@ -563,6 +578,15 @@ class CompileInputsDB:
                     return {"in_flight": None, "batch": None,
                             "sources": sources, "unit_total": unit_total}
                 details = await prepare(conn, art, source_scopes(sources)) if prepare else {}
+                if details.get("rebuild"):
+                    revision = 0 if art["draft_open"] else int(art["current_revision"])
+                    cur = await conn.execute(
+                        """SELECT 1 FROM kb_wiki_pages WHERE artifact_id = %s AND revision = %s
+                           UNION ALL SELECT 1 FROM kb_wiki_tocs WHERE artifact_id = %s
+                           LIMIT 1""",
+                        (artifact_id, revision, artifact_id),
+                    )
+                    details["rebuild"] = await cur.fetchone() is not None
                 batch = await self._insert_compile(conn, artifact_id, created_by,
                                                    {"state": "preparing", **details})
         return {"in_flight": None, "batch": batch,

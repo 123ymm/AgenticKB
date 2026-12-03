@@ -37,8 +37,9 @@ import time
 from dataclasses import dataclass, replace
 from typing import Any
 
-from knowledge_mining.mining.kb.db_wiki import WikiError, normalize_page_key
+from knowledge_mining.mining.kb.db_wiki import WikiError, compute_page_edges, normalize_page_key
 from knowledge_mining.mining.kb.db_compile_inputs import ACTIVE_COMPILE_STATES
+from knowledge_mining.mining.kb.db_wiki_rebuild import rebuild_base
 from knowledge_mining.mining.kb.db_wiki_toc import compiled_tree, derive_compile_toc
 from knowledge_mining.mining.kb.services.artifact_service import (
     ROLE_DESIGN,
@@ -46,6 +47,7 @@ from knowledge_mining.mining.kb.services.artifact_service import (
     _expected_dt,
 )
 from knowledge_mining.mining.kb.services.wiki_compile_pages import (
+    PageStager,
     blockquote_of,
     constraint_text,
     expand_toc_pages,
@@ -83,6 +85,8 @@ from knowledge_mining.mining.kb.wiki_clustering import (
     cluster_units,
 )
 from knowledge_mining.mining.kb.wiki_schema import legacy_wiki_schema, wiki_page_types
+from knowledge_mining.mining.kb.wiki_validation import wiki_page_targets
+from knowledge_mining.mining.kb.wiki_markdown import annotate_legacy_wiki_body
 from knowledge_mining.mining.kb.wiki_compile_config import (
     CLUSTER_ALGORITHM_VERSION, MAX_UNITS, PAGE_INPUT_CHARS, UNIT_INPUT_CHARS,
     compile_config, earliest_stage, source_scopes,
@@ -204,7 +208,7 @@ class CompileService:
                 conn, art, user=actor, expected_token=_expected_dt(schema_token), check_token=config is not None,
                 settings={"compile_config": self._resolve_config(config)} if config is not None else None)
             return {**self._planning_metadata(self._resolve_config(schema.get("compile_config")), scopes),
-                    "legacy_auto_toc": legacy_auto_toc, "phase": "collecting"}
+                    "legacy_auto_toc": legacy_auto_toc, "phase": "collecting", "rebuild": not legacy_auto_toc}
 
         guard = await self._inputs.try_start_guard(
             artifact_id, actor, max_units=MAX_UNITS, prepare=prepare)
@@ -314,7 +318,8 @@ class CompileService:
                     raise WikiError("compile_candidate_unavailable")
 
             snapshot = {**frozen, "directory": directory, "compile_config": resolved}
-            values = {**self._planning_metadata(resolved, scopes), "fallback_batch_id": fallback_id}
+            values = {**self._planning_metadata(resolved, scopes), "fallback_batch_id": fallback_id,
+                      "rebuild": bool(base.get("rebuild"))}
             if requested or action == "restore-toc":
                 await self._wdb.compile_schema(conn, art, user=actor, settings={
                     "compile_config": resolved, "directory": directory})
@@ -379,6 +384,9 @@ class CompileService:
             if batch_id != actual_id or toc_version != current_version or not current_version:
                 raise WikiError("stale_artifact")
             manifest = await self._compile_manifest(artifact_id)
+            if details.get("rebuild"):
+                toc = validate_candidate(toc, details, confirm=False, manifest=manifest)
+                match_existing(toc, manifest)
             candidate = validate_candidate(toc, details, confirm=True, manifest=manifest)
             existing_keys = [page["page_key"] for page in walk_pages(candidate["nodes"]) if "page_key" in page]
             allocate_keys(candidate, manifest)
@@ -630,6 +638,8 @@ class CompileService:
                 ]
         if details.get("failed_toc_pages"):
             out["failed_toc_pages"] = details["failed_toc_pages"]
+        if details.get("rebuild"):
+            out["rebuild"] = True
         if out["state"] in ("completed", "failed", "cancelled"):
             out["page_candidate_batches"] = await self._inputs.page_candidate_batches(artifact_id)
         if self._can_rewrite(details):
@@ -654,6 +664,11 @@ class CompileService:
                                                  "config": prior.get("compile_config_snapshot"),
                                                  "stats": prior.get("stats") or {}}
         return out
+
+    async def apply_rebuild(self, user: dict[str, Any], artifact_id: str, batch_id: str) -> dict[str, str]:
+        await self._gate(user, artifact_id)
+        state = await self._inputs.finish_rebuild(artifact_id, batch_id, str(user["id"]))
+        return {"state": state}
 
     async def cancel(
         self, user: dict[str, Any], artifact_id: str, *, target_batch_id: str | None = None,
@@ -771,7 +786,7 @@ class CompileService:
             units_lookup = {u["representation_id"]: u for u in prepared.units}
             result = await self._toc_llm(
                 artifact_id, prepared, units_lookup, definitions, schema,
-                regeneration_id=batch_id if details.get("fallback_batch_id") else None,
+                regeneration_id=batch_id if details.get("fallback_batch_id") or details.get("rebuild") else None,
             )
             if result is None:
                 await self._fail(batch_id, "toc_generation_failed", ("generating_toc",))
@@ -911,6 +926,7 @@ class CompileService:
         停止位一律按**本批** batch_id 读 state（审查 F1——僵尸任务查 latest
         会误读新轮的在飞态）：本批 state ≠ writing 即停（cancel 抢先/任何
         状态漂移），缓存释放带归属判断（新一轮已覆盖则不动）。"""
+        rebuild = False
         try:
             prepared = prepared or _PREPARE_CACHE.get(artifact_id)
             batch = await self._inputs.batch_state(batch_id)
@@ -932,10 +948,21 @@ class CompileService:
                     batch_id, "prepare cache lost——服务可能重启，请重新编译",
                     ("writing",))
                 return
-            # 编译产物须可发布 + 重编译检出已发布人工页参与 origin 保护
-            await self._wdb.ensure_draft(artifact_id, compile_batch_id=batch_id)
-
             candidate = details.get("toc_candidate") if details.get("confirmed_tree") else None
+            rebuild = bool(candidate and details.get("rebuild"))
+            base = None
+            manual_pages = []
+            if rebuild:
+                artifact = await self._wiki._artifacts._db.get_artifact(artifact_id)
+                if artifact is None:
+                    raise WikiError("artifact_not_found")
+                old_toc = await self._wdb.get_draft_toc(artifact_id)
+                base = rebuild_base(artifact, (old_toc or {}).get("updated_at"))
+                revision = 0 if base["draft_open"] else base["revision"]
+                manual_pages = [p for p in await self._wdb.list_pages(artifact_id, revision=revision)
+                                if p["origin"] == "manual"]
+            else:
+                await self._wdb.ensure_draft(artifact_id, compile_batch_id=batch_id)
             frozen_schema = details.get("schema_snapshot")
             definitions = dict(details.get("toc_page_definitions") or {})
             if frozen_schema is not None:
@@ -949,7 +976,9 @@ class CompileService:
             known_keys = set(details.get("existing_page_keys", details.get("reuse_keys", [])))
             for page in pages:
                 page["definition"] = definitions.get(page["page_type"], default_topic)
-            known_page_keys = [p["page_key"] for p in await self._wdb.list_pages(artifact_id, revision=0)]
+            existing = manual_pages if rebuild else await self._wdb.list_pages(artifact_id, revision=0)
+            known_page_keys = [p["page_key"] for p in existing]
+            manual_keys = set(known_page_keys) if rebuild else set()
             dropped_pages = max(0, len(pages) - MAX_PAGES)
             if dropped_pages:
                 pages = pages[:MAX_PAGES]   # 防御性截断（confirm 已拦 >200）
@@ -975,6 +1004,9 @@ class CompileService:
             provenance_by_key: dict[str, list[Any]] = {}
             materials: dict[str, list[str]] = {}
             constraint = ""
+            rebuild_broken: list[dict[str, Any]] = []
+            stage_page = (self._rebuild_stager(artifact_id, batch_id, pages, manual_pages, definitions, rebuild_broken)
+                          if rebuild else None)
 
             for batch_idx in range(total_batches):
                 # 批边界停止位（决策1+F1：本批 state 非 writing 即停——cancel
@@ -989,14 +1021,16 @@ class CompileService:
                     if not await self._is_writing(batch_id):
                         self._pop_cache_if_mine(artifact_id, batch_id)
                         return
+                    if page.get("page_key") in manual_keys:
+                        continue
                     await self._write_one_topic_page(
                         artifact_id, page, pages, digest,
                         constraint, units_lookup,
                         clusters_by_id, user, stats, conflicts, written,
                         provenance_by_key, material_limit=material_limit, materials=materials,
                         compile_batch_id=batch_id, require_existing=bool(details.get("rewrite_of"))
-                        or page.get("page_key") in known_keys, rewrite=bool(details.get("rewrite_of")),
-                        known_page_keys=known_page_keys)
+                        or page.get("page_key") in known_keys, rewrite=rebuild or bool(details.get("rewrite_of")),
+                        known_page_keys=known_page_keys, stage_page=stage_page)
                     await self._inputs.update_batch_details(batch_id, {
                         "progress": {"batch": f"{batch_idx + 1}/{total_batches}",
                                      "pages_done": stats["pages_written"]},
@@ -1007,10 +1041,12 @@ class CompileService:
                     self._pop_cache_if_mine(artifact_id, batch_id)
                     return
                 # 每批后：全量链接重算 + 本批断链注入下批约束（§4.2 ④）
-                await self._wiki._recompute_all_links(artifact_id, compile_batch_id=batch_id)
-                edges = await self._wdb.list_links(artifact_id, revision=0)
-                broken = [e for e in edges
-                          if str(e.get("status")) == "broken"]
+                if rebuild:
+                    broken = rebuild_broken
+                else:
+                    await self._wiki._recompute_all_links(artifact_id, compile_batch_id=batch_id)
+                    edges = await self._wdb.list_links(artifact_id, revision=0)
+                    broken = [e for e in edges if str(e.get("status")) == "broken"]
                 stats["broken_links"] = len(broken)
                 constraint = constraint_text(broken)
                 await self._inputs.update_batch_details(batch_id, {
@@ -1027,6 +1063,11 @@ class CompileService:
             own = await self._inputs.batch_state(batch_id)
             if own is None or str(((own.get("details") or {})
                                    .get("state") or "")) != "writing":
+                self._pop_cache_if_mine(artifact_id, batch_id)
+                return
+
+            if rebuild and stats["failed_pages"] and not written:
+                await self._fail(batch_id, "本轮待写页面均未生成，已保留原草稿。", ("writing",))
                 self._pop_cache_if_mine(artifact_id, batch_id)
                 return
 
@@ -1047,46 +1088,75 @@ class CompileService:
                 prepared.glossary, prepared.open_questions,
                 provenance_by_key, written, preserve_existing=candidate is not None,
                 glossary_limit=special["glossary"], question_limit=special["open_question"],
-                compile_batch_id=batch_id)
+                compile_batch_id=batch_id, stage_page=stage_page)
             stats.update(derived)
             stats["conflicts_n"] = len(conflicts)
             included = {p["page_key"] for p in written}
-            manifest = await self._wdb.list_pages(artifact_id, revision=0)
             report = {}
             if candidate is not None:
-                toc = compiled_tree(candidate, manifest, included)
-                conflicting_keys = {conflict["page_key"] for conflict in conflicts}
+                satisfied = (manual_keys if rebuild else {conflict["page_key"] for conflict in conflicts}) | included
                 report["failed_toc_pages"] = [
                     {k: p[k] for k in ("node_id", "title", "page_key", "failure_reason") if k in p}
-                    for p in pages if p["page_key"] not in included and p["page_key"] not in conflicting_keys
+                    for p in pages if p["page_key"] not in satisfied
                 ]
-            else:
-                toc = derive_compile_toc(manifest, details.get("toc") or [])
-
-            await self._inputs.complete_batch(
-                batch_id,
-                {
-                    "state": "completed",
-                    "phase": "completed",
-                    "stats": {**preparation_stats, **stats},
-                    "progress": {
-                        "batch": f"{total_batches}/{total_batches}",
-                        "pages_done": int(stats["pages_written"]),
-                    },
-                    "conflicts": [dict(c) for c in conflicts],
-                    **report,
+            result = {
+                "state": "completed",
+                "phase": "completed",
+                "stats": {**preparation_stats, **stats},
+                "progress": {
+                    "batch": f"{total_batches}/{total_batches}",
+                    "pages_done": int(stats["pages_written"]),
                 },
-                row_count=int(stats["pages_written"]), draft_toc=(artifact_id, toc, user))
+                "conflicts": [dict(c) for c in conflicts],
+                **report,
+            }
+            if rebuild:
+                await self._inputs.finish_rebuild(artifact_id, batch_id, user, result={**result, "rebuild_base": base})
+            else:
+                manifest = await self._wdb.list_pages(artifact_id, revision=0)
+                toc = (compiled_tree(candidate, manifest, included) if candidate is not None else
+                       derive_compile_toc(manifest, details.get("toc") or []))
+                await self._inputs.complete_batch(batch_id, result, row_count=int(stats["pages_written"]),
+                                                  draft_toc=(artifact_id, toc, user))
             self._pop_cache_if_mine(artifact_id, batch_id)
         except Exception as exc:  # noqa: BLE001
             if isinstance(exc, WikiError) and exc.code == "invalid_compile_state" and not await self._is_writing(batch_id):
                 self._pop_cache_if_mine(artifact_id, batch_id)
                 return
             logger.exception("wiki 编译 writing 失败 artifact=%s", artifact_id)
-            await self._fail(batch_id,
-                             f"writing_failed:{type(exc).__name__}",
-                             ("preparing", "writing"))
+            error = ("编译期间草稿已变更，已保留当前草稿。请重新编译。"
+                     if rebuild and isinstance(exc, WikiError) and exc.code == "stale_artifact"
+                     else f"writing_failed:{type(exc).__name__}")
+            await self._fail(batch_id, error, ("preparing", "writing"))
             self._pop_cache_if_mine(artifact_id, batch_id)
+
+    def _rebuild_stager(
+        self, artifact_id: str, batch_id: str, pages: list[dict], manual_pages: list[dict],
+        definitions: dict, broken: list[dict[str, Any]],
+    ) -> PageStager:
+        manual_keys = {page["page_key"] for page in manual_pages}
+        ordinary_keys = {page["page_key"] for page in pages}
+        targets = wiki_page_targets([
+            *({"page_key": page["page_key"], "frontmatter": {"aliases": [page["title"]]}}
+              for page in pages if page["page_key"] not in manual_keys),
+            *({"page_key": page["page_key"], "frontmatter": {"aliases": page.get("aliases", [])}}
+              for page in manual_pages),
+        ])
+
+        async def stage(page: dict[str, Any]) -> str:
+            if page["page_key"] in manual_keys or (page["page_type"] in SPECIAL_TYPES
+                                                  and page["page_key"] in ordinary_keys):
+                return "conflict"
+            definition = definitions.get(page["page_type"])
+            if definition is not None:
+                page["body_md"] = annotate_legacy_wiki_body(page["body_md"], definition)
+            outcome = await self._inputs.stage_rebuild_page(artifact_id, batch_id, page)
+            if outcome == "written":
+                broken.extend(edge for edge in compute_page_edges([page], targets=targets)
+                              if edge["status"] == "broken")
+            return outcome
+
+        return stage
 
     async def _write_one_topic_page(
         self, artifact_id: str, page: dict[str, Any],
@@ -1098,6 +1168,7 @@ class CompileService:
         provenance_by_key: dict[str, list[Any]], *, material_limit: int | None = None,
         materials: dict[str, list[str]] | None = None, compile_batch_id: str | None = None,
         require_existing: bool = False, rewrite: bool = False, known_page_keys: list[str],
+        stage_page: PageStager | None = None,
     ) -> None:
         """单页写作子步（页生成→取材账→flags→origin 保护写），失败页跳过
         计数。参数多但均为热路径共享只读账——拆方法保 _run_writing 主干可读。"""
@@ -1106,8 +1177,8 @@ class CompileService:
         except WikiError:
             stats["failed_pages"] += 1
             return
-        baseline = await self._wdb.get_page(artifact_id, 0, key)
-        if baseline is None and require_existing:
+        baseline = await self._wdb.get_page(artifact_id, 0, key) if stage_page is None else None
+        if baseline is None and require_existing and stage_page is None:
             page["failure_reason"] = "原页面已删除"
             stats["failed_pages"] += 1
             return
@@ -1163,7 +1234,7 @@ class CompileService:
             },
             body_md=str(body), provenance=provenance, flags=flags,
             ordinal=int(page["ordinal"]), user=user, preserve_existing="node_id" in page,
-            compile_batch_id=compile_batch_id, baseline=baseline,
+            compile_batch_id=compile_batch_id, baseline=baseline, stage_page=stage_page,
         )
         if outcome == "candidate_too_large":
             page["failure_reason"] = "更新建议超出暂存容量"

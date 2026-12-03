@@ -29,6 +29,8 @@ MIRROR_PAIRS = [
      "databases/migrations/core/20261116_012_kb_workspaces.sql"),
     ("databases/kb/schemas/022_kb_wiki_draft_schemas.sql",
      "databases/migrations/core/20261128_013_kb_wiki_draft_schemas.sql"),
+    ("databases/kb/schemas/023_kb_wiki_compile_pages.sql",
+     "databases/migrations/core/20261202_014_kb_wiki_compile_pages.sql"),
 ]
 
 

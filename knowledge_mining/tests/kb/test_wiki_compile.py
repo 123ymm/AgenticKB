@@ -45,6 +45,7 @@ from knowledge_mining.mining.kb.services.artifact_service import (
     InvalidOperation,
     StaleArtifact,
 )
+from knowledge_mining.mining.kb.db_compile_inputs import ACTIVE_COMPILE_STATES
 from knowledge_mining.mining.kb.services.wiki_compile_service import (
     MAX_PAGES,
     MAX_UNITS,
@@ -130,6 +131,7 @@ class FakeCompileInputsDB:
         self.titles: dict[str, str] = {}
         self.batch_details: dict[str, dict] = {}
         self.batches: list[dict] = []
+        self.rebuild_pages: dict[str, dict[str, dict]] = {}
         self.touches: list[str] = []
         # kb_id -> 取材单元行（directory_path 过滤镜像 _DIR_FILTER）
         self.collected: dict[str, list[dict]] = {}
@@ -250,7 +252,7 @@ class FakeCompileInputsDB:
             latest = await self.latest_compile_batch(artifact_id)
             if latest is not None:
                 state = str((latest.get("details") or {}).get("state") or "")
-                if state in ("preparing", "awaiting_clusters", "generating_toc", "awaiting_toc", "writing"):
+                if state in ACTIVE_COMPILE_STATES:
                     return {"in_flight": latest, "batch": None,
                             "sources": [], "unit_total": 0}
             sources = await self.list_sources(artifact_id)
@@ -281,6 +283,11 @@ class FakeCompileInputsDB:
             from knowledge_mining.mining.kb.wiki_compile_config import source_scopes
 
             patch = await prepare(None, self.artifacts[artifact_id], source_scopes(sources)) if prepare else {}
+            if patch.get("rebuild"):
+                artifact = self.artifacts[artifact_id]
+                revision = 0 if artifact["draft_open"] else artifact["current_revision"]
+                patch["rebuild"] = bool(await self.wdb.count_pages(artifact_id, revision)
+                                        or await self.wdb.get_draft_toc(artifact_id))
             self.batches.append(batch)
             # INSERT 原子携带 preparing（审查 I-1——与真库同构）
             self.batch_details[batch["batch_id"]] = {"state": "preparing", **patch}
@@ -298,7 +305,45 @@ class FakeCompileInputsDB:
         if guard_toc_version is not None and details.get("toc_version", 0) != guard_toc_version:
             return False
         self.batch_details[batch_id] = {**details, **patch}
+        if patch.get("state") in ("failed", "cancelled"):
+            self.rebuild_pages.pop(batch_id, None)
         return True
+
+    async def stage_rebuild_page(self, artifact_id, batch_id, page):
+        if self.batch_details[batch_id]["state"] != "writing":
+            raise WikiError("invalid_compile_state")
+        pages = self.rebuild_pages.setdefault(batch_id, {})
+        if page["page_key"] in pages:
+            return "conflict"
+        pages[page["page_key"]] = page
+        return "written"
+
+    async def finish_rebuild(self, artifact_id, batch_id, actor, *, result=None):
+        from knowledge_mining.mining.kb.db_wiki_rebuild import rebuild_base
+        from knowledge_mining.mining.kb.db_wiki_toc import rebuilt_tree
+
+        details = self.batch_details[batch_id]
+        expected = "writing" if result is not None else "awaiting_rebuild_apply"
+        if details["state"] != expected or not details.get("rebuild"):
+            raise WikiError("invalid_compile_state")
+        artifact = self.artifacts[artifact_id]
+        old_toc = await self.wdb.get_draft_toc(artifact_id)
+        if rebuild_base(artifact, (old_toc or {}).get("updated_at")) != (result or details)["rebuild_base"]:
+            raise WikiError("stale_artifact")
+        if result and result["failed_toc_pages"]:
+            await self.update_batch_details(batch_id, {**result, "state": "awaiting_rebuild_apply",
+                                                       "phase": "awaiting_rebuild_apply"})
+            return "awaiting_rebuild_apply"
+        await self.wdb.ensure_draft(artifact_id)
+        page_revisions = self.wdb.pages[artifact_id]
+        page_revisions[0] = {k: page for k, page in page_revisions[0].items() if page["origin"] == "manual"}
+        for page in self.rebuild_pages.pop(batch_id, {}).values():
+            await self.wdb.upsert_page(artifact_id, **page, origin="machine", updated_by=actor)
+        manifest = await self.wdb.list_pages(artifact_id, revision=0)
+        await self.wdb.upsert_draft_toc(artifact_id, rebuilt_tree(details["toc_candidate"], manifest),
+                                        updated_by=actor)
+        await self.update_batch_details(batch_id, {**(result or {}), "state": "completed", "phase": "completed"})
+        return "completed"
 
     async def transition_compile(self, artifact_id, batch_id, user, *, states, toc_version, prepare, fork):
         from knowledge_mining.mining.kb.wiki_compile_config import source_scopes
@@ -1677,6 +1722,93 @@ async def test_recompile_appends_unassigned_pages_without_replacing_toc(env):
         {"section_title": "第一版", "page_keys": ["页A"]},
         {"section_title": "待归类", "page_keys": ["页B"]},
     ]
+
+
+@pytest.mark.parametrize("decision", ["automatic", "apply", "keep", "all_failed", "cancel_writing", "stale"])
+async def test_full_rebuild_replaces_machine_collection_and_keeps_manual_pages(env, decision, monkeypatch):
+    from knowledge_mining.mining.kb.wiki_toc import walk_pages
+
+    units = _seed_corpus(env, kb_ids=("kb-1",), per_kb=18)
+    await _bind(env)
+    await env.wdb.upsert_page(WID, page_key="旧机器", title="旧机器", origin="machine", body_md="旧稿")
+    await env.wdb.upsert_page(WID, page_key="人工", title="人工", origin="manual", body_md="人工原文")
+    await env.wdb.upsert_draft_toc(WID, {"sections": [
+        {"section_title": "旧目录", "page_keys": ["旧机器", "人工"]},
+    ]})
+    old_toc = await env.wdb.get_draft_toc(WID)
+    url = f"/api/artifacts/{WID}/wiki/compile"
+    assert (await env.client.post(url, json={})).status_code == 200
+    batch = await _wait_state(env, "awaiting_clusters")
+    env.gen.queue = [_toc_json(["第一页", "第二页", "人工"], _cluster_id(units))]
+    settings = (await env.client.get(f"{url}/settings")).json()
+    response = await env.client.post(f"{url}/generate-toc", json={
+        "batch_id": batch["batch_id"], "schema_token": settings["schema_token"],
+    })
+    assert response.status_code == 200, response.text
+    ready = await _wait_state(env, "awaiting_toc")
+    first = {"body_md": "# 第一页\n\n> 新正文\n\n[[人工]]", "frontmatter": {}}
+    second = {"body_md": "# 第二页\n\n> 新正文", "frontmatter": {}}
+    env.gen.queue = [first if decision != "all_failed" else RuntimeError("test failure"),
+                     second if decision == "automatic" else RuntimeError("test failure"),
+                     {"contradictions": [], "gaps": []}]
+    staged = asyncio.Event()
+    resume = asyncio.Event()
+    if decision == "cancel_writing":
+        stage_page = env.inputs.stage_rebuild_page
+
+        async def pause_after_staging(artifact_id, batch_id, page):
+            outcome = await stage_page(artifact_id, batch_id, page)
+            staged.set()
+            await resume.wait()
+            return outcome
+
+        monkeypatch.setattr(env.inputs, "stage_rebuild_page", pause_after_staging)
+    response = await env.client.post(f"{url}/toc", json={
+        "batch_id": ready["batch_id"], "toc_version": 1, "toc": ready["details"]["toc_candidate"],
+    })
+    assert response.status_code == 200, response.text
+
+    batch_id = ready["batch_id"]
+    if decision == "cancel_writing":
+        try:
+            await asyncio.wait_for(staged.wait(), 2)
+            assert await env.wdb.get_page(WID, 0, "第一页") is None
+            response = await env.client.post(f"{url}/cancel", json={"batch_id": batch_id})
+            assert response.status_code == 200, response.text
+        finally:
+            resume.set()
+    if decision in ("apply", "keep", "stale"):
+        await _wait_state(env, "awaiting_rebuild_apply")
+        status = (await env.client.get(f"{url}/status")).json()
+        assert [page["title"] for page in status["failed_toc_pages"]] == ["第二页"]
+        assert await env.wdb.get_draft_toc(WID) == old_toc
+        assert await env.wdb.get_page(WID, 0, "第一页") is None
+        assert set(env.inputs.rebuild_pages[batch_id]) == {"第一页"}
+        if decision == "apply":
+            response = await env.client.post(f"{url}/{batch_id}/apply-rebuild")
+        else:
+            if decision == "stale":
+                await env.wdb.upsert_page(WID, page_key="人工", title="人工", body_md="人工新改动")
+                stale_response = await env.client.post(f"{url}/{batch_id}/apply-rebuild")
+                assert stale_response.status_code == 409, stale_response.text
+                assert (await env.wdb.get_page(WID, 0, "人工"))["body_md"] == "人工新改动"
+            response = await env.client.post(f"{url}/cancel", json={"batch_id": batch_id})
+        assert response.status_code == 200, response.text
+
+    if decision in ("all_failed", "keep", "cancel_writing", "stale"):
+        await _wait_state(env, "failed" if decision == "all_failed" else "cancelled")
+        assert await env.wdb.get_draft_toc(WID) == old_toc
+        assert await env.wdb.get_page(WID, 0, "旧机器") is not None
+    else:
+        await _wait_state(env, "completed")
+        toc = (await env.wdb.get_draft_toc(WID))["toc"]
+        manual = next(group for group in toc["nodes"] if group.get("title") == "人工维护")
+        assert [page["page_key"] for page in walk_pages(manual["children"])] == ["人工"]
+        expected = ["第一页", "第二页", "人工"] if decision == "automatic" else ["第一页", "人工"]
+        assert [page["page_key"] for page in walk_pages(toc["nodes"])] == expected
+        assert await env.wdb.get_page(WID, 0, "旧机器") is None
+        assert (await env.wdb.get_page(WID, 0, "人工"))["body_md"] == "人工原文"
+    assert batch_id not in env.inputs.rebuild_pages
 
 
 async def test_toc_storage_failure_leaves_written_pages_and_fails_batch(env):
