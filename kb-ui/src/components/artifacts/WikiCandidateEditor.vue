@@ -2,12 +2,12 @@
   <div class="wiki-candidate" data-test="wiki-candidate-editor">
     <header class="wiki-candidate__head">
       <div class="wiki-candidate__summary">
-        <h3>目录草案</h3>
-        <span>{{ leaves.length }} 页 / 上限 {{ limit }} 页</span>
-        <span>{{ clusters.length }} 个可选素材簇</span>
-        <span v-if="dirty" class="wiki-candidate__unsaved" role="status">有未保存的调整</span>
+        <h3>{{ t('artifacts.wiki.candidate.title') }}</h3>
+        <span>{{ t('artifacts.wiki.candidate.pageCount', { pages: leaves.length, limit }) }}</span>
+        <span>{{ t('artifacts.wiki.candidate.clusterCount', { n: clusters.length }) }}</span>
+        <span v-if="dirty" class="wiki-candidate__unsaved" role="status">{{ t('artifacts.wiki.candidate.unsaved') }}</span>
       </div>
-      <p>拖动分组或页面可调整目录</p>
+      <p>{{ t('artifacts.wiki.candidate.dragHint') }}</p>
     </header>
     <div class="wiki-candidate__tree">
       <!-- @vue-generic {WikiCandidateLeaf} -->
@@ -15,66 +15,66 @@
         <template #page="{ page }">
           <div class="wiki-candidate__page">
             <el-input v-model="page.title" class="wiki-candidate__title" size="small" maxlength="200"
-              placeholder="页面标题" aria-label="页面标题" :disabled="!editable" @update:model-value="markDirty">
+              :placeholder="t('artifacts.wiki.candidate.pageTitle')" :aria-label="t('artifacts.wiki.candidate.pageTitle')" :disabled="!editable" @update:model-value="markDirty">
               <template #prefix><el-icon><Document /></el-icon></template>
             </el-input>
-            <el-select v-model="page.page_type" size="small" aria-label="页型" :disabled="!editable"
+            <el-select v-model="page.page_type" size="small" :aria-label="t('artifacts.wiki.pageType')" :disabled="!editable"
               @change="markDirty">
               <el-option v-for="key in pageTypes" :key="key" :label="typeLabels[key] || key" :value="key" />
             </el-select>
             <el-button class="wiki-candidate__pick-clusters" size="small" :disabled="busy"
               data-test="wiki-pick-clusters" aria-haspopup="dialog"
-              :aria-label="`${clusterDialogTitle}：${page.title.trim() || '未命名页面'}`"
+              :aria-label="`${clusterDialogTitle}：${page.title.trim() || t('artifacts.wiki.untitledPage')}`"
               @click="openClusterPicker(page)">{{ clusterDialogTitle }}</el-button>
             <el-select v-if="showTarget(page)" :model-value="page.page_key ?? (page.create_new ? true : '')"
-              class="wiki-candidate__target" size="small" filterable placeholder="选择写入目标"
-              aria-label="写入目标" :disabled="!editable" @change="setTarget(page, $event)">
-              <el-option label="未指定" value="" />
-              <el-option label="新建页面" :value="true" />
+              class="wiki-candidate__target" size="small" filterable :placeholder="t('artifacts.wiki.candidate.selectTarget')"
+              :aria-label="t('artifacts.wiki.candidate.writeTarget')" :disabled="!editable" @change="setTarget(page, $event)">
+              <el-option :label="t('artifacts.wiki.candidate.targetUnset')" value="" />
+              <el-option :label="t('artifacts.wiki.candidate.targetNew')" :value="true" />
               <el-option v-for="target in targetOptions(page)" :key="target.page_key" :value="target.page_key"
-                :label="`关联：${target.title}（${typeLabels[target.page_type] || target.page_type}）${target.hint}`" />
+                :label="t('artifacts.wiki.candidate.targetOption', { title: target.title, type: typeLabels[target.page_type] || target.page_type, hint: target.hint })" />
             </el-select>
           </div>
         </template>
       </WikiDirectoryTree>
-      <p v-if="tooMany" class="wiki-candidate__notice" role="alert">待写页超过 {{ limit }} 页，请移除部分页面。</p>
-      <p v-else-if="incomplete" class="wiki-candidate__notice" role="status">还有 {{ incomplete }} 页需要填写标题或选择素材簇。</p>
-      <p v-else-if="!leaves.length" class="wiki-candidate__notice">确认前至少添加一篇待写页。</p>
+      <p v-if="tooMany" class="wiki-candidate__notice" role="alert">{{ t('artifacts.wiki.candidate.tooMany', { limit }) }}</p>
+      <p v-else-if="incomplete" class="wiki-candidate__notice" role="status">{{ t('artifacts.wiki.candidate.incomplete', { n: incomplete }) }}</p>
+      <p v-else-if="!leaves.length" class="wiki-candidate__notice">{{ t('artifacts.wiki.candidate.empty') }}</p>
     </div>
     <div v-if="canWrite" class="wiki-candidate__foot">
       <div class="wiki-candidate__actions">
-        <el-button size="small" text :disabled="busy" @click="addGroup">＋ 新增分组</el-button>
+        <el-button size="small" text :disabled="busy" @click="addGroup">{{ t('artifacts.wiki.candidate.addGroup') }}</el-button>
         <el-button size="small" text :disabled="busy || !pageTypes.length || leaves.length >= limit"
-          @click="addPage">＋ 新增待写页</el-button>
+          @click="addPage">{{ t('artifacts.wiki.candidate.addPage') }}</el-button>
         <el-button size="small" data-test="wiki-candidate-save" :disabled="busy || !dirty || tooMany"
-          @click="emit('save', payload())">保存目录草案</el-button>
+          @click="emit('save', payload())">{{ t('artifacts.wiki.candidate.save') }}</el-button>
       </div>
       <div class="wiki-candidate__actions wiki-candidate__actions--writing">
         <el-button size="small" text type="danger" :disabled="busy" data-test="wiki-toc-cancel"
-          @click="emit('cancel')">取消编译</el-button>
+          @click="emit('cancel')">{{ t('artifacts.wiki.candidate.cancelCompile') }}</el-button>
         <slot name="writing-settings" />
         <el-button class="wiki-candidate__confirm" size="small" type="primary" data-test="wiki-toc-confirm"
-          :disabled="busy || !canConfirm" @click="emit('confirm', payload())">确认目录，开始写作</el-button>
+          :disabled="busy || !canConfirm" @click="emit('confirm', payload())">{{ t('artifacts.wiki.candidate.confirm') }}</el-button>
       </div>
     </div>
     <el-dialog v-if="clusterPage" :model-value="true" :title="clusterDialogTitle" width="min(640px, 94vw)"
       :close-on-click-modal="false" @close="clusterPage = null">
       <div class="wiki-candidate__cluster-picker">
-        <p>{{ clusterPage.title.trim() || '未命名页面' }} · 已选 {{ selectedClusterIds.length }} 个簇</p>
-        <el-input v-model="clusterSearch" clearable placeholder="搜索素材簇" aria-label="搜索素材簇" />
+        <p>{{ t('artifacts.wiki.candidate.selectedClusters', { title: clusterPage.title.trim() || t('artifacts.wiki.untitledPage'), n: selectedClusterIds.length }) }}</p>
+        <el-input v-model="clusterSearch" clearable :placeholder="t('artifacts.wiki.candidate.searchClusters')" :aria-label="t('artifacts.wiki.candidate.searchClusters')" />
         <el-checkbox-group v-if="matchingClusters.length" v-model="selectedClusterIds"
-          class="wiki-candidate__cluster-options" data-test="wiki-cluster-options" aria-label="可选素材簇" :disabled="!editable">
+          class="wiki-candidate__cluster-options" data-test="wiki-cluster-options" :aria-label="t('artifacts.wiki.candidate.clustersAria')" :disabled="!editable">
           <el-checkbox v-for="cluster in matchingClusters" :key="cluster.cluster_id" :value="cluster.cluster_id">
             <span>{{ cluster.label || cluster.cluster_id }}</span>
-            <small class="wiki-candidate__cluster-count">{{ cluster.members }} 条切片</small>
+            <small class="wiki-candidate__cluster-count">{{ t('artifacts.wiki.candidate.clusterMembers', { n: cluster.members }) }}</small>
           </el-checkbox>
         </el-checkbox-group>
-        <p v-else>{{ clusters.length ? '未找到匹配的素材簇' : '本轮没有可选素材簇' }}</p>
+        <p v-else>{{ clusters.length ? t('artifacts.wiki.candidate.noMatch') : t('artifacts.wiki.candidate.noClusters') }}</p>
       </div>
       <template #footer>
-        <el-button @click="clusterPage = null">{{ canWrite ? '取消' : '关闭' }}</el-button>
+        <el-button @click="clusterPage = null">{{ canWrite ? t('common.cancel') : t('artifacts.wiki.close') }}</el-button>
         <el-button v-if="canWrite" type="primary" :disabled="!editable" data-test="wiki-apply-clusters"
-          @click="applyClusterSelection">确认选择</el-button>
+          @click="applyClusterSelection">{{ t('artifacts.wiki.candidate.confirmSelection') }}</el-button>
       </template>
     </el-dialog>
   </div>
@@ -83,6 +83,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { Document } from '@element-plus/icons-vue'
+import { t } from '@/locales/t'
 import type { WikiCandidateLeaf, WikiCandidateTarget, WikiTocCluster, WikiTocTree, WikiTreeNode } from '@/types/artifacts'
 import { newTocGroup, newTocId, tocLeaves } from '@/utils/wikiToc'
 import WikiDirectoryTree from './WikiDirectoryTree.vue'
@@ -109,7 +110,7 @@ const editable = computed(() => props.canWrite && !props.busy)
 const clusterPage = ref<WikiCandidateLeaf | null>(null)
 const clusterSearch = ref('')
 const selectedClusterIds = ref<string[]>([])
-const clusterDialogTitle = computed(() => props.canWrite ? '选择素材簇' : '查看素材簇')
+const clusterDialogTitle = computed(() => props.canWrite ? t('artifacts.wiki.candidate.pickClusters') : t('artifacts.wiki.candidate.viewClusters'))
 const matchingClusters = computed(() => {
   const query = clusterSearch.value.trim().toLowerCase()
   return props.clusters.filter(cluster => `${cluster.label} ${cluster.cluster_id}`.toLowerCase().includes(query))
@@ -189,7 +190,7 @@ function payload(): WikiTocTree<WikiCandidateLeaf> {
 defineExpose({ payload, dirty, revealTarget })
 
 function addGroup(): void {
-  nodes.value.push(newTocGroup<WikiCandidateLeaf>('新分组'))
+  nodes.value.push(newTocGroup<WikiCandidateLeaf>(t('artifacts.wiki.newGroup')))
   markDirty()
 }
 

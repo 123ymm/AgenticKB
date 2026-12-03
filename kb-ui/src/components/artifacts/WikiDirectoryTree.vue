@@ -9,28 +9,28 @@
         @drop.stop="drop($event, item)" @dragend.stop="dropId = ''">
         <template v-if="item.type === 'group'">
           <button type="button" class="directory-tree__toggle" :aria-expanded="!folded.has(item.node_id)"
-            :aria-label="`${folded.has(item.node_id) ? '展开' : '收起'}${item.title}`"
+            :aria-label="folded.has(item.node_id) ? t('artifacts.wiki.tree.expand', { title: item.title }) : t('artifacts.wiki.tree.collapse', { title: item.title })"
             @click="toggle(item.node_id)">{{ folded.has(item.node_id) ? '▸' : '▾' }}</button>
-          <input v-if="editable" v-model="item.title" aria-label="分组标题" maxlength="200" @input="emit('change')">
+          <input v-if="editable" v-model="item.title" :aria-label="t('artifacts.wiki.tree.groupTitle')" maxlength="200" @input="emit('change')">
           <strong v-else>{{ item.title }}</strong>
           <template v-if="editable && !hideNodeActions">
-            <button type="button" class="directory-tree__action" @click="addChild(item)">＋ 子分组</button>
+            <button type="button" class="directory-tree__action" @click="addChild(item)">{{ t('artifacts.wiki.tree.addSubgroup') }}</button>
             <slot name="group-actions" :group="item" />
             <button type="button" class="directory-tree__action"
-              aria-label="移除分组，保留其内容" title="移除分组，保留其内容"
+              :aria-label="t('artifacts.wiki.tree.removeGroup')" :title="t('artifacts.wiki.tree.removeGroup')"
               @click="replace(index, item.children)">✕</button>
           </template>
         </template>
         <slot v-else name="page" :page="item" />
         <div v-if="editable && !hideNodeActions" class="directory-tree__moves">
-          <button v-if="index > 0" type="button" class="directory-tree__action" aria-label="上移" title="上移"
+          <button v-if="index > 0" type="button" class="directory-tree__action" :aria-label="t('artifacts.wiki.moveUp')" :title="t('artifacts.wiki.moveUp')"
             @click="move(item.node_id, nodes[index - 1].node_id, 'before')">↑</button>
-          <button v-if="index + 1 < nodes.length" type="button" class="directory-tree__action" aria-label="下移" title="下移"
+          <button v-if="index + 1 < nodes.length" type="button" class="directory-tree__action" :aria-label="t('artifacts.wiki.moveDown')" :title="t('artifacts.wiki.moveDown')"
             @click="move(item.node_id, nodes[index + 1].node_id, 'after')">↓</button>
           <button v-if="nodes[index - 1]?.type === 'group'" type="button" class="directory-tree__action"
-            aria-label="移入上一分组" title="移入上一分组"
+            :aria-label="t('artifacts.wiki.tree.moveToPrevGroup')" :title="t('artifacts.wiki.tree.moveToPrevGroup')"
             @click="move(item.node_id, nodes[index - 1].node_id, 'inside')">→</button>
-          <button v-if="parent" type="button" class="directory-tree__action" aria-label="移出本组" title="移出本组"
+          <button v-if="parent" type="button" class="directory-tree__action" :aria-label="t('artifacts.wiki.tree.moveOutGroup')" :title="t('artifacts.wiki.tree.moveOutGroup')"
             @click="move(item.node_id, parent, 'after')">←</button>
         </div>
       </div>
@@ -48,6 +48,7 @@
 
 <script setup lang="ts" generic="T extends { type: 'page'; node_id: string }">
 import { ref } from 'vue'
+import { t } from '@/locales/t'
 import type { WikiTocGroup, WikiTreeNode } from '@/types/artifacts'
 import { moveTocNode, newTocGroup, newTocId } from '@/utils/wikiToc'
 
@@ -76,7 +77,7 @@ function toggle(id: string): void {
 }
 
 function addChild(group: WikiTocGroup<T>): void {
-  group.children.push(newTocGroup('新分组'))
+  group.children.push(newTocGroup(t('artifacts.wiki.newGroup')))
   folded.value.delete(group.node_id)
   emit('change')
 }

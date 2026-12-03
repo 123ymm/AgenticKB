@@ -8,6 +8,7 @@ import { enKbManage } from './kbManage'
 import { enKbStruct } from './kbStruct'
 import { enRecords } from './records'
 import { enMcp } from './mcp'
+import { enArtifacts } from './artifacts'
 
 /** 全量 en 字典：keyof 为字面量联合，缺 part/漏 key 编译即错。 */
 export const en: Record<keyof typeof zh, string> = {
@@ -20,4 +21,5 @@ export const en: Record<keyof typeof zh, string> = {
   ...enKbStruct,
   ...enRecords,
   ...enMcp,
+  ...enArtifacts,
 }

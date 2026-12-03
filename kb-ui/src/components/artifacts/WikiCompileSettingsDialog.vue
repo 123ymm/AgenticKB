@@ -3,32 +3,32 @@
     :close-on-press-escape="!busy" :show-close="!busy" @close="emit('close')">
     <form class="compile-settings" @submit.prevent="submit">
       <p v-if="mode === 'rewrite' && rewriteScope">
-        {{ rewriteScope.machine_pages }} 个机器页将生成待确认的更新，{{ rewriteScope.manual_pages }} 个人工页将保留原文。
-        <template v-if="rewriteScope.missing_pages"> 已缺失 {{ rewriteScope.missing_pages }} 页。</template>
+        {{ t('artifacts.wiki.compile.rewriteScope', { machine: rewriteScope.machine_pages, manual: rewriteScope.manual_pages }) }}
+        <template v-if="rewriteScope.missing_pages"> {{ t('artifacts.wiki.compile.missingPages', { n: rewriteScope.missing_pages }) }}</template>
       </p>
       <fieldset v-for="group in visibleGroups" :key="group.name">
-        <legend>{{ group.name }}</legend>
+        <legend>{{ t(group.nameKey) }}</legend>
         <label v-for="field in group.fields" :key="field.key">
-          <span>{{ field.label }}</span>
+          <span>{{ t(field.label) }}</span>
           <el-input-number :model-value="getValue(field.key)"
             :min="settings.limits[field.key]?.[0]" :max="settings.limits[field.key]?.[1]"
             :step="field.step ?? 1" :precision="field.step ? undefined : 0"
             :disabled="busy || (field.key === 'toc_target_pages' && automatic)"
-            :aria-label="field.label" @update:model-value="(value: number | undefined) => setValue(field.key, value)" />
+            :aria-label="t(field.label)" @update:model-value="(value: number | undefined) => setValue(field.key, value)" />
           <el-checkbox v-if="field.key === 'toc_target_pages'" :model-value="automatic" :disabled="busy"
-            @change="setAutomatic($event === true)">自动</el-checkbox>
+            @change="setAutomatic($event === true)">{{ t('artifacts.wiki.compile.automatic') }}</el-checkbox>
         </label>
         <label v-if="group.name === '目录'" class="compile-settings__instruction">
-          <span>目录组织说明</span>
+          <span>{{ t('artifacts.wiki.compile.tocInstruction') }}</span>
           <el-input v-model="instruction" type="textarea" :rows="2" maxlength="4000" :disabled="busy" />
         </label>
       </fieldset>
-      <p v-if="mode === 'regenerate-toc'">沿用可复用的聚类结果，上一份目录草案可恢复。</p>
-      <p v-if="mode === 'adjust-writing'">保存后继续使用当前目录和素材选择，确认目录后开始写作。</p>
+      <p v-if="mode === 'regenerate-toc'">{{ t('artifacts.wiki.compile.regenerateNote') }}</p>
+      <p v-if="mode === 'adjust-writing'">{{ t('artifacts.wiki.compile.adjustNote') }}</p>
     </form>
     <template #footer>
-      <el-button :disabled="busy" @click="reset">恢复默认</el-button>
-      <el-button :disabled="busy" @click="emit('close')">取消</el-button>
+      <el-button :disabled="busy" @click="reset">{{ t('artifacts.wiki.compile.resetDefaults') }}</el-button>
+      <el-button :disabled="busy" @click="emit('close')">{{ t('common.cancel') }}</el-button>
       <el-button type="primary" :loading="busy" :disabled="!valid" @click="submit">{{ submitLabel }}</el-button>
     </template>
   </el-dialog>
@@ -36,6 +36,7 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { t } from '@/locales/t'
 import type { WikiCompileAction, WikiCompileConfig, WikiCompileSettings } from '@/types/artifacts'
 
 type Mode = 'start' | 'rewrite' | Extract<WikiCompileAction, 'recluster' | 'generate-toc' | 'regenerate-toc' | 'adjust-writing'>
@@ -46,37 +47,37 @@ const emit = defineEmits<{
   close: []
   submit: [config: WikiCompileConfig, directoryInstruction?: string]
 }>()
-const groups: { name: string; fields: Field[] }[] = [
-  { name: '聚类', fields: [
-    { key: 'cluster.assignment_threshold', label: '聚类归属阈值', step: 0.01 },
-    { key: 'cluster.merge_threshold', label: '簇合并阈值', step: 0.01 },
-    { key: 'cluster.max_cluster_size', label: '最大簇大小' },
+const groups: { name: string; nameKey: string; fields: Field[] }[] = [
+  { name: '聚类', nameKey: 'artifacts.wiki.compile.groupCluster', fields: [
+    { key: 'cluster.assignment_threshold', label: 'artifacts.wiki.compile.clusterThreshold', step: 0.01 },
+    { key: 'cluster.merge_threshold', label: 'artifacts.wiki.compile.mergeThreshold', step: 0.01 },
+    { key: 'cluster.max_cluster_size', label: 'artifacts.wiki.compile.maxClusterSize' },
   ] },
-  { name: '目录', fields: [
-    { key: 'toc_top_clusters', label: '目录输入簇数' },
-    { key: 'toc_target_pages', label: '目标页数' },
+  { name: '目录', nameKey: 'artifacts.wiki.compile.groupToc', fields: [
+    { key: 'toc_top_clusters', label: 'artifacts.wiki.compile.tocTopClusters' },
+    { key: 'toc_target_pages', label: 'artifacts.wiki.compile.tocTargetPages' },
   ] },
-  { name: '正文写作', fields: [
-    { key: 'writing_units_per_cluster', label: '每簇写作切片数' },
-    { key: 'pages_per_batch', label: '每批页数' },
+  { name: '正文写作', nameKey: 'artifacts.wiki.compile.groupWriting', fields: [
+    { key: 'writing_units_per_cluster', label: 'artifacts.wiki.compile.unitsPerCluster' },
+    { key: 'pages_per_batch', label: 'artifacts.wiki.compile.pagesPerBatch' },
   ] },
-  { name: '系统专页', fields: [
-    { key: 'special_page_limits.glossary', label: '术语页上限' },
-    { key: 'special_page_limits.open_question', label: '开放问题页上限' },
+  { name: '系统专页', nameKey: 'artifacts.wiki.compile.groupSpecial', fields: [
+    { key: 'special_page_limits.glossary', label: 'artifacts.wiki.compile.glossaryLimit' },
+    { key: 'special_page_limits.open_question', label: 'artifacts.wiki.compile.openQuestionLimit' },
   ] },
 ]
 const titles: Record<Mode, string> = {
-  start: '调整聚类参数', recluster: '调整聚类参数',
-  'generate-toc': '调整目录参数', 'regenerate-toc': '调整目录参数',
-  'adjust-writing': '调整写作参数', rewrite: '调整写作参数',
+  start: 'artifacts.wiki.compile.titleCluster', recluster: 'artifacts.wiki.compile.titleCluster',
+  'generate-toc': 'artifacts.wiki.compile.titleToc', 'regenerate-toc': 'artifacts.wiki.compile.titleToc',
+  'adjust-writing': 'artifacts.wiki.compile.titleWriting', rewrite: 'artifacts.wiki.compile.titleWriting',
 }
 const submitLabels: Record<Mode, string> = {
-  start: '开始取材和聚类', recluster: '重新聚类',
-  'generate-toc': '生成目录', 'regenerate-toc': '重新生成目录',
-  'adjust-writing': '保存参数', rewrite: '沿用目录重新写作',
+  start: 'artifacts.wiki.compile.submitStart', recluster: 'artifacts.wiki.compile.submitRecluster',
+  'generate-toc': 'artifacts.wiki.compile.submitGenerateToc', 'regenerate-toc': 'artifacts.wiki.compile.submitRegenerateToc',
+  'adjust-writing': 'artifacts.wiki.compile.submitSaveSettings', rewrite: 'artifacts.wiki.compile.submitRewrite',
 }
-const title = computed(() => titles[props.mode])
-const submitLabel = computed(() => submitLabels[props.mode])
+const title = computed(() => t(titles[props.mode]))
+const submitLabel = computed(() => t(submitLabels[props.mode]))
 const copy = (config: WikiCompileConfig): WikiCompileConfig => JSON.parse(JSON.stringify(config))
 const values = ref(copy(props.settings.config))
 const instruction = ref(props.settings.directory_instruction)

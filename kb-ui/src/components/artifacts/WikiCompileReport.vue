@@ -1,7 +1,7 @@
 <template>
   <div class="wiki-report" data-test="wiki-compile-report">
     <div v-if="errorText" class="wiki-report__error" data-test="wiki-compile-error">
-      失败原因：{{ errorText }}
+      {{ t('artifacts.compile.failureReason') }}：{{ errorText }}
     </div>
     <dl class="wiki-report__stats">
       <div v-for="row in REPORT_ROWS" :key="row.key" class="wiki-report__stat">
@@ -12,58 +12,59 @@
       </div>
     </dl>
     <div v-if="status.failed_toc_pages?.length" class="wiki-report__error">
-      <strong>以下待写页未生成，请检查素材后重新编译</strong>
+      <strong>{{ t('artifacts.compile.failedPagesTitle') }}</strong>
       <ul><li v-for="page in status.failed_toc_pages" :key="page.node_id">{{ page.title }}<template v-if="page.failure_reason"> · {{ page.failure_reason }}</template></li></ul>
     </div>
     <div v-if="conflicts.length > 0" class="wiki-report__conflicts" data-test="wiki-compile-conflicts">
       <div class="wiki-report__conflicts-title">
-        同键写入冲突，建议稿已跳过
+        {{ t('artifacts.compile.conflictsTitle') }}
       </div>
       <div v-for="(c, i) in conflicts" :key="i" class="wiki-report__conflict-row">
-        {{ c.page_key }} · 当前页「{{ c.manual_title }}」 · 建议页「{{ c.machine_title }}」
+        {{ t('artifacts.compile.conflictRow', { key: c.page_key ?? '', manual: c.manual_title ?? '', machine: c.machine_title ?? '' }) }}
       </div>
     </div>
-    <p v-if="specialConflicts.length" class="wiki-report__conflicts">专页写入冲突 · {{ specialConflicts.join('、') }}</p>
-    <p v-if="specialFailures.length" class="wiki-report__error">专页暂存容量超限 · {{ specialFailures.join('、') }}</p>
+    <p v-if="specialConflicts.length" class="wiki-report__conflicts">{{ t('artifacts.compile.specialConflicts') }} · {{ specialConflicts.join('、') }}</p>
+    <p v-if="specialFailures.length" class="wiki-report__error">{{ t('artifacts.compile.specialFailures') }} · {{ specialFailures.join('、') }}</p>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import { t } from '@/locales/t'
 import type { WikiCompileConflict, WikiCompileStatus } from '@/types/artifacts'
 
 /** 报告表格行（key=后端 stats 键；prepare 段与 writing 段合并口径，
  * 端点未带的键不渲染该行）。 */
-const REPORT_ROWS = [
-  { key: 'pages_written', label: '写入页数' },
-  { key: 'reused_pages', label: '内容一致' },
-  { key: 'page_candidates', label: '普通页更新建议' },
-  { key: 'special_page_candidates', label: '专页更新建议' },
-  { key: 'unit_count', label: '取材单元' },
-  { key: 'cluster_count', label: '聚类数' },
-  { key: 'embedded_ratio', label: '向量覆盖率' },
-  { key: 'failed_pages', label: '失败页' },
-  { key: 'dropped_pages', label: '超限截断页' },
-  { key: 'broken_links', label: '断链' },
-  { key: 'dangling_pages', label: '悬空引用页' },
-  { key: 'contradiction_pages', label: '矛盾专页' },
-  { key: 'open_question_pages', label: '开放问题专页' },
-  { key: 'open_question_limit', label: '开放问题页上限' },
-  { key: 'open_questions_dropped', label: '超限开放问题' },
-  { key: 'open_question_conflicts', label: '开放问题页冲突' },
-  { key: 'glossary_pages', label: '术语页' },
-  { key: 'glossary_limit', label: '术语页上限' },
-  { key: 'glossary_dropped', label: '超限术语' },
-  { key: 'glossary_conflicts', label: '术语页冲突' },
-  { key: 'conflicts_n', label: '人工页冲突' },
-] as const
+const REPORT_ROWS = computed(() => [
+  { key: 'pages_written', label: t('artifacts.compile.report.pagesWritten') },
+  { key: 'reused_pages', label: t('artifacts.compile.report.reusedPages') },
+  { key: 'page_candidates', label: t('artifacts.compile.report.pageCandidates') },
+  { key: 'special_page_candidates', label: t('artifacts.compile.report.specialPageCandidates') },
+  { key: 'unit_count', label: t('artifacts.compile.report.unitCount') },
+  { key: 'cluster_count', label: t('artifacts.compile.report.clusterCount') },
+  { key: 'embedded_ratio', label: t('artifacts.compile.report.embeddedRatio') },
+  { key: 'failed_pages', label: t('artifacts.compile.report.failedPages') },
+  { key: 'dropped_pages', label: t('artifacts.compile.report.droppedPages') },
+  { key: 'broken_links', label: t('artifacts.compile.report.brokenLinks') },
+  { key: 'dangling_pages', label: t('artifacts.compile.report.danglingPages') },
+  { key: 'contradiction_pages', label: t('artifacts.compile.report.contradictionPages') },
+  { key: 'open_question_pages', label: t('artifacts.compile.report.openQuestionPages') },
+  { key: 'open_question_limit', label: t('artifacts.compile.report.openQuestionLimit') },
+  { key: 'open_questions_dropped', label: t('artifacts.compile.report.openQuestionsDropped') },
+  { key: 'open_question_conflicts', label: t('artifacts.compile.report.openQuestionConflicts') },
+  { key: 'glossary_pages', label: t('artifacts.compile.report.glossaryPages') },
+  { key: 'glossary_limit', label: t('artifacts.compile.report.glossaryLimit') },
+  { key: 'glossary_dropped', label: t('artifacts.compile.report.glossaryDropped') },
+  { key: 'glossary_conflicts', label: t('artifacts.compile.report.glossaryConflicts') },
+  { key: 'conflicts_n', label: t('artifacts.compile.report.conflictsN') },
+])
 
 const props = defineProps<{ status: WikiCompileStatus }>()
 
 /** 失败原因只在 failed 态展示（completed/cancelled 无 error 语义）。 */
 const errorText = computed(() => {
   if (String(props.status.state) !== 'failed') return ''
-  return props.status.error === 'no_units' ? '绑定范围内没有可用切片' : (props.status.error ?? '')
+  return props.status.error === 'no_units' ? t('artifacts.compile.noUnitsShort') : (props.status.error ?? '')
 })
 
 const conflicts = computed<WikiCompileConflict[]>(() => props.status.conflicts ?? [])

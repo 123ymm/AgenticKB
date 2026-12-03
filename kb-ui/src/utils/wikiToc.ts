@@ -1,4 +1,5 @@
 import type { WikiTreeNode, WikiTocGroup, WikiTocLeaf, WikiTocSnapshotResolved } from '@/types/artifacts'
+import { t } from '@/locales/t'
 
 type Leaf = { type: 'page'; node_id: string }
 
@@ -13,7 +14,7 @@ export function newTocGroup<T>(title: string): WikiTocGroup<T> {
 
 export function legacyTocNodes(sections: WikiTocSnapshotResolved[]): WikiTreeNode<WikiTocLeaf>[] {
   return sections.map(({ section_title, page_keys }, i) => ({
-    type: 'group', node_id: `legacy-group-${i}`, title: section_title || '未命名分组',
+    type: 'group', node_id: `legacy-group-${i}`, title: section_title || t('artifacts.utils.unnamedGroup'),
     children: page_keys.map((page_key, j) => ({ type: 'page', node_id: `legacy-page-${i}-${j}`, page_key })),
   }))
 }

@@ -7,6 +7,7 @@ import { zhKbManage } from './kbManage'
 import { zhKbStruct } from './kbStruct'
 import { zhRecords } from './records'
 import { zhMcp } from './mcp'
+import { zhArtifacts } from './artifacts'
 
 /** 全量 zh 字典 = 各 part 合并。part 间 key 不得重复（__tests__/dict.spec.ts 有闸门）。 */
 export const zh = {
@@ -19,6 +20,7 @@ export const zh = {
   ...zhKbStruct,
   ...zhRecords,
   ...zhMcp,
+  ...zhArtifacts,
 }
 
 export type MessageKey = keyof typeof zh

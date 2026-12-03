@@ -9,21 +9,21 @@
           <router-link
             to="/artifacts"
             class="artifact-back"
-            aria-label="返回知识制品列表"
-            title="返回知识制品列表"
+            :aria-label="t('artifacts.detail.backToList')"
+            :title="t('artifacts.detail.backToList')"
           >
             <el-icon><ArrowLeft /></el-icon>
           </router-link>
           <span v-if="artifact" class="artifact-detail__kindicon" :class="`is-${artifact.kind}`" aria-hidden="true">
             {{ artifact.kind === 'wiki' ? 'W' : 'T' }}
           </span>
-          <h2 class="artifact-detail__title">{{ artifact?.title || '加载中…' }}</h2>
+          <h2 class="artifact-detail__title">{{ artifact?.title || t('common.loading') }}</h2>
           <div v-if="artifact" class="artifact-detail__badges">
             <el-tag size="small" :type="statusTagType(artifact.status)">
               {{ statusLabel(artifact.status) }}
             </el-tag>
             <el-tag size="small" effect="plain">
-              {{ artifact.kind === 'wiki' ? 'Wiki' : '表格' }}
+              {{ artifact.kind === 'wiki' ? t('artifacts.detail.kindWiki') : t('artifacts.detail.kindTable') }}
             </el-tag>
             <!-- D01（66号 §5）：服务版本 tag——rev>0 且非停用时点明「rN 正在服务」。 -->
             <el-tag v-if="servingRevisionLabel" size="small" type="success" effect="plain">
@@ -33,17 +33,17 @@
                  服务版（非停用且 rev>0）才说「另有待发布内容」；停用/rev0 语境一律
                  「draft 开放中」。 -->
             <el-tag v-if="artifact.draft_open" size="small" type="warning" effect="plain">
-              {{ servingRevisionLabel ? '另有待发布内容' : 'draft 开放中' }}
+              {{ servingRevisionLabel ? t('artifacts.detail.pendingDraft') : t('artifacts.detail.draftOpen') }}
             </el-tag>
             <el-tag size="small" :type="artifact.visibility === 'public' ? 'success' : 'info'">
-              {{ artifact.visibility === 'public' ? '公开' : '私有' }}
+              {{ artifact.visibility === 'public' ? t('artifacts.detail.public') : t('artifacts.detail.private') }}
             </el-tag>
           </div>
         </div>
       </div>
       <div v-if="artifact && canWrite" class="artifact-detail__actions">
         <el-tooltip
-          :content="wikiCompileActive ? '请先结束本轮 Wiki 编译' : '无待发布变更'"
+          :content="wikiCompileActive ? t('artifacts.publish.compileInProgress') : t('artifacts.publish.noPending')"
           :disabled="hasPendingChanges && !wikiCompileActive"
           placement="bottom"
         >
@@ -53,17 +53,17 @@
               data-test="open-publish"
               :disabled="!hasPendingChanges || wikiCompileActive"
               @click="publishVisible = true"
-            >发布</el-button>
+            >{{ t('artifacts.detail.publish') }}</el-button>
           </span>
         </el-tooltip>
-        <el-button v-if="artifact.status !== 'deprecated'" @click="deprecateArtifact">停用</el-button>
-        <el-button v-if="artifact.status === 'deprecated'" @click="republishArtifact">恢复</el-button>
-        <el-button v-if="artifact.draft_open" type="warning" plain @click="discardDraftAction">丢弃 draft</el-button>
+        <el-button v-if="artifact.status !== 'deprecated'" @click="deprecateArtifact">{{ t('artifacts.detail.deprecate') }}</el-button>
+        <el-button v-if="artifact.status === 'deprecated'" @click="republishArtifact">{{ t('artifacts.detail.republish') }}</el-button>
+        <el-button v-if="artifact.draft_open" type="warning" plain @click="discardDraftAction">{{ t('artifacts.detail.discardDraft') }}</el-button>
         <!-- 008 删除门禁：owner 且已停用才可删（级联硬删不可恢复）；未停用时置灰指路 -->
         <el-tooltip
           :content="artifact.status === 'deprecated'
-            ? '级联硬删（行/列/版本/成员），不可恢复——请再次确认'
-            : '必须先停用（deprecate）制品，删除入口才会开放'"
+            ? t('artifacts.detail.deleteHardTooltip')
+            : t('artifacts.detail.deleteNeedsDeprecate')"
           placement="bottom"
         >
           <span>
@@ -74,7 +74,7 @@
               :disabled="artifact.status !== 'deprecated'"
               data-test="delete-artifact"
               @click="deleteArtifact"
-            >删除</el-button>
+            >{{ t('common.delete') }}</el-button>
           </span>
         </el-tooltip>
       </div>
@@ -85,19 +85,19 @@
     <!-- Not found / no access -->
     <div v-if="!loading && loadError" class="artifact-detail__missing">
       <EmptyState :text="loadError" />
-      <el-button type="primary" @click="reload">重试</el-button>
+      <el-button type="primary" @click="reload">{{ t('common.retry') }}</el-button>
     </div>
     <div v-else-if="!loading && !artifact" class="artifact-detail__missing">
-      <EmptyState text="制品不存在或无权访问" />
+      <EmptyState :text="t('artifacts.detail.notFound')" />
       <router-link to="/artifacts">
-        <el-button type="primary">返回列表</el-button>
+        <el-button type="primary">{{ t('artifacts.detail.backToListShort') }}</el-button>
       </router-link>
     </div>
 
     <el-tabs v-if="artifact" v-model="activeTab" class="artifact-detail__tabs">
       <!-- ── 设计态：导入向导 / 列定义 / 行编辑三面板（owner+editor；viewer 无设计态）── -->
       <el-tab-pane name="design">
-        <template #label><el-icon class="artifact-detail__tab-icon"><EditPen /></el-icon>设计态</template>
+        <template #label><el-icon class="artifact-detail__tab-icon"><EditPen /></el-icon>{{ t('artifacts.detail.tabDesign') }}</template>
         <!-- L01 空制品引导（66号 §4）：刚创建的空制品给「下一步做什么」指路
              ——空 Wiki 提示从知识库生成；空表格提示上传 Excel 或编辑字段。 -->
         <el-alert
@@ -143,8 +143,8 @@
             @imported="reloadAll"
           />
           <div class="artifact-detail__sec-head">
-            <span class="artifact-detail__sec-title">列定义</span>
-            <span class="artifact-detail__sec-sub">{{ artifact.schema.length }} 列 · 主键/类型/枚举在这里管理</span>
+            <span class="artifact-detail__sec-title">{{ t('artifacts.detail.columnDefs') }}</span>
+            <span class="artifact-detail__sec-sub">{{ t('artifacts.detail.columnDefsSub', { n: artifact.schema.length }) }}</span>
           </div>
           <ArtifactSchemaPanel
             :artifact-id="artifactId"
@@ -154,8 +154,8 @@
             @changed="reloadAll"
           />
           <div class="artifact-detail__sec-head">
-            <span class="artifact-detail__sec-title">数据编辑</span>
-            <span class="artifact-detail__sec-sub">双击单元格编辑所在行 · 草稿口径</span>
+            <span class="artifact-detail__sec-title">{{ t('artifacts.detail.dataEdit') }}</span>
+            <span class="artifact-detail__sec-sub">{{ t('artifacts.detail.dataEditSub') }}</span>
           </div>
           <ArtifactRowsPanel
             ref="rowsPanel"
@@ -167,17 +167,17 @@
             @changed="reload"
           />
         </template>
-        <EmptyState v-else text="设计态仅 owner / editor 可见（你当前是 viewer——请看运行态）" />
+        <EmptyState v-else :text="t('artifacts.detail.designNoAccess')" />
       </el-tab-pane>
 
       <!-- ── 运行态：说明卡子组件 + 只读行表格（本棒可用）── -->
       <el-tab-pane name="runtime" lazy>
-        <template #label><el-icon class="artifact-detail__tab-icon"><Reading /></el-icon>运行态</template>
+        <template #label><el-icon class="artifact-detail__tab-icon"><Reading /></el-icon>{{ t('artifacts.detail.tabRuntime') }}</template>
         <div class="artifact-detail__meta-bar">
           <!-- C01：说明卡（描述/使用说明/版本/消费方式 + artifact_ref 复制 +
                Agent 三条件区）整体抽入子组件——本视图已被多任务触碰，控行数。 -->
           <ArtifactUsagePanel :artifact="artifact" class="artifact-detail__desc-card" />
-          <el-button data-test="edit-meta" :icon="Edit" @click="openMetaEdit">编辑元信息</el-button>
+          <el-button data-test="edit-meta" :icon="Edit" @click="openMetaEdit">{{ t('artifacts.detail.editMeta') }}</el-button>
         </div>
 
         <!-- wiki 运行态阅读器/图谱（63号批次2 + 66号 D03.1）：面板自加载
@@ -196,9 +196,9 @@
             <el-tag
               v-if="wikiUnits.failed > 0 || wikiUnits.total === 0"
               type="warning" size="small"
-            >检索异常</el-tag>
-            <el-tag v-else-if="wikiUnits.pending > 0" size="small">向量处理中</el-tag>
-            <el-tag v-else type="success" size="small">检索就绪</el-tag>
+            >{{ t('artifacts.detail.searchAbnormal') }}</el-tag>
+            <el-tag v-else-if="wikiUnits.pending > 0" size="small">{{ t('artifacts.detail.vectorProcessing') }}</el-tag>
+            <el-tag v-else type="success" size="small">{{ t('artifacts.detail.searchReady') }}</el-tag>
             <span class="artifact-detail__search-status-text">{{ wikiStatusText }}</span>
             <el-button
               v-if="canWrite && (wikiUnits.failed > 0 || wikiUnits.total === 0)"
@@ -206,7 +206,7 @@
               :loading="wikiRepairing"
               data-test="wiki-status-repair-btn"
               @click="repairProjection"
-            >修复投影</el-button>
+            >{{ t('artifacts.detail.repairProjection') }}</el-button>
           </div>
           <WikiReaderPanel
             :key="`runtime-${artifactId}-${artifact.current_revision}`"
@@ -222,10 +222,10 @@
               :editable="false"
               :show-sources="false"
               :index-offset="(rowsPage - 1) * rowsPageSize"
-              :footer-text="`${rowsTotal} 行 · ${runtimeColumns.length} 列 · 正式版只读`"
+              :footer-text="t('artifacts.detail.runtimeFooter', { rows: rowsTotal, cols: runtimeColumns.length })"
             >
               <template #empty>
-                <EmptyState text="暂无已发布数据（发布后在运行态可见）" />
+                <EmptyState :text="t('artifacts.detail.noRuntimeData')" />
               </template>
             </ArtifactTableView>
           </div>
@@ -245,7 +245,7 @@
 
       <!-- ── 成员：成员管理仅 owner（后端 ROLE_OWNER_ONLY）── -->
       <el-tab-pane name="members" lazy>
-        <template #label><el-icon class="artifact-detail__tab-icon"><User /></el-icon>成员</template>
+        <template #label><el-icon class="artifact-detail__tab-icon"><User /></el-icon>{{ t('artifacts.detail.tabMembers') }}</template>
         <ArtifactMembersPanel
           :artifact-id="artifactId"
           :can-manage="isOwner"
@@ -256,7 +256,7 @@
 
       <!-- ── 版本：revisions 列表 + 回滚（面板内）── -->
       <el-tab-pane name="versions" lazy>
-        <template #label><el-icon class="artifact-detail__tab-icon"><Timer /></el-icon>版本</template>
+        <template #label><el-icon class="artifact-detail__tab-icon"><Timer /></el-icon>{{ t('artifacts.detail.tabVersions') }}</template>
         <ArtifactVersionsPanel
           :key="artifactId"
           ref="versionsPanel"
@@ -271,36 +271,36 @@
     </el-tabs>
 
     <!-- 编辑元信息（PATCH：title/description/usage_note[/visibility owner] + 乐观锁） -->
-    <el-dialog v-model="metaVisible" title="编辑元信息" width="560px">
+    <el-dialog v-model="metaVisible" :title="t('artifacts.detail.editMeta')" width="560px">
       <el-form label-width="80px">
-        <el-form-item label="标题">
+        <el-form-item :label="t('artifacts.reader.title')">
           <el-input v-model="metaForm.title" maxlength="200" />
         </el-form-item>
-        <el-form-item label="描述">
+        <el-form-item :label="t('common.description')">
           <el-input v-model="metaForm.description" type="textarea" :rows="2" />
         </el-form-item>
-        <el-form-item label="使用说明">
+        <el-form-item :label="t('artifacts.publish.usageNote')">
           <el-input
             v-model="metaForm.usage_note"
             type="textarea"
             :rows="3"
-            placeholder="给 Agent 使用者的说明——发布前必填（usage_note 门禁）"
+            :placeholder="t('artifacts.detail.metaUsageNotePlaceholder')"
           />
         </el-form-item>
         <!-- 008：公开/私有是 owner 专属治理决策（后端 403 兜底，前端同时收敛入口） -->
-        <el-form-item v-if="isOwner" label="可见性">
+        <el-form-item v-if="isOwner" :label="t('artifacts.detail.visibility')">
           <el-radio-group v-model="metaForm.visibility" data-test="meta-visibility">
-            <el-radio value="private">私有（仅成员可见）</el-radio>
-            <el-radio value="public">公开（本域所有用户可读）</el-radio>
+            <el-radio value="private">{{ t('artifacts.detail.privateOption') }}</el-radio>
+            <el-radio value="public">{{ t('artifacts.detail.publicOption') }}</el-radio>
           </el-radio-group>
           <div class="artifact-detail__visibility-hint">
-            公开只放大「读」——编辑/发布/成员管理仍走成员角色；Agent 侧还需在 MCP 钥匙里显式开放。
+            {{ t('artifacts.detail.visibilityHint') }}
           </div>
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="metaVisible = false">取消</el-button>
-        <el-button type="primary" :loading="metaSaving" data-test="submit-meta" @click="saveMeta">保存</el-button>
+        <el-button @click="metaVisible = false">{{ t('common.cancel') }}</el-button>
+        <el-button type="primary" :loading="metaSaving" data-test="submit-meta" @click="saveMeta">{{ t('common.save') }}</el-button>
       </template>
     </el-dialog>
 
@@ -312,7 +312,7 @@
       :usage-note="artifact?.usage_note || ''"
       :draft-open="artifact?.draft_open"
       :current-revision="artifact?.current_revision ?? 0"
-      :unit-label="artifact?.kind === 'wiki' ? '页' : '行'"
+      :unit-label="artifact?.kind === 'wiki' ? t('artifacts.publish.unitPage') : t('artifacts.publish.unitRow')"
       :kind="artifact?.kind"
       @published="reloadAll"
       @changed="reload"
@@ -329,6 +329,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { useArtifactsApi } from '@/api/artifacts'
 import { useDocumentTitle } from '@/composables/useDocumentTitle'
 import { apiErrorDetail } from '@/api/proxyClient'
+import { t } from '@/locales/t'
 import EmptyState from '@/components/common/EmptyState.vue'
 import ArtifactImportWizard from '@/components/artifacts/ArtifactImportWizard.vue'
 import ArtifactUsagePanel from '@/components/artifacts/ArtifactUsagePanel.vue'
@@ -360,7 +361,7 @@ const artifact = ref<ArtifactDetail | null>(null)
 
 // 浏览器标签：制品标题跟随（加载前回落「知识制品」）——站名后缀取挂载时
 // document.title（brand 启动期已写入）；须在 artifact 声明后（immediate 求值）
-useDocumentTitle(() => artifact.value?.title || '知识制品')
+useDocumentTitle(() => artifact.value?.title || t('nav.artifacts'))
 const loading = ref(false)
 const loadError = ref('')
 const activeTab = ref<'design' | 'runtime' | 'members' | 'versions'>('design')
@@ -414,16 +415,17 @@ const wikiStatusPercent = computed(() => {
 const wikiStatusText = computed(() => {
   const u = wikiUnits.value
   if (u.total === 0) {
-    return '检索投影缺失（0 个切片）——发布后置投影未落地，可修复重建'
+    return t('artifacts.detail.projectionMissing')
   }
   if (u.failed > 0) {
-    return `切片向量 ${u.done}/${u.total}（${wikiStatusPercent.value}%），`
-      + `${u.failed} 个失败——向量检索可能不完整`
+    return t('artifacts.detail.vectorFailed', {
+      done: u.done, total: u.total, pct: wikiStatusPercent.value, failed: u.failed,
+    })
   }
   if (u.pending > 0) {
-    return `向量处理中 ${u.done}/${u.total}（${wikiStatusPercent.value}%）`
+    return t('artifacts.detail.vectorPending', { done: u.done, total: u.total, pct: wikiStatusPercent.value })
   }
-  return `检索就绪 ${u.done}/${u.total}（100%）`
+  return t('artifacts.detail.vectorReady', { done: u.done, total: u.total })
 })
 
 /** 状态条是增强信息：拉取失败静默隐藏（不扰运行态主内容）。 */
@@ -440,10 +442,10 @@ async function repairProjection(): Promise<void> {
   wikiRepairing.value = true
   try {
     const result = await api.reprojectWiki(props.artifactId)
-    ElMessage.success(result.reprojected ? '投影已重建，向量处理中' : '投影状态健康，无需修复')
+    ElMessage.success(result.reprojected ? t('artifacts.detail.repaired') : t('artifacts.detail.projectionHealthy'))
     await loadWikiStatus()
   } catch (error) {
-    ElMessage.error(`修复失败：${await apiErrorDetail(error)}`)
+    ElMessage.error(`${t('artifacts.detail.repairFailed')}：${await apiErrorDetail(error)}`)
   } finally {
     wikiRepairing.value = false
   }
@@ -467,23 +469,23 @@ const hasPendingChanges = computed(() =>
 const servingRevisionLabel = computed(() => {
   const a = artifact.value
   if (!a || a.current_revision === 0 || a.status === 'deprecated') return null
-  return `r${a.current_revision} 正在服务`
+  return t('artifacts.detail.serving', { rev: a.current_revision })
 })
 
 // ── L01 空制品引导（66号 §4）──────────────────────────────────────────
 
 /** 引导文案（Record 键钉死 ArtifactKind 全集——四形态路线下新增 kind 时
  *  TS 强制补齐文案，与列表 KIND_CREATE_HINTS 同风格）。 */
-const EMPTY_GUIDES: Record<ArtifactKind, { title: string; description: string }> = {
+const EMPTY_GUIDES = computed<Record<ArtifactKind, { title: string; description: string }>>(() => ({
   wiki: {
-    title: '空 Wiki——从知识库生成第一版内容',
-    description: '在下方「来源绑定」选择可访问的知识库目录并开始编译，生成页面后可人工修订，填写使用说明再发布。',
+    title: t('artifacts.detail.emptyWikiTitle'),
+    description: t('artifacts.detail.emptyWikiDesc'),
   },
   table: {
-    title: '空表格——上传 Excel 或编辑字段',
-    description: '在下方上传 Excel 走导入向导（列映射 → 预览确认 → 导入草稿），或先在「列定义」手工建列再录数据。',
+    title: t('artifacts.detail.emptyTableTitle'),
+    description: t('artifacts.detail.emptyTableDesc'),
   },
-}
+}))
 
 /** 空制品判定：从未发布（rev0）且无未发布改动（draft_open=false——导入/
  *  编译完成/建列/建页都会检出草稿，首次实质操作后引导自然消失）；表格
@@ -492,7 +494,7 @@ const emptyGuide = computed(() => {
   const a = artifact.value
   if (!a || !canWrite.value || a.current_revision > 0 || a.draft_open) return null
   if (a.kind !== 'wiki' && a.schema.length > 0) return null
-  return EMPTY_GUIDES[a.kind]
+  return EMPTY_GUIDES.value[a.kind]
 })
 
 async function reload() {
@@ -505,7 +507,7 @@ async function reload() {
     loadingFirstTabDone.value = true
   } catch (error) {
     artifact.value = null
-    loadError.value = `加载失败：${await apiErrorDetail(error)}`
+    loadError.value = `${t('common.loadFailed')}：${await apiErrorDetail(error)}`
   } finally {
     loading.value = false
   }
@@ -538,7 +540,7 @@ async function loadRuntimeSchema() {
       props.artifactId, { runtime: true })
   } catch (error) {
     runtimeColumns.value = []
-    ElMessage.error(`加载运行态列定义失败：${await apiErrorDetail(error)}`)
+    ElMessage.error(`${t('artifacts.detail.loadRuntimeColsFailed')}：${await apiErrorDetail(error)}`)
   }
 }
 
@@ -551,7 +553,7 @@ async function loadRuntimeRows() {
     runtimeRows.value = page.rows
     rowsTotal.value = page.total
   } catch (error) {
-    ElMessage.error(`加载运行态数据失败：${await apiErrorDetail(error)}`)
+    ElMessage.error(`${t('artifacts.detail.loadRuntimeRowsFailed')}：${await apiErrorDetail(error)}`)
   } finally {
     rowsLoading.value = false
   }
@@ -597,7 +599,7 @@ async function saveMeta() {
   if (!artifact.value) return
   const title = metaForm.value.title.trim()
   if (!title) {
-    ElMessage.warning('标题不能为空')
+    ElMessage.warning(t('artifacts.detail.titleRequired'))
     return
   }
   metaSaving.value = true
@@ -612,9 +614,9 @@ async function saveMeta() {
     })
     artifact.value = { ...artifact.value, ...updated }
     metaVisible.value = false
-    ElMessage.success('元信息已保存')
+    ElMessage.success(t('artifacts.detail.metaSaved'))
   } catch (error) {
-    ElMessage.error(`保存失败：${await apiErrorDetail(error)}`)
+    ElMessage.error(`${t('artifacts.detail.saveFailed')}：${await apiErrorDetail(error)}`)
   } finally {
     metaSaving.value = false
   }
@@ -627,29 +629,29 @@ async function deleteArtifact() {
   let typed: string
   try {
     const result = await ElMessageBox.prompt(
-      `此操作将**级联硬删**制品「${title}」的全部行数据、列定义、版本快照与成员，不可恢复。\n请输入制品标题确认：`,
-      '删除知识制品',
-      { type: 'warning', confirmButtonText: '永久删除', confirmButtonClass: 'el-button--danger' },
+      t('artifacts.detail.deletePrompt', { title }),
+      t('artifacts.detail.deleteTitle'),
+      { type: 'warning', confirmButtonText: t('common.deletePermanently'), confirmButtonClass: 'el-button--danger' },
     )
     typed = String(result.value ?? '').trim()
   } catch {
     return
   }
   if (typed !== title) {
-    ElMessage.warning('输入的标题不一致，已取消删除')
+    ElMessage.warning(t('artifacts.detail.deleteMismatch'))
     return
   }
   try {
     await api.remove(props.artifactId)
-    ElMessage.success('制品已删除')
+    ElMessage.success(t('artifacts.detail.deleted'))
     await router.push('/artifacts')
   } catch (error) {
     const resp = (error as { response?: { status?: number; data?: { detail?: { code?: string } } } })?.response
     if (resp?.status === 409 && resp.data?.detail?.code === 'artifact_not_deprecated') {
-      ElMessage.error('必须先停用制品才能删除——已为你刷新状态')
+      ElMessage.error(t('artifacts.detail.deleteNotDeprecated'))
       await reloadAll()
     } else {
-      ElMessage.error(`删除失败：${await apiErrorDetail(error)}`)
+      ElMessage.error(`${t('artifacts.detail.deleteFailed')}：${await apiErrorDetail(error)}`)
     }
   }
 }
@@ -663,7 +665,7 @@ async function lifecycleAction(fn: () => Promise<unknown>, confirmText: string) 
   }
   try {
     await fn()
-    ElMessage.success('操作成功')
+    ElMessage.success(t('artifacts.detail.actionSuccess'))
     await reloadAll()
   } catch (error) {
     ElMessage.error(await apiErrorDetail(error))
@@ -674,7 +676,7 @@ function deprecateArtifact() {
   if (!artifact.value) return
   void lifecycleAction(
     () => api.deprecate(props.artifactId, artifact.value?.updated_at),
-    '停用后 Agent 侧不可见（deprecated），可随时恢复。确认停用？',
+    t('artifacts.detail.deprecateConfirm'),
   )
 }
 
@@ -682,7 +684,7 @@ function republishArtifact() {
   if (!artifact.value) return
   void lifecycleAction(
     () => api.republish(props.artifactId, artifact.value?.updated_at),
-    '恢复发布后 Agent 侧重新可见。确认恢复？',
+    t('artifacts.detail.republishConfirm'),
   )
 }
 
@@ -690,7 +692,7 @@ function discardDraftAction() {
   if (!artifact.value) return
   void lifecycleAction(
     () => api.discardDraft(props.artifactId, artifact.value?.updated_at),
-    '丢弃 draft 将放弃所有未发布的修改（回到当前已发布版本）。确认丢弃？',
+    t('artifacts.detail.discardConfirm'),
   )
 }
 
@@ -701,9 +703,9 @@ function statusTagType(status: string): 'info' | 'success' | 'danger' {
 }
 
 function statusLabel(status: string): string {
-  if (status === 'published') return '已发布'
-  if (status === 'deprecated') return '已停用'
-  return '草稿'
+  if (status === 'published') return t('artifacts.detail.statusPublished')
+  if (status === 'deprecated') return t('artifacts.detail.statusDeprecated')
+  return t('artifacts.detail.statusDraft')
 }
 
 

@@ -15,8 +15,8 @@
       <div class="wiki-reader__shell" :class="{ 'is-two-col': !page }">
       <aside ref="directoryRail" class="wiki-reader__toc">
         <div class="wiki-reader__rail-head">
-          <span class="wiki-reader__rail-label">页面目录</span>
-          <span class="wiki-reader__rail-count">{{ sortedPages.length }} 页</span>
+          <span class="wiki-reader__rail-label">{{ t('artifacts.reader.pageToc') }}</span>
+          <span class="wiki-reader__rail-count">{{ t('artifacts.reader.pageCount', { n: sortedPages.length }) }}</span>
         </div>
 
         <!-- 检索区（批次4）：回车/图标触发，结果渲染在侧栏 -->
@@ -25,7 +25,7 @@
             v-model="searchQuery"
             size="small"
             clearable
-            placeholder="搜索 Wiki 内容"
+            :placeholder="t('artifacts.reader.searchPlaceholder')"
             data-test="wiki-reader-search-input"
             @keyup.enter="runSearch"
           >
@@ -34,7 +34,7 @@
                 type="button"
                 class="wiki-reader__search-go"
                 data-test="wiki-reader-search-btn"
-                aria-label="搜索"
+                :aria-label="t('artifacts.reader.search')"
                 :disabled="searchLoading"
                 @click="runSearch"
               >
@@ -64,14 +64,14 @@
             v-else-if="searchDone"
             class="wiki-reader__search-none"
             data-test="wiki-reader-search-none"
-          >无匹配结果</p>
+          >{{ t('artifacts.reader.noResults') }}</p>
         </div>
 
         <div class="wiki-reader__toc-body">
           <div v-if="editable && missingTocNodes.length" class="wiki-reader__toc-issues">
             <button v-for="leaf in missingTocNodes" :key="leaf.node_id" type="button"
               :data-missing-node="leaf.node_id" :disabled="tocSaving" @click="removeMissingNode(leaf.node_id)">
-              移除缺失页面「{{ leaf.page_key }}」
+              {{ t('artifacts.reader.removeMissing', { key: leaf.page_key }) }}
             </button>
           </div>
           <!-- @vue-generic {WikiTocLeaf} -->
@@ -84,10 +84,10 @@
                 <span class="wiki-reader__toc-title">{{ pageByKey.get(leaf.page_key)?.title }}</span>
                 <span class="wiki-reader__toc-sub">
                   {{ pageTypeMeta(pageByKey.get(leaf.page_key)!.page_type)?.label ?? pageByKey.get(leaf.page_key)!.page_type }}
-                  {{ pageByKey.get(leaf.page_key)?.origin === 'manual' ? ' · 人工修订' : '' }}
+                  {{ pageByKey.get(leaf.page_key)?.origin === 'manual' ? t('artifacts.reader.manualBadge') : '' }}
                 </span>
               </button>
-              <span v-else class="wiki-reader__toc-sub">已不存在 · {{ leaf.page_key }}</span>
+              <span v-else class="wiki-reader__toc-sub">{{ t('artifacts.reader.missingPage', { key: leaf.page_key }) }}</span>
             </template>
           </WikiDirectoryTree>
 
@@ -97,7 +97,7 @@
             class="wiki-reader__toc-add-section"
             data-test="wiki-toc-add-section"
             @click="addDirectoryGroup"
-          >＋ 新增分组</button>
+          >{{ t('artifacts.reader.addGroup') }}</button>
         </div>
 
         <div v-if="canWrite" class="wiki-reader__rail-foot">
@@ -106,7 +106,7 @@
             class="wiki-reader__rail-new"
             data-test="wiki-new-page"
             @click="startNewPage"
-          >＋ 新建页</button>
+          >{{ t('artifacts.reader.newPage') }}</button>
           <button
             v-if="tocDirty"
             type="button"
@@ -114,7 +114,7 @@
             data-test="wiki-toc-save"
             :disabled="tocSaving"
             @click="saveToc"
-          >保存目录</button>
+          >{{ t('artifacts.reader.saveToc') }}</button>
         </div>
       </aside>
 
@@ -124,46 +124,46 @@
                不再重复渲染大标题行）；写入口按钮化靠右 -->
           <div class="wiki-reader__page-meta">
             <span class="wiki-reader__chip" :class="page.origin === 'manual' ? 'is-manual' : 'is-machine'">
-              {{ page.origin === 'manual' ? '人工修订 · 受保护' : '编译生成' }}
+              {{ page.origin === 'manual' ? t('artifacts.reader.manualChip') : t('artifacts.reader.machineChip') }}
             </span>
             <span class="wiki-reader__chip" :class="`is-${page.page_type}`">
               {{ pageTypeMeta(page.page_type)?.label ?? page.page_type }}
             </span>
-            <span class="wiki-reader__page-time">更新于 {{ formatTime(page.updated_at) }}</span>
+            <span class="wiki-reader__page-time">{{ t('artifacts.reader.updatedAt', { time: formatTime(page.updated_at) }) }}</span>
             <el-button v-if="!editing" size="small" plain data-test="wiki-export-md"
-              @click="exportMarkdown">导出 Markdown</el-button>
+              @click="exportMarkdown">{{ t('artifacts.reader.exportMd') }}</el-button>
             <span v-if="canWrite && !editing" class="wiki-reader__page-actions">
               <el-button
                 size="small"
                 plain
                 data-test="wiki-edit-body"
                 @click="startEditBody"
-              >编辑正文</el-button>
+              >{{ t('artifacts.reader.editBody') }}</el-button>
               <el-button
                 size="small"
                 plain
                 data-test="wiki-page-props"
                 @click="openProps"
-              >页面属性</el-button>
+              >{{ t('artifacts.reader.pageProps') }}</el-button>
             </span>
           </div>
 
           <ul v-if="canWrite && page.diagnostics?.length" class="wiki-reader__diagnostics" data-test="wiki-page-diagnostics">
             <li v-for="(issue, index) in page.diagnostics" :key="index" :class="{ 'is-error': issue.severity === 'error' }">
-              {{ issue.severity === 'error' ? '待修复' : '提示' }} · {{ issue.line ? '第 ' + issue.line + ' 行 · ' : '' }}{{ issue.message }}
+              {{ issue.severity === 'error' ? t('artifacts.reader.diagError') : t('artifacts.reader.diagHint') }} · {{ issue.line ? t('artifacts.reader.linePrefix', { n: issue.line }) : '' }}{{ issue.message }}
             </li>
           </ul>
           <template v-if="editing">
             <div class="wiki-reader__edit-bar">
-              <span class="wiki-reader__edit-addr">page_key：{{ selectedKey }} · 保存后记录为人工修订页</span>
-              <el-button size="small" :disabled="saving" data-test="wiki-cancel-edit" @click="editing = false">取消</el-button>
+              <span class="wiki-reader__edit-addr">{{ t('artifacts.reader.editAddr', { key: selectedKey }) }}</span>
+              <el-button size="small" :disabled="saving" data-test="wiki-cancel-edit" @click="editing = false">{{ t('common.cancel') }}</el-button>
               <el-button
                 type="primary"
                 size="small"
                 :loading="saving"
                 data-test="wiki-save-body"
                 @click="saveBody"
-              >保存正文</el-button>
+              >{{ t('artifacts.reader.saveBody') }}</el-button>
             </div>
             <WikiBodyEditor ref="bodyEditor" v-model="editBody" :artifact-id="artifactId" :page-type="page.page_type"
               :defined="!!definitionFor(page.page_type)" :targets="sortedPages" :rows="16" class="wiki-reader__editor" />
@@ -177,7 +177,7 @@
             @click="onContentClick"
           />
         </template>
-        <EmptyState v-else :text="canWrite ? '在左侧目录选择页面，或新建一页' : '在左侧目录选择页面'" />
+        <EmptyState v-else :text="canWrite ? t('artifacts.reader.selectPageOrNew') : t('artifacts.reader.selectPage')" />
       </section>
 
       <aside v-if="page" class="wiki-reader__ctx">
@@ -185,8 +185,8 @@
              栏即画框（去内框），下缀一行读图说明压噪音。 -->
         <section class="wiki-reader__ctx-block">
           <div class="wiki-reader__ctx-head">
-            <span class="wiki-reader__ctx-label">近邻图谱</span>
-            <span class="wiki-reader__ctx-stat">一阶出入 {{ neighborhood.totals.input1 + neighborhood.totals.output1 }}</span>
+            <span class="wiki-reader__ctx-label">{{ t('artifacts.reader.graph') }}</span>
+            <span class="wiki-reader__ctx-stat">{{ t('artifacts.reader.firstOrder', { n: neighborhood.totals.input1 + neighborhood.totals.output1 }) }}</span>
           </div>
           <div class="wiki-reader__graph" data-test="wiki-reader-graph">
             <WikiGraphCanvas
@@ -194,15 +194,15 @@
               :option="graphOption"
               @node-click="key => goToKey(key)"
             />
-            <p v-else class="wiki-reader__none">本页暂无引用关联</p>
+            <p v-else class="wiki-reader__none">{{ t('artifacts.reader.noLinks') }}</p>
           </div>
-          <p class="wiki-reader__ctx-legend">点击节点跳转 · 虚线＝断链 · +N＝折叠的二阶关联</p>
+          <p class="wiki-reader__ctx-legend">{{ t('artifacts.reader.graphLegend') }}</p>
         </section>
 
         <section class="wiki-reader__ctx-block">
           <div class="wiki-reader__ctx-head">
-            <span class="wiki-reader__ctx-label">溯源</span>
-            <span class="wiki-reader__ctx-stat">{{ provenanceViews.length }} 组</span>
+            <span class="wiki-reader__ctx-label">{{ t('artifacts.reader.provenance') }}</span>
+            <span class="wiki-reader__ctx-stat">{{ t('artifacts.reader.groupCount', { n: provenanceViews.length }) }}</span>
           </div>
           <div
             v-for="(item, index) in provenanceViews"
@@ -212,68 +212,68 @@
           >
             <div class="wiki-reader__prov-main">
               <span class="wiki-reader__prov-kb" :title="item.kbId">{{ item.kbId }}</span>
-              <span class="wiki-reader__prov-count">{{ item.unitIds.length }} 切片</span>
+              <span class="wiki-reader__prov-count">{{ t('artifacts.reader.unitCount', { n: item.unitIds.length }) }}</span>
             </div>
-            <p class="wiki-reader__prov-snap" :title="item.snapshotId">快照 {{ shortId(item.snapshotId) }}</p>
+            <p class="wiki-reader__prov-snap" :title="item.snapshotId">{{ t('artifacts.reader.snapshot', { id: shortId(item.snapshotId) }) }}</p>
             <ul v-if="item.unitIds.length" class="wiki-reader__prov-units">
               <li v-for="unitId in item.unitIds" :key="unitId">
                 <button
                   type="button"
                   class="wiki-reader__prov-unit"
                   data-test="wiki-reader-prov-unit"
-                  :title="`查看切片 ${unitId} 原文`"
+                  :title="t('artifacts.reader.viewUnit', { id: unitId })"
                   @click="openUnitSource(unitId)"
                 >{{ shortId(unitId) }}</button>
               </li>
             </ul>
             <p v-for="extra in item.extra" :key="extra" class="wiki-reader__prov-extra">{{ extra }}</p>
           </div>
-          <p v-if="provenanceViews.length === 0" class="wiki-reader__none">无溯源记录</p>
+          <p v-if="provenanceViews.length === 0" class="wiki-reader__none">{{ t('artifacts.reader.noProvenance') }}</p>
         </section>
       </aside>
       </div>
     </template>
 
     <!-- 页面属性（结构化字段归口：标题/页型/序号/别名/标签/frontmatter JSON） -->
-    <el-dialog v-model="propsVisible" :title="propsIsNew ? '新建页面' : '页面属性'"
+    <el-dialog v-model="propsVisible" :title="propsIsNew ? t('artifacts.reader.newPageTitle') : t('artifacts.reader.pageProps')"
       :width="propsIsNew ? 'min(850px, 94vw)' : '620px'" @opened="focusPropertyIssue">
       <el-form ref="propertyFields" label-width="130px">
-        <el-form-item label="标题">
+        <el-form-item :label="t('artifacts.reader.title')">
           <el-input v-model="propsForm.title" data-test="wiki-title" />
         </el-form-item>
-        <el-form-item label="页面类型" data-wiki-field="page_type">
+        <el-form-item :label="t('artifacts.reader.pageType')" data-wiki-field="page_type">
           <el-select v-model="propsForm.pageType" data-test="wiki-page-type">
             <el-option v-for="t in pageTypeOptions" :key="t.value" :value="t.value" :label="t.label" />
           </el-select>
         </el-form-item>
-        <el-form-item v-if="propsIsNew" label="page_key（可选）">
-          <el-input v-model="propsForm.pageKey" placeholder="缺省取标题原文，后端归一定稿" data-test="wiki-page-key" />
+        <el-form-item v-if="propsIsNew" :label="t('artifacts.reader.pageKeyOptional')">
+          <el-input v-model="propsForm.pageKey" :placeholder="t('artifacts.reader.pageKeyPlaceholder')" data-test="wiki-page-key" />
         </el-form-item>
-        <el-form-item label="序号 ordinal">
+        <el-form-item :label="t('artifacts.reader.ordinal')">
           <el-input-number v-model="propsForm.ordinal" :min="0" data-test="wiki-ordinal" />
         </el-form-item>
-        <el-form-item label="别名（逗号分隔）" data-wiki-field="aliases">
+        <el-form-item :label="t('artifacts.reader.aliases')" data-wiki-field="aliases">
           <el-input v-model="propsForm.aliases" data-test="wiki-aliases" />
         </el-form-item>
-        <el-form-item label="标签（逗号分隔）" data-wiki-field="tags">
+        <el-form-item :label="t('artifacts.reader.tags')" data-wiki-field="tags">
           <el-input v-model="propsForm.tags" data-test="wiki-tags" />
         </el-form-item>
         <el-alert
           v-if="requiredKeys.length > 0"
           type="warning"
           :closable="false"
-          :title="`必填页面属性：${requiredKeys.join('、')}。可先存草稿，发布前补齐。`"
+          :title="t('artifacts.reader.requiredAlert', { keys: requiredKeys.join('、') })"
         />
         <el-form-item v-for="field in metadataFields" :key="field.key" :label="field.name" :required="field.required"
           :data-wiki-field="field.key">
           <div class="wiki-reader__metadata-control">
             <el-select v-if="field.type === 'boolean'" :model-value="booleanField(field.key)"
-              clearable placeholder="未填写" @update:model-value="(value: string) => setMetadata(field.key, value ? value === 'true' : undefined)">
-              <el-option label="是" value="true" />
-              <el-option label="否" value="false" />
+              clearable :placeholder="t('artifacts.reader.unfilled')" @update:model-value="(value: string) => setMetadata(field.key, value ? value === 'true' : undefined)">
+              <el-option :label="t('artifacts.reader.yes')" value="true" />
+              <el-option :label="t('artifacts.reader.no')" value="false" />
             </el-select>
             <el-select v-else-if="field.type === 'enum'" :model-value="textField(field.key)" clearable
-              placeholder="请选择" @update:model-value="(value: string) => setMetadata(field.key, value || undefined)">
+              :placeholder="t('artifacts.reader.select')" @update:model-value="(value: string) => setMetadata(field.key, value || undefined)">
               <el-option v-for="option in field.options" :key="option" :label="option" :value="option" />
             </el-select>
             <el-input-number v-else-if="field.type === 'number'" :model-value="numberField(field.key)"
@@ -284,7 +284,7 @@
             <small v-if="!propsIsNew && fieldIssue(field.key)" class="wiki-reader__json-error">{{ fieldIssue(field.key) }}</small>
           </div>
         </el-form-item>
-        <el-form-item label="高级属性 JSON" data-wiki-field="advanced">
+        <el-form-item :label="t('artifacts.reader.advancedJson')" data-wiki-field="advanced">
           <el-input
             v-model="frontmatterJson"
             type="textarea"
@@ -293,7 +293,7 @@
             data-test="wiki-frontmatter-json"
           />
           <p v-if="!frontmatterValid" class="wiki-reader__json-error" data-test="wiki-json-error">
-            frontmatter JSON 解析失败——修正后才能保存
+            {{ t('artifacts.reader.jsonInvalid') }}
           </p>
         </el-form-item>
       </el-form>
@@ -302,49 +302,48 @@
         :targets="sortedPages" :can-propose-type="!!schemaView?.editable" @propose-type="defineTypeFromOutline" />
       <template #footer>
         <el-button v-if="editable && !propsIsNew && page" type="danger" text :disabled="saving"
-          data-test="wiki-page-delete" @click="removePage(page)">删除页面</el-button>
-        <el-button @click="propsVisible = false">取消</el-button>
+          data-test="wiki-page-delete" @click="removePage(page)">{{ t('artifacts.reader.deletePage') }}</el-button>
+        <el-button @click="propsVisible = false">{{ t('common.cancel') }}</el-button>
         <el-button
           type="primary"
           :loading="saving"
           :disabled="!frontmatterValid"
           data-test="wiki-props-save"
           @click="saveProps"
-        >{{ propsIsNew ? '创建页面' : '保存属性' }}</el-button>
+        >{{ propsIsNew ? t('artifacts.reader.createPage') : t('artifacts.reader.saveProps') }}</el-button>
       </template>
     </el-dialog>
 
     <!-- Q01 溯源回原文弹层：unit-source 原文截读（≤500 字） -->
     <el-dialog
       v-model="unitSourceVisible"
-      title="来源切片原文"
+      :title="t('artifacts.reader.unitSourceTitle')"
       width="540px"
       data-test="wiki-unit-source-dialog"
     >
       <div v-loading="unitSourceLoading" class="wiki-reader__src-body">
         <template v-if="unitSource">
           <p class="wiki-reader__src-meta">
-            切片 {{ unitSource.unit_id }} · 知识库 {{ unitSource.kb_id }} · 快照
-            {{ unitSource.snapshot_id }}<template v-if="unitSource.section_ref">
-              · 定位 {{ unitSource.section_ref }}</template>
+            {{ t('artifacts.reader.unitSourceMeta', { unit: unitSource.unit_id, kb: unitSource.kb_id, snapshot: unitSource.snapshot_id }) }}<template v-if="unitSource.section_ref">
+              {{ t('artifacts.reader.sectionRef', { ref: unitSource.section_ref }) }}</template>
           </p>
           <p class="wiki-reader__src-text">{{ unitSource.content_text }}</p>
-          <p class="wiki-reader__src-hint">原文截读（前 500 字），完整内容请进入来源知识库查看。</p>
+          <p class="wiki-reader__src-hint">{{ t('artifacts.reader.srcHint') }}</p>
         </template>
         <p
           v-else-if="unitSourceError"
           class="wiki-reader__src-error"
           data-test="wiki-unit-source-error"
         >{{ unitSourceError }}</p>
-        <p v-else class="wiki-reader__src-hint">加载中…</p>
+        <p v-else class="wiki-reader__src-hint">{{ t('common.loading') }}</p>
       </div>
       <template #footer>
         <el-button
           v-if="unitSource?.kb_id"
           data-test="wiki-unit-source-kb-link"
           @click="goKb"
-        >在知识库中查看</el-button>
-        <el-button @click="unitSourceVisible = false">关闭</el-button>
+        >{{ t('artifacts.reader.viewInKb') }}</el-button>
+        <el-button @click="unitSourceVisible = false">{{ t('artifacts.reader.close') }}</el-button>
       </template>
     </el-dialog>
   </div>
@@ -360,6 +359,7 @@ import type { EChartsOption } from 'echarts'
 
 import { useArtifactsApi } from '@/api/artifacts'
 import { apiErrorDetail } from '@/api/proxyClient'
+import { t } from '@/locales/t'
 import EmptyState from '@/components/common/EmptyState.vue'
 import WikiGraphCanvas from './WikiGraphCanvas.vue'
 import WikiBodyEditor from './WikiBodyEditor.vue'
@@ -383,19 +383,19 @@ import type {
 } from '@/types/artifacts'
 
 /** Built-in labels for a reader connected to a server without the schema endpoint. */
-const BUILTIN_PAGE_TYPES = [
-  { value: 'topic', label: '主题', tag: 'primary' },
-  { value: 'glossary', label: '术语', tag: 'success' },
-  { value: 'contradiction', label: '矛盾', tag: 'danger' },
-  { value: 'open_question', label: '开放问题', tag: 'warning' },
-] as const
+const BUILTIN_PAGE_TYPES = computed(() => [
+  { value: 'topic', label: t('artifacts.reader.typeTopic'), tag: 'primary' },
+  { value: 'glossary', label: t('artifacts.reader.typeGlossary'), tag: 'success' },
+  { value: 'contradiction', label: t('artifacts.reader.typeContradiction'), tag: 'danger' },
+  { value: 'open_question', label: t('artifacts.reader.typeOpenQuestion'), tag: 'warning' },
+])
 
 const pageTypeDefinitions = ref<WikiPageTypeDefinition[] | null>(null)
 const schemaView = ref<WikiSchemaEnvelope | null>(null)
 const pageTypeOptions = computed(() => pageTypeDefinitions.value?.map(definition => ({
   value: definition.key,
   label: definition.name,
-})) ?? BUILTIN_PAGE_TYPES)
+})) ?? BUILTIN_PAGE_TYPES.value)
 
 /** 专页必填 frontmatter 键（63号 §4.3，与后端 _validate_frontmatter 同表）。 */
 const REQUIRED_FM: Partial<Record<WikiPageType, string[]>> = {
@@ -483,10 +483,10 @@ const neighborhood = computed(() =>
   buildWikiNeighborhood(pages.value, allLinks.value, selectedKey.value || undefined))
 
 const emptyText = computed(() => {
-  if (loading.value) return 'Wiki 页面加载中…'
-  if (loadFailedText.value) return `页面清单加载失败：${loadFailedText.value}`
-  if (editable.value) return '暂无页面——点左上「新建页」手工创建，或从上方编译生成'
-  return '尚未发布版本——在设计态编辑并发布后，这里会显示 Wiki 页面'
+  if (loading.value) return t('artifacts.reader.loadingPages')
+  if (loadFailedText.value) return t('artifacts.reader.pagesLoadFailed', { text: loadFailedText.value })
+  if (editable.value) return t('artifacts.reader.emptyEditable')
+  return t('artifacts.reader.emptyRuntime')
 })
 
 /** JSON 区解析：空串视为 {}；非对象/数组/解析失败 → null（禁保存）。 */
@@ -557,8 +557,8 @@ const graphOption = computed<EChartsOption>(() => ({
       const p = params as { dataType?: string; data?: { pageTitle?: string; typeLabel?: string; outCount?: number; inCount?: number; isBroken?: boolean } }
       if (p.dataType !== 'node' || !p.data?.pageTitle) return ''
       return p.data.isBroken
-        ? `${p.data.pageTitle}<br/>断链目标`
-        : `<b>${p.data.pageTitle}</b><br/>${p.data.typeLabel} · 出链 ${p.data.outCount} · 被引用 ${p.data.inCount}`
+        ? `${p.data.pageTitle}<br/>${t('artifacts.reader.brokenTarget')}`
+        : `<b>${p.data.pageTitle}</b><br/>${t('artifacts.reader.nodeStats', { type: p.data.typeLabel ?? '', out: p.data.outCount ?? 0, in: p.data.inCount ?? 0 })}`
     },
   },
   series: [{
@@ -695,7 +695,7 @@ function visibleToc(nodes: WikiTreeNode<WikiTocLeaf>[]): WikiTreeNode<WikiTocLea
   if (rest.length === 0) return tree
   if (tree.length === 0) return rest
   return [...tree, { type: 'group', node_id: 'unplaced-group-' + rest[0].node_id,
-    title: editable.value ? '待归类' : '其他', children: rest }]
+    title: editable.value ? t('artifacts.reader.unplacedEditable') : t('artifacts.reader.unplacedRuntime'), children: rest }]
 }
 
 async function loadToc(): Promise<void> {
@@ -724,7 +724,7 @@ function markTocDirty(): void {
 }
 
 function addDirectoryGroup(): void {
-  tocNodes.value.push(newTocGroup<WikiTocLeaf>('新分组'))
+  tocNodes.value.push(newTocGroup<WikiTocLeaf>(t('artifacts.reader.newGroup')))
   markTocDirty()
 }
 
@@ -747,13 +747,13 @@ async function saveToc(): Promise<void> {
     })
     tocUpdatedAt = resp.updated_at
     resetTocBaseline()
-    ElMessage.success('目录已保存（发布后生效于运行态）')
+    ElMessage.success(t('artifacts.reader.tocSaved'))
   } catch (error) {
     if (isStale(error)) {
-      ElMessage.error('目录已被他人修改——请放弃本次调整并重试')
+      ElMessage.error(t('artifacts.reader.tocStale'))
       await loadToc()
     } else {
-      ElMessage.error(`保存目录失败：${await apiErrorDetail(error)}`)
+      ElMessage.error(`${t('artifacts.reader.saveTocFailed')}：${await apiErrorDetail(error)}`)
     }
   } finally {
     tocSaving.value = false
@@ -773,7 +773,7 @@ async function selectPage(pageKey: string): Promise<void> {
     page.value = loaded
   } catch (error) {
     if (selectedKey.value === pageKey) {
-      ElMessage.error(`加载页面失败：${await apiErrorDetail(error)}`)
+      ElMessage.error(`${t('artifacts.reader.loadPageFailed')}：${await apiErrorDetail(error)}`)
     }
   } finally {
     pageLoading.value = false
@@ -849,13 +849,13 @@ async function saveBody(): Promise<void> {
       expected_updated_at: props.expectedUpdatedAt,
     })
     saved.diagnostics?.some(issue => issue.severity === 'error')
-      ? ElMessage.warning('正文已暂存。请修复校验问题后再发布。')
-      : ElMessage.success('正文已保存（人工修订页）')
+      ? ElMessage.warning(t('artifacts.reader.bodyDraftWarn'))
+      : ElMessage.success(t('artifacts.reader.bodySaved'))
     editing.value = false
     emit('changed')
     await loadPages()
   } catch (error) {
-    staleOrError(error, '保存正文失败')
+    staleOrError(error, t('artifacts.reader.saveBodyFailed'))
   } finally {
     saving.value = false
   }
@@ -905,8 +905,8 @@ async function defineTypeFromOutline(blocks: WikiBlockDefinition[]) {
   if (!current?.editable || !current.updated_at || saving.value) return
   let name: string
   try {
-    const answer = await ElMessageBox.prompt('以 Markdown 标题生成初始正文块。保存后可在「定义页型」中继续编辑。', '新建页型', {
-      inputValidator: value => !!value?.trim() && value.trim().length <= 120 || '请输入 1–120 个字符的页型名称',
+    const answer = await ElMessageBox.prompt(t('artifacts.reader.defineTypePrompt'), t('artifacts.reader.defineTypeTitle'), {
+      inputValidator: value => !!value?.trim() && value.trim().length <= 120 || t('artifacts.reader.typeNameValidator'),
     })
     name = answer.value.trim()
   } catch {
@@ -927,7 +927,7 @@ async function defineTypeFromOutline(blocks: WikiBlockDefinition[]) {
     schemaView.value = saved
     pageTypeDefinitions.value = saved.schema.page_types
     propsForm.value.pageType = key
-    ElMessage.success('页型已保存，可用新页型重新匹配正文块。')
+    ElMessage.success(t('artifacts.reader.typeSaved'))
   } catch (error) {
     ElMessage.error(await apiErrorDetail(error))
   } finally {
@@ -945,8 +945,8 @@ watch(propsVisible, visible => {
 async function removePage(meta: WikiPageMeta): Promise<void> {
   try {
     await ElMessageBox.confirm(
-      `确定删除页面「${meta.title}」？（草稿态删除，发布前可丢弃草稿找回）`,
-      '删除页面', { type: 'warning' })
+      t('artifacts.reader.deleteConfirm', { title: meta.title }),
+      t('artifacts.reader.deletePage'), { type: 'warning' })
   } catch {
     return
   }
@@ -954,12 +954,12 @@ async function removePage(meta: WikiPageMeta): Promise<void> {
   try {
     await api.deleteWikiPage(props.artifactId, meta.page_key, props.expectedUpdatedAt)
     propsVisible.value = false
-    ElMessage.success('已删除')
+    ElMessage.success(t('artifacts.reader.deleted'))
     if (selectedKey.value === meta.page_key) selectedKey.value = ''
     emit('changed')
     await loadPages()
   } catch (error) {
-    await staleOrError(error, '删除失败')
+    await staleOrError(error, t('artifacts.reader.deleteFailed'))
   } finally {
     saving.value = false
   }
@@ -982,17 +982,17 @@ function retitleBody(bodyMd: string, oldTitle: string, newTitle: string): string
 async function saveProps(): Promise<void> {
   const title = propsForm.value.title.trim()
   if (!title) {
-    ElMessage.warning('标题必填')
+    ElMessage.warning(t('artifacts.reader.titleRequired'))
     return
   }
   const frontmatter = buildFrontmatter()
   if (frontmatter === null) {
-    ElMessage.warning('frontmatter JSON 解析失败，请修正后再保存')
+    ElMessage.warning(t('artifacts.reader.frontmatterInvalid'))
     return
   }
   const prev = propsIsNew.value ? null : page.value
   const bodyMd = !prev
-    ? (newBody.value || `# ${title}\n\n请填写知识正文。`)
+    ? (newBody.value || `# ${title}\n\n${t('artifacts.reader.defaultBody')}`)
     : title === prev.title
       ? (prev.body_md ?? '')
       : retitleBody(prev.body_md ?? '', prev.title, title)
@@ -1010,15 +1010,15 @@ async function saveProps(): Promise<void> {
       expected_updated_at: schemaWriteToken ?? props.expectedUpdatedAt,
     })
     saved.diagnostics?.some(issue => issue.severity === 'error')
-      ? ElMessage.warning('页面已暂存。请修复校验问题后再发布。')
-      : ElMessage.success(`已保存「${saved.title}」`)
+      ? ElMessage.warning(t('artifacts.reader.pageDraftWarn'))
+      : ElMessage.success(t('artifacts.reader.saved', { title: saved.title }))
     schemaWriteToken = undefined
     propsVisible.value = false
     emit('changed')
     await loadPages()
     await selectPage(saved.page_key)
   } catch (error) {
-    staleOrError(error, '保存失败', true)
+    staleOrError(error, t('artifacts.reader.saveFailed'), true)
   } finally {
     saving.value = false
   }
@@ -1027,14 +1027,16 @@ async function saveProps(): Promise<void> {
 /** 409 stale → 提示刷新（emit changed 推进乐观锁）；frontmatter 422 转人读。 */
 async function staleOrError(error: unknown, where: string, frontmatterAware = false): Promise<void> {
   if (isStale(error)) {
-    ElMessage.error('页面已被他人修改，已刷新最新状态')
+    ElMessage.error(t('artifacts.reader.staleRefreshed'))
     emit('changed')
     await loadPages()
     return
   }
   let message = await apiErrorDetail(error)
   if (frontmatterAware && message.startsWith('invalid_frontmatter:')) {
-    message = `frontmatter 校验失败：${message.slice('invalid_frontmatter:'.length) || '结构非法'}`
+    message = t('artifacts.reader.frontmatterCheckFailed', {
+      detail: message.slice('invalid_frontmatter:'.length) || t('artifacts.reader.invalidStructure'),
+    })
   }
   ElMessage.error(`${where}：${message}`)
 }
@@ -1061,13 +1063,13 @@ async function runSearch(): Promise<void> {
     searchResults.value = res.results ?? []
     searchDone.value = true
     if (res.degraded_dense) {
-      ElMessage.warning('向量检索暂不可用，结果基于关键词匹配')
+      ElMessage.warning(t('artifacts.reader.denseDegraded'))
     }
   } catch (error) {
     if (epoch !== searchEpoch) return
     searchResults.value = []
     searchDone.value = false
-    ElMessage.error(`检索失败：${await apiErrorDetail(error)}`)
+    ElMessage.error(`${t('artifacts.reader.searchFailed')}：${await apiErrorDetail(error)}`)
   } finally {
     if (epoch === searchEpoch) searchLoading.value = false
   }
@@ -1117,9 +1119,9 @@ function goToKey(key: string): void {
     ?? pages.value.find(p => p.aliases.includes(key))
   if (!target) {
     if (neighborhood.value.nodes.some(n => n.id === key && n.isBroken)) {
-      ElMessage.warning('该引用目标不存在（断链）——请在设计态检查修正')
+      ElMessage.warning(t('artifacts.reader.brokenLink'))
     } else {
-      ElMessage.warning('目标页面不存在')
+      ElMessage.warning(t('artifacts.reader.targetMissing'))
     }
     return
   }
@@ -1132,14 +1134,14 @@ async function copyUnitId(unitId: string): Promise<void> {
     clipboard?: { writeText(text: string): Promise<void> }
   }).clipboard
   if (!clipboard?.writeText) {
-    ElMessage.info(`切片 ID：${unitId}`)
+    ElMessage.info(t('artifacts.reader.unitId', { id: unitId }))
     return
   }
   try {
     await clipboard.writeText(unitId)
-    ElMessage.success('已复制切片 ID')
+    ElMessage.success(t('artifacts.reader.unitIdCopied'))
   } catch {
-    ElMessage.info(`切片 ID：${unitId}`)
+    ElMessage.info(t('artifacts.reader.unitId', { id: unitId }))
   }
 }
 

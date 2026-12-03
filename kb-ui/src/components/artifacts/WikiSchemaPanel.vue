@@ -1,14 +1,14 @@
 <template>
   <section class="wiki-schema" data-test="wiki-schema-panel" v-loading="loading">
     <div class="wiki-schema__header">
-      <h2>{{ revision === undefined ? '定义页型' : `r${revision} 页型定义` }}</h2>
+      <h2>{{ revision === undefined ? t('artifacts.wiki.schema.title') : t('artifacts.wiki.schema.revisionTitle', { r: revision }) }}</h2>
       <div class="wiki-schema__actions">
         <el-tag v-if="revision === undefined && view && !view.editable" type="warning" effect="plain" size="small">
-          本轮页型定义已锁定
+          {{ t('artifacts.wiki.schema.locked') }}
         </el-tag>
-        <el-button v-if="error" size="small" @click="load">刷新</el-button>
+        <el-button v-if="error" size="small" @click="load">{{ t('artifacts.wiki.schema.refresh') }}</el-button>
         <el-button v-if="revision === undefined" type="primary" size="small" :disabled="!view?.editable || busy" data-test="wiki-type-add" @click="edit()">
-          新增页型
+          {{ t('artifacts.wiki.schema.add') }}
         </el-button>
       </div>
     </div>
@@ -16,44 +16,44 @@
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <el-alert v-if="impact" :title="impact" type="warning" show-icon @close="impact = ''" />
     <el-table v-if="view" :data="view.schema.page_types" size="small" row-key="key">
-      <el-table-column label="页型" min-width="190">
+      <el-table-column :label="t('artifacts.wiki.pageType')" min-width="190">
         <template #default="{ row }">
           <strong>{{ row.name }}</strong>
-          <el-tag v-if="BUILTIN.has(row.key)" size="small" effect="plain" class="wiki-schema__tag">系统内置</el-tag>
+          <el-tag v-if="BUILTIN.has(row.key)" size="small" effect="plain" class="wiki-schema__tag">{{ t('artifacts.wiki.schema.builtin') }}</el-tag>
         </template>
       </el-table-column>
-      <el-table-column prop="key" label="标识" min-width="100" />
-      <el-table-column prop="description" label="用途" min-width="150" show-overflow-tooltip />
-      <el-table-column label="操作" width="145">
+      <el-table-column prop="key" :label="t('artifacts.wiki.keyLabel')" min-width="100" />
+      <el-table-column prop="description" :label="t('artifacts.wiki.schema.purpose')" min-width="150" show-overflow-tooltip />
+      <el-table-column :label="t('common.actions')" width="145">
         <template #default="{ row }">
           <el-button link type="primary" :disabled="busy" @click="edit(row)">
-            {{ !view.editable ? '查看' : '编辑' }}
+            {{ !view.editable ? t('common.view') : t('artifacts.wiki.schema.edit') }}
           </el-button>
           <el-button v-if="revision === undefined && !BUILTIN.has(row.key)" link type="danger" :disabled="!view.editable || busy" @click="remove(row)">
-            删除
+            {{ t('common.delete') }}
           </el-button>
         </template>
       </el-table-column>
     </el-table>
 
     <el-dialog v-model="dialog" class="wiki-schema__type-dialog" top="6vh" width="min(900px, 94vw)"
-      :title="readOnly ? '查看页型' : editingKey ? '编辑页型' : '新增页型'" append-to-body>
+      :title="readOnly ? t('artifacts.wiki.schema.viewTitle') : editingKey ? t('artifacts.wiki.schema.editTitle') : t('artifacts.wiki.schema.add')" append-to-body>
       <el-form class="wiki-schema__type-form" label-position="top" size="small" @submit.prevent="saveType">
-        <el-form-item label="页型名称" required>
-          <el-input v-model="form.name" placeholder="例如，常见问题" maxlength="120"
+        <el-form-item :label="t('artifacts.wiki.schema.nameLabel')" required>
+          <el-input v-model="form.name" :placeholder="t('artifacts.wiki.schema.namePlaceholder')" maxlength="120"
             :disabled="readOnly || busy || BUILTIN.has(editingKey)" data-test="wiki-type-name" />
         </el-form-item>
-        <el-form-item label="页型标识" required>
-          <el-input v-model="form.key" placeholder="例如 faq，使用小写英文字母、数字、下划线或连字符" maxlength="64"
+        <el-form-item :label="t('artifacts.wiki.schema.keyFormLabel')" required>
+          <el-input v-model="form.key" :placeholder="t('artifacts.wiki.schema.keyPlaceholder')" maxlength="64"
             :disabled="readOnly || !!editingKey || busy" data-test="wiki-type-key" />
         </el-form-item>
-        <el-form-item label="用途">
-          <el-input v-model="form.description" type="textarea" placeholder="例如，回答设备使用中的常见问题"
+        <el-form-item :label="t('artifacts.wiki.schema.purpose')">
+          <el-input v-model="form.description" type="textarea" :placeholder="t('artifacts.wiki.schema.purposePlaceholder')"
             :autosize="{ minRows: 1, maxRows: 4 }"
             maxlength="4000" :disabled="readOnly || busy" />
         </el-form-item>
-        <el-form-item label="整页写作说明">
-          <el-input v-model="structure.generation_instruction" type="textarea" placeholder="例如，根据给定材料回答问题，语言简洁，分步骤说明"
+        <el-form-item :label="t('artifacts.wiki.schema.pageInstruction')">
+          <el-input v-model="structure.generation_instruction" type="textarea" :placeholder="t('artifacts.wiki.schema.pageInstructionPlaceholder')"
             :autosize="{ minRows: 1, maxRows: 4 }"
             maxlength="4000" :disabled="readOnly || busy || !view?.editable" />
         </el-form-item>
@@ -62,8 +62,8 @@
       <WikiSchemaStructureEditor v-if="dialog" v-model="structure" :disabled="readOnly || busy || !view?.editable"
         :locks="baseline?.system_locks?.[editingKey]" />
       <template #footer>
-        <el-button :disabled="busy" @click="dialog = false">{{ readOnly ? '关闭' : '取消' }}</el-button>
-        <el-button v-if="!readOnly" type="primary" :loading="busy" data-test="wiki-type-save" @click="saveType">保存页型</el-button>
+        <el-button :disabled="busy" @click="dialog = false">{{ readOnly ? t('artifacts.wiki.close') : t('common.cancel') }}</el-button>
+        <el-button v-if="!readOnly" type="primary" :loading="busy" data-test="wiki-type-save" @click="saveType">{{ t('artifacts.wiki.schema.save') }}</el-button>
       </template>
     </el-dialog>
   </section>
@@ -72,6 +72,7 @@
 <script setup lang="ts">
 import { ref, shallowRef, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
+import { t } from '@/locales/t'
 import { useArtifactsApi } from '@/api/artifacts'
 import { apiErrorDetail } from '@/api/proxyClient'
 import WikiSchemaStructureEditor from './WikiSchemaStructureEditor.vue'
@@ -144,8 +145,8 @@ async function replace(definitions: WikiPageTypeDefinition[], source: WikiSchema
     const affected = response.affected_pages ?? []
     const missing = affected.filter(page => page.missing_page_type)
     impact.value = missing.length
-      ? `以下草稿页面需要重新选择页型：${missing.map(page => page.title).join('、')}`
-      : affected.length ? `${affected.length} 篇草稿页面使用了本次修改的定义。` : ''
+      ? t('artifacts.wiki.schema.impactMissing', { titles: missing.map(page => page.title).join('、') })
+      : affected.length ? t('artifacts.wiki.schema.impactAffected', { n: affected.length }) : ''
     emit('changed')
     return true
   } catch (cause) {
@@ -165,12 +166,12 @@ async function saveType() {
   if (!source || readOnly.value || busy.value) return
   const name = form.value.name.trim(), key = form.value.key.trim()
   if (!name || !/^[a-z][a-z0-9_-]{0,63}$/.test(key)) {
-    formError.value = '请填写名称和合法标识。标识须以小写字母开头。'
+    formError.value = t('artifacts.wiki.schema.errorNameKey')
     return
   }
   const previous = source.schema.page_types.find(definition => definition.key === key)
   if (previous && !editingKey.value) {
-    formError.value = '该页型标识已存在。'
+    formError.value = t('artifacts.wiki.schema.errorKeyExists')
     return
   }
   const definition = { ...structure.value, key, name, description: form.value.description.trim() }
@@ -185,7 +186,7 @@ async function remove(row: WikiPageTypeDefinition) {
   const artifactId = props.artifactId
   if (!source?.editable || BUILTIN.has(row.key)) return
   try {
-    await ElMessageBox.confirm(`删除「${row.name}」后，使用它的草稿页面需要重新选择页型。`, '删除页型', { type: 'warning' })
+    await ElMessageBox.confirm(t('artifacts.wiki.schema.confirmDelete', { name: row.name }), t('artifacts.wiki.schema.confirmDeleteTitle'), { type: 'warning' })
   } catch {
     return
   }

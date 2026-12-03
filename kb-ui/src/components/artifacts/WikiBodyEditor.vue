@@ -1,40 +1,40 @@
 <template>
   <div ref="editorRoot" class="wiki-body-editor">
     <div class="wiki-body-editor__bar">
-      <el-button size="small" :type="mode === 'source' ? 'primary' : 'default'" @click="mode = 'source'">Markdown 源码</el-button>
+      <el-button size="small" :type="mode === 'source' ? 'primary' : 'default'" @click="mode = 'source'">{{ t('artifacts.wiki.body.sourceMode') }}</el-button>
       <el-button size="small" :type="mode === 'blocks' ? 'primary' : 'default'" :disabled="!defined || loading"
-        data-test="wiki-body-block-mode" @click="open('blocks')">按块填写</el-button>
+        data-test="wiki-body-block-mode" @click="open('blocks')">{{ t('artifacts.wiki.body.blockMode') }}</el-button>
       <el-button size="small" :type="mode === 'match' ? 'primary' : 'default'" :disabled="!defined || loading"
-        data-test="wiki-body-match" @click="open('match')">匹配正文块</el-button>
+        data-test="wiki-body-match" @click="open('match')">{{ t('artifacts.wiki.body.matchMode') }}</el-button>
     </div>
 
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <template v-if="mode === 'source' || mode === 'match'">
       <div class="wiki-body-editor__bar">
-        <el-button size="small" @click="showLink('source')">链接到 Wiki 页面</el-button>
-        <span v-if="mode === 'match'" class="wiki-body-editor__note">选中一段完整的 Markdown，也可以手动指定归属。</span>
+        <el-button size="small" @click="showLink('source')">{{ t('artifacts.wiki.body.linkToWiki') }}</el-button>
+        <span v-if="mode === 'match'" class="wiki-body-editor__note">{{ t('artifacts.wiki.body.matchNote') }}</span>
       </div>
       <textarea ref="sourceInput" class="wiki-body-editor__text" :rows="rows" :value="modelValue"
-        aria-label="Markdown 正文" data-test="wiki-body-editor"
+        :aria-label="t('artifacts.wiki.body.ariaBody')" data-test="wiki-body-editor"
         @input="inputSource" @select="remember($event, 'source')" />
     </template>
 
     <template v-if="mode === 'blocks' && layout">
-      <p v-if="!layout.valid_structure" class="wiki-body-editor__note">请先在源码中修复已有标记，再按块填写。</p>
-      <p v-else-if="!layout.blocks.length" class="wiki-body-editor__note">当前页型可以直接使用 Markdown 正文。</p>
+      <p v-if="!layout.valid_structure" class="wiki-body-editor__note">{{ t('artifacts.wiki.body.fixMarkersFirst') }}</p>
+      <p v-else-if="!layout.blocks.length" class="wiki-body-editor__note">{{ t('artifacts.wiki.body.noBlocks') }}</p>
       <section v-for="block in layout.valid_structure ? layout.blocks : []" :key="block.key"
         class="wiki-body-editor__block" :data-wiki-block="block.key">
         <div class="wiki-body-editor__bar">
           <strong>{{ block.path.join(' / ') }}</strong>
-          <el-tag size="small" effect="plain">{{ block.required ? '必填' : '可选' }}</el-tag>
-          <el-button v-if="!block.present" size="small" :disabled="loading" @click="readLayout({ append_block: block.key })">添加正文块</el-button>
+          <el-tag size="small" effect="plain">{{ block.required ? t('artifacts.wiki.required') : t('artifacts.wiki.body.optional') }}</el-tag>
+          <el-button v-if="!block.present" size="small" :disabled="loading" @click="readLayout({ append_block: block.key })">{{ t('artifacts.wiki.body.addBlock') }}</el-button>
         </div>
         <template v-for="(range, index) in block.ranges" :key="range[0] + ':' + range[1]">
           <textarea class="wiki-body-editor__text" rows="4" :value="rangeText(block, index)"
-            :aria-label="block.path.join(' / ') + ' Markdown'"
+            :aria-label="t('artifacts.wiki.body.ariaBlockMarkdown', { path: block.path.join(' / ') })"
             @input="inputRange(block, index, $event)"
             @select="remember($event, rangeKey(block, index))" />
-          <el-button size="small" @click="showLink(rangeKey(block, index))">链接到 Wiki 页面</el-button>
+          <el-button size="small" @click="showLink(rangeKey(block, index))">{{ t('artifacts.wiki.body.linkToWiki') }}</el-button>
         </template>
       </section>
     </template>
@@ -44,53 +44,53 @@
         <div v-for="(segment, index) in layout.segments" :key="index" class="wiki-body-editor__match">
           <div>
             <strong>{{ segment.label }}</strong>
-            <span class="wiki-body-editor__note">第 {{ segment.start_line + 1 }}–{{ segment.end_line }} 行</span>
+            <span class="wiki-body-editor__note">{{ t('artifacts.wiki.body.linesRange', { start: segment.start_line + 1, end: segment.end_line }) }}</span>
             <pre>{{ lines(layout.body_md).slice(segment.start_line, segment.end_line).join('').slice(0, 240).trim() }}</pre>
           </div>
           <div>
-            <el-select v-model="choices[index]" clearable placeholder="暂未归属" :aria-label="'归属 ' + segment.label">
+            <el-select v-model="choices[index]" clearable :placeholder="t('artifacts.wiki.body.unassigned')" :aria-label="t('artifacts.wiki.body.ariaAssignTo', { label: segment.label })">
               <el-option v-for="block in missingBlocks" :key="block.key" :label="block.path.join(' / ')" :value="block.key" />
             </el-select>
           </div>
         </div>
         <div class="wiki-body-editor__bar">
-          <el-select v-model="manualKey" clearable placeholder="选区归属" aria-label="选区归属">
+          <el-select v-model="manualKey" clearable :placeholder="t('artifacts.wiki.body.selectionOwner')" :aria-label="t('artifacts.wiki.body.selectionOwner')">
             <el-option v-for="block in missingBlocks" :key="block.key" :label="block.path.join(' / ')" :value="block.key" />
           </el-select>
           <el-button size="small" :disabled="!manualKey || !ranges.source || loading || !matchingSource"
-            @click="assignSelection">为选区指定块</el-button>
+            @click="assignSelection">{{ t('artifacts.wiki.body.assignToSelection') }}</el-button>
           <el-button type="primary" size="small" :disabled="!choices.some(Boolean) || loading || !matchingSource"
-            data-test="wiki-body-confirm-match" @click="confirmMatches">确认正文块归属</el-button>
+            data-test="wiki-body-confirm-match" @click="confirmMatches">{{ t('artifacts.wiki.body.confirmMatch') }}</el-button>
         </div>
-        <p v-if="!matchingSource" class="wiki-body-editor__note">正文已变更，请重新匹配后确认归属。</p>
+        <p v-if="!matchingSource" class="wiki-body-editor__note">{{ t('artifacts.wiki.body.bodyChanged') }}</p>
         <el-button v-if="canProposeType && matchingSource && layout.segments.some(item => item.kind === 'section')"
-          size="small" :disabled="loading" @click="proposeType">从 Markdown 标题新建页型</el-button>
+          size="small" :disabled="loading" @click="proposeType">{{ t('artifacts.wiki.body.proposeType') }}</el-button>
       </template>
-      <p v-else class="wiki-body-editor__note">请先修复已有正文块标记，再匹配。</p>
+      <p v-else class="wiki-body-editor__note">{{ t('artifacts.wiki.body.fixBeforeMatch') }}</p>
     </section>
 
     <ul v-if="mode !== 'source' && layout?.issues.length" class="wiki-body-editor__issues">
       <li v-for="(issue, index) in layout.issues" :key="index">
-        {{ issue.severity === 'warning' ? '提示' : '待修复' }} · {{ issue.message }}
+        {{ issue.severity === 'warning' ? t('artifacts.wiki.severityTip') : t('artifacts.wiki.severityFix') }} · {{ issue.message }}
       </li>
     </ul>
 
-    <el-dialog v-model="linkVisible" title="链接到 Wiki 页面" width="440px" append-to-body>
+    <el-dialog v-model="linkVisible" :title="t('artifacts.wiki.body.linkToWiki')" width="440px" append-to-body>
       <el-form label-position="top">
-        <el-form-item label="目标页面">
+        <el-form-item :label="t('artifacts.wiki.body.targetPage')">
           <el-select v-model="linkTarget" filterable :filter-method="(query: string) => linkQuery = query"
-            placeholder="按标题或别名搜索">
+            :placeholder="t('artifacts.wiki.body.searchByTitle')">
             <el-option v-for="page in linkOptions" :key="page.page_key" :label="page.title" :value="page.page_key" />
           </el-select>
         </el-form-item>
-        <el-form-item label="显示文字">
-          <el-input v-model="linkLabel" placeholder="留空时使用目标页面标题" />
+        <el-form-item :label="t('artifacts.wiki.body.displayText')">
+          <el-input v-model="linkLabel" :placeholder="t('artifacts.wiki.body.displayTextPlaceholder')" />
         </el-form-item>
         <el-alert v-if="linkError" :title="linkError" type="error" :closable="false" />
       </el-form>
       <template #footer>
-        <el-button @click="linkVisible = false">取消</el-button>
-        <el-button type="primary" :disabled="!linkTarget" @click="insertLink">插入链接</el-button>
+        <el-button @click="linkVisible = false">{{ t('common.cancel') }}</el-button>
+        <el-button type="primary" :disabled="!linkTarget" @click="insertLink">{{ t('artifacts.wiki.body.insertLink') }}</el-button>
       </template>
     </el-dialog>
   </div>
@@ -98,6 +98,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
+import { t } from '@/locales/t'
 import { useArtifactsApi } from '@/api/artifacts'
 import { apiErrorDetail } from '@/api/proxyClient'
 import type { WikiBlockAssignment, WikiBlockDefinition, WikiBodyLayout, WikiDiagnostic, WikiPageMeta } from '@/types/artifacts'
@@ -260,7 +261,7 @@ function confirmMatches() {
 function assignSelection() {
   const selected = ranges.value.source
   if (!matchingSource.value || !manualKey.value || !selected || selected.start >= selected.end) {
-    error.value = '请先选中正文中的一个完整段落。'
+    error.value = t('artifacts.wiki.body.errorSelectParagraph')
     return
   }
   const preceding = selected.original.slice(0, selected.start)
@@ -270,7 +271,7 @@ function assignSelection() {
   const originalLines = lines(selected.original)
   if (start >= end || originalLines.slice(0, start).join('').length !== selected.start
     || (through.length !== selected.original.length && !through.endsWith('\n') && selected.original[selected.end] !== '\n')) {
-    error.value = '请按整行选择正文，选区须覆盖一个完整 Markdown 段落。'
+    error.value = t('artifacts.wiki.body.errorWholeLines')
     return
   }
   void readLayout({ assignments: [{ start_line: start, end_line: end, block_key: manualKey.value }] })
@@ -316,7 +317,7 @@ function insertLink() {
   if (!target) return
   const label = linkLabel.value.trim() || target.title
   if (/[\[\]|\r\n]/.test(target.page_key) || /[\[\]\r\n]/.test(label)) {
-    linkError.value = '请选择可链接的页面，并填写不含方括号的单行显示文字。'
+    linkError.value = t('artifacts.wiki.body.errorLinkFormat')
     return
   }
   const { original, start, end } = linkSelection

@@ -8,6 +8,7 @@
 import { Marked, marked } from 'marked'
 import type { Token, Tokens } from 'marked'
 import DOMPurify from 'dompurify'
+import { t } from '@/locales/t'
 
 export function renderMarkdown(md: string): string {
   const raw = marked.parse(md, { async: false })
@@ -68,7 +69,7 @@ wikiMarkdown.use({
         const unit = escapeHtml(id)
         if (token.standalone) {
           const label = escapeHtml(id.length > 16 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id)
-          return `<button type="button" class="wiki-src wiki-src-entry" data-unit-id="${unit}" title="${unit}">查看来源切片 · ${label}</button>`
+          return `<button type="button" class="wiki-src wiki-src-entry" data-unit-id="${unit}" title="${unit}">${t('artifacts.utils.viewSourceSlice')} · ${label}</button>`
         }
         return '<sup class="wiki-src" data-unit-id="' + unit + '" title="' + unit + '">¶</sup>'
       }

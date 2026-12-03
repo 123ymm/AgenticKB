@@ -16,7 +16,7 @@ const ALLOWED_NON_KEYS = new Set<string>([
 ])
 
 // 全部字典 part 的 key 前缀（新增 part 时同步）
-const KEY_PREFIX = /^(common|nav|title|header|pwd|login|release|sidebar|dashboard|kbView|kbSearch|kbManage|kbStruct|records|mcp)\./
+const KEY_PREFIX = /^(common|nav|title|header|pwd|login|release|sidebar|dashboard|kbView|kbSearch|kbManage|kbStruct|records|mcp|artifacts)\./
 
 describe('dictionary key usage', () => {
   const corpus = Object.values(sources).join('\n')

@@ -1,105 +1,105 @@
 <template>
   <el-tabs v-model="tab" class="wiki-shape__tabs">
-    <el-tab-pane label="正文块" name="blocks">
+    <el-tab-pane :label="t('artifacts.wiki.structure.blocksTab')" name="blocks">
       <div class="wiki-shape__body">
         <div>
           <div class="wiki-shape__actions">
-            <el-button size="small" :disabled="disabled" data-test="wiki-add-root-block" @click="addBlock()">新增顶层块</el-button>
+            <el-button size="small" :disabled="disabled" data-test="wiki-add-root-block" @click="addBlock()">{{ t('artifacts.wiki.structure.addRootBlock') }}</el-button>
           </div>
           <div class="wiki-shape__tree">
             <button v-for="node in nodes" :key="node.block.key" type="button" :aria-pressed="node.block === selection"
               :style="{ paddingLeft: (8 + Math.min(node.depth, 9) * 14) + 'px' }" @click="selection = node.block">
               {{ node.block.name }}
-              <small>{{ blockLocked(node.block) ? '内置' : node.block.required ? '必填' : '' }}</small>
+              <small>{{ blockLocked(node.block) ? t('artifacts.wiki.structure.builtin') : node.block.required ? t('artifacts.wiki.required') : '' }}</small>
             </button>
-            <p v-if="!nodes.length">暂无正文块</p>
+            <p v-if="!nodes.length">{{ t('artifacts.wiki.structure.noBlocks') }}</p>
           </div>
         </div>
         <div v-if="selected" class="wiki-shape__fields">
           <label class="wiki-shape__field">
-            <span>块名称</span>
-            <el-input v-model="selected.block.name" placeholder="例如，处理步骤" :disabled="blockLocked(selected.block)" maxlength="120" />
+            <span>{{ t('artifacts.wiki.structure.blockName') }}</span>
+            <el-input v-model="selected.block.name" :placeholder="t('artifacts.wiki.structure.blockNamePlaceholder')" :disabled="blockLocked(selected.block)" maxlength="120" />
           </label>
           <div class="wiki-shape__actions">
             <code>{{ selected.block.key }}</code>
-            <el-tag v-if="selected.block.kind === 'blockquote'" size="small" effect="plain">引用格式</el-tag>
-            <el-checkbox v-model="selected.block.required" :disabled="blockLocked(selected.block) || !!locks">必填</el-checkbox>
+            <el-tag v-if="selected.block.kind === 'blockquote'" size="small" effect="plain">{{ t('artifacts.wiki.structure.blockquoteTag') }}</el-tag>
+            <el-checkbox v-model="selected.block.required" :disabled="blockLocked(selected.block) || !!locks">{{ t('artifacts.wiki.required') }}</el-checkbox>
           </div>
           <label class="wiki-shape__field">
-            <span>本块写作说明</span>
-            <el-input v-model="selected.block.instruction" type="textarea" placeholder="例如，按照操作顺序列出处理步骤"
+            <span>{{ t('artifacts.wiki.structure.blockInstruction') }}</span>
+            <el-input v-model="selected.block.instruction" type="textarea" :placeholder="t('artifacts.wiki.structure.blockInstructionPlaceholder')"
               maxlength="4000" :disabled="blockLocked(selected.block)" />
           </label>
           <label class="wiki-shape__field">
-            <span>格式示例</span>
-            <el-input v-model="selected.block.example" type="textarea" placeholder="例如，1. 检查电源状态&#10;2. 确认告警信息"
+            <span>{{ t('artifacts.wiki.structure.example') }}</span>
+            <el-input v-model="selected.block.example" type="textarea" :placeholder="t('artifacts.wiki.structure.examplePlaceholder')"
               maxlength="4000" :disabled="blockLocked(selected.block)" />
           </label>
           <el-checkbox :model-value="selected.block.rules?.citation_policy === 'per_item'"
             :disabled="blockLocked(selected.block)" @change="(value: boolean) => changeRule({ citation_policy: value ? 'per_item' : null })">
-            提示每个条目附来源引用
+            {{ t('artifacts.wiki.structure.citePerItem') }}
           </el-checkbox>
           <el-checkbox :model-value="!!selected.block.rules?.wiki_links" :disabled="blockLocked(selected.block)"
             @change="(value: boolean) => changeRule({ wiki_links: value ? 'inline' : null })">
-            生成时加入站内链接
+            {{ t('artifacts.wiki.structure.wikiLinks') }}
           </el-checkbox>
           <template v-if="selected.block.rules?.wiki_links">
             <label class="wiki-shape__field">
-              <span>链接样式</span>
+              <span>{{ t('artifacts.wiki.structure.linkStyle') }}</span>
               <el-select :model-value="selected.block.rules.wiki_links" :disabled="blockLocked(selected.block)"
                 @update:model-value="(value: 'inline' | 'list' | 'explained') => changeRule({ wiki_links: value })">
-                <el-option label="正文中的关键词" value="inline" />
-                <el-option label="页面列表" value="list" />
-                <el-option label="页面列表加关系说明" value="explained" />
+                <el-option :label="t('artifacts.wiki.structure.linkInline')" value="inline" />
+                <el-option :label="t('artifacts.wiki.structure.linkList')" value="list" />
+                <el-option :label="t('artifacts.wiki.structure.linkExplained')" value="explained" />
               </el-select>
             </label>
             <label class="wiki-shape__field">
-              <span>链接要求</span>
+              <span>{{ t('artifacts.wiki.structure.linkRequirement') }}</span>
               <el-input :model-value="selected.block.rules.link_instruction" :disabled="blockLocked(selected.block)" maxlength="4000"
-                placeholder="例如，优先链接到相关操作指南" @update:model-value="(value: string) => changeRule({ link_instruction: value })" />
+                :placeholder="t('artifacts.wiki.structure.linkRequirementPlaceholder')" @update:model-value="(value: string) => changeRule({ link_instruction: value })" />
             </label>
           </template>
           <div class="wiki-shape__actions">
-            <el-button size="small" :disabled="disabled || selected.block.kind === 'blockquote'" @click="addBlock(selected.block)">新增子块</el-button>
-            <el-button size="small" :disabled="blockLocked(selected.block) || selected.index === 0" @click="move(-1)">上移</el-button>
-            <el-button size="small" :disabled="blockLocked(selected.block) || selected.index === selected.siblings.length - 1" @click="move(1)">下移</el-button>
-            <el-button size="small" type="danger" plain :disabled="blockLocked(selected.block)" @click="removeBlock">删除块</el-button>
+            <el-button size="small" :disabled="disabled || selected.block.kind === 'blockquote'" @click="addBlock(selected.block)">{{ t('artifacts.wiki.structure.addChildBlock') }}</el-button>
+            <el-button size="small" :disabled="blockLocked(selected.block) || selected.index === 0" @click="move(-1)">{{ t('artifacts.wiki.moveUp') }}</el-button>
+            <el-button size="small" :disabled="blockLocked(selected.block) || selected.index === selected.siblings.length - 1" @click="move(1)">{{ t('artifacts.wiki.moveDown') }}</el-button>
+            <el-button size="small" type="danger" plain :disabled="blockLocked(selected.block)" @click="removeBlock">{{ t('artifacts.wiki.structure.deleteBlock') }}</el-button>
           </div>
         </div>
       </div>
     </el-tab-pane>
-    <el-tab-pane label="页面属性" name="metadata">
-      <el-button size="small" :disabled="disabled" data-test="wiki-add-meta-field" @click="addField">新增属性</el-button>
+    <el-tab-pane :label="t('artifacts.wiki.structure.metadataTab')" name="metadata">
+      <el-button size="small" :disabled="disabled" data-test="wiki-add-meta-field" @click="addField">{{ t('artifacts.wiki.structure.addField') }}</el-button>
       <section v-for="(item, index) in model.metadata_fields" :key="index" class="wiki-shape__attribute">
         <div class="wiki-shape__attribute-row">
-          <label class="wiki-shape__field"><span>名称</span>
-            <el-input v-model="item.name" placeholder="例如，优先级" maxlength="120" :disabled="fieldLocked(item)" />
+          <label class="wiki-shape__field"><span>{{ t('common.name') }}</span>
+            <el-input v-model="item.name" :placeholder="t('artifacts.wiki.structure.fieldNamePlaceholder')" maxlength="120" :disabled="fieldLocked(item)" />
           </label>
-          <label class="wiki-shape__field"><span>标识</span>
-            <el-input v-model="item.key" placeholder="例如，priority" maxlength="64" :disabled="fieldLocked(item) || !newFields.has(item)" />
+          <label class="wiki-shape__field"><span>{{ t('artifacts.wiki.keyLabel') }}</span>
+            <el-input v-model="item.key" :placeholder="t('artifacts.wiki.structure.fieldKeyPlaceholder')" maxlength="64" :disabled="fieldLocked(item) || !newFields.has(item)" />
           </label>
-          <label class="wiki-shape__field"><span>类型</span>
+          <label class="wiki-shape__field"><span>{{ t('common.type') }}</span>
             <el-select v-model="item.type" :disabled="fieldLocked(item)" @change="resetOptions(item)">
-              <el-option label="文本" value="text" />
-              <el-option label="数字" value="number" />
-              <el-option label="布尔" value="boolean" />
-              <el-option label="枚举" value="enum" />
+              <el-option :label="t('artifacts.wiki.structure.typeText')" value="text" />
+              <el-option :label="t('artifacts.wiki.structure.typeNumber')" value="number" />
+              <el-option :label="t('artifacts.wiki.structure.typeBoolean')" value="boolean" />
+              <el-option :label="t('artifacts.wiki.structure.typeEnum')" value="enum" />
             </el-select>
           </label>
-          <el-checkbox v-model="item.required" :disabled="fieldLocked(item)">必填</el-checkbox>
-          <el-button size="small" plain type="danger" :disabled="fieldLocked(item)" @click="model.metadata_fields?.splice(index, 1)">删除字段</el-button>
+          <el-checkbox v-model="item.required" :disabled="fieldLocked(item)">{{ t('artifacts.wiki.required') }}</el-checkbox>
+          <el-button size="small" plain type="danger" :disabled="fieldLocked(item)" @click="model.metadata_fields?.splice(index, 1)">{{ t('artifacts.wiki.structure.deleteField') }}</el-button>
         </div>
-        <label v-if="item.type === 'enum'" class="wiki-shape__field"><span>枚举选项，每行一项</span>
-          <el-input type="textarea" placeholder="例如：&#10;高&#10;中&#10;低"
+        <label v-if="item.type === 'enum'" class="wiki-shape__field"><span>{{ t('artifacts.wiki.structure.enumOptions') }}</span>
+          <el-input type="textarea" :placeholder="t('artifacts.wiki.structure.enumPlaceholder')"
             :model-value="enumInput.get(item) ?? item.options?.join('\n')" :disabled="fieldLocked(item)"
             @update:model-value="(value: string) => changeOptions(item, value)" />
         </label>
         <div class="wiki-shape__attribute-row">
-          <label class="wiki-shape__field"><span>字段说明</span>
-            <el-input v-model="item.description" placeholder="例如，标识问题的处理优先级" maxlength="4000" :disabled="fieldLocked(item)" />
+          <label class="wiki-shape__field"><span>{{ t('artifacts.wiki.structure.fieldDescription') }}</span>
+            <el-input v-model="item.description" :placeholder="t('artifacts.wiki.structure.fieldDescriptionPlaceholder')" maxlength="4000" :disabled="fieldLocked(item)" />
           </label>
-          <label class="wiki-shape__field"><span>自动填写说明</span>
-            <el-input v-model="item.instruction" placeholder="例如，根据问题影响程度填写高、中或低" maxlength="4000" :disabled="fieldLocked(item)" />
+          <label class="wiki-shape__field"><span>{{ t('artifacts.wiki.structure.fieldInstruction') }}</span>
+            <el-input v-model="item.instruction" :placeholder="t('artifacts.wiki.structure.fieldInstructionPlaceholder')" maxlength="4000" :disabled="fieldLocked(item)" />
           </label>
         </div>
       </section>
@@ -110,6 +110,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
+import { t } from '@/locales/t'
 import type { WikiBlockDefinition, WikiMetadataFieldDefinition, WikiPageTypeDefinition } from '@/types/artifacts'
 
 const model = defineModel<WikiPageTypeDefinition>({ required: true })
@@ -148,7 +149,7 @@ function newKey(prefix: string, occupied: string[]) {
 function addBlock(parent?: WikiBlockDefinition) {
   const siblings = parent ? (parent.children ??= []) : (model.value.blocks ??= [])
   const key = newKey('block-', nodes.value.map(node => node.block.key))
-  siblings.push({ key, name: '新正文块', kind: 'section', required: false, children: [] })
+  siblings.push({ key, name: t('artifacts.wiki.structure.newBlock'), kind: 'section', required: false, children: [] })
   selection.value = siblings[siblings.length - 1]
 }
 
@@ -166,7 +167,7 @@ async function removeBlock() {
   const item = selected.value
   if (!item || blockLocked(item.block)) return
   try {
-    await ElMessageBox.confirm('保存后，已使用该块的页面会保留原文并提示检查正文。', '删除正文块', { type: 'warning' })
+    await ElMessageBox.confirm(t('artifacts.wiki.structure.confirmDeleteBlock'), t('artifacts.wiki.structure.confirmDeleteBlockTitle'), { type: 'warning' })
   } catch {
     return
   }

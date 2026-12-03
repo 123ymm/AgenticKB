@@ -1,62 +1,62 @@
 <template>
-  <el-dialog :model-value="true" title="审阅页面更新" width="min(1060px, 96vw)"
+  <el-dialog :model-value="true" :title="t('artifacts.wiki.review.title')" width="min(1060px, 96vw)"
     :close-on-click-modal="false" :close-on-press-escape="!saving" :show-close="!saving" @close="emit('close')">
     <div class="review" v-loading="loading">
       <label v-if="batches.length > 1" class="review__batch">
-        <span>编译批次</span>
+        <span>{{ t('artifacts.wiki.review.batch') }}</span>
         <el-select v-model="batchId" :disabled="saving">
           <el-option v-for="batch in batches" :key="batch.batch_id" :value="batch.batch_id"
-            :label="`${formatDate(batch.created_at)} · ${batch.candidate_count} 页`" />
+            :label="t('artifacts.wiki.review.batchOption', { date: formatDate(batch.created_at), n: batch.candidate_count })" />
         </el-select>
       </label>
       <el-alert v-if="error" :title="error" type="error" :closable="false" />
       <div v-if="candidates.length" class="review__layout">
-        <nav class="review__pages" aria-label="页面更新建议">
+        <nav class="review__pages" :aria-label="t('artifacts.wiki.review.pagesAria')">
           <button v-for="item in candidates" :key="item.candidate_id" type="button" :disabled="saving"
             :aria-pressed="selectedId === item.candidate_id" @click="select(item.candidate_id)">
-            <span>{{ item.title }}</span><small>{{ labels[item.status] }}</small>
+            <span>{{ item.title }}</span><small>{{ t(labels[item.status]) }}</small>
           </button>
         </nav>
         <section v-if="detail" class="review__detail" data-test="wiki-page-candidate-detail">
           <header>
             <strong>{{ detail.title }}</strong>
-            <el-tag size="small" effect="plain">{{ labels[detail.status] }}</el-tag>
+            <el-tag size="small" effect="plain">{{ t(labels[detail.status]) }}</el-tag>
           </header>
-          <p v-if="detail.status === 'stale'">原草稿或页型定义已变化，请重新生成后再审阅。</p>
-          <p v-if="detail.status === 'unavailable'">批次处于失败或取消状态，建议仅供查看。</p>
+          <p v-if="detail.status === 'stale'">{{ t('artifacts.wiki.review.staleNote') }}</p>
+          <p v-if="detail.status === 'unavailable'">{{ t('artifacts.wiki.review.unavailableNote') }}</p>
           <div class="review__comparison">
             <section v-for="{ side, heading } in sides" :key="side">
-              <h3>{{ heading }}</h3>
+              <h3>{{ t(heading) }}</h3>
               <dl v-if="changedTitle || changedType">
-                <template v-if="changedTitle"><dt>标题</dt><dd>{{ detail[side].title }}</dd></template>
-                <template v-if="changedType"><dt>页型</dt><dd>{{ detail[side].page_type }}</dd></template>
+                <template v-if="changedTitle"><dt>{{ t('artifacts.wiki.review.titleLabel') }}</dt><dd>{{ detail[side].title }}</dd></template>
+                <template v-if="changedType"><dt>{{ t('artifacts.wiki.pageType') }}</dt><dd>{{ detail[side].page_type }}</dd></template>
               </dl>
               <pre>{{ detail[side].body_md }}</pre>
-              <details v-if="changedMetadata"><summary>页面属性</summary><pre>{{ pretty(detail[side].frontmatter) }}</pre></details>
-              <details v-if="changedProvenance"><summary>来源</summary><pre>{{ pretty(detail[side].provenance) }}</pre></details>
+              <details v-if="changedMetadata"><summary>{{ t('artifacts.wiki.review.metadata') }}</summary><pre>{{ pretty(detail[side].frontmatter) }}</pre></details>
+              <details v-if="changedProvenance"><summary>{{ t('artifacts.wiki.review.provenance') }}</summary><pre>{{ pretty(detail[side].provenance) }}</pre></details>
             </section>
           </div>
           <details v-if="detail.diff_hunks?.length" class="review__diff">
-            <summary>正文逐行差异</summary>
+            <summary>{{ t('artifacts.wiki.review.diff') }}</summary>
             <pre><span v-for="(line, i) in detail.diff_hunks" :key="i"
               :class="{ added: line.startsWith('+'), removed: line.startsWith('-') }">{{ line || ' ' }}</span></pre>
-            <p v-if="detail.diff_truncated">查看上方正文以阅读完整内容。</p>
+            <p v-if="detail.diff_truncated">{{ t('artifacts.wiki.review.diffTruncated') }}</p>
           </details>
           <ul v-if="detail.diagnostics.length" class="review__issues">
             <li v-for="(issue, index) in detail.diagnostics" :key="index" :class="{ 'is-error': issue.severity === 'error' }">
-              {{ issue.severity === 'error' ? '待修复' : '提示' }} · {{ issue.message }}
+              {{ issue.severity === 'error' ? t('artifacts.wiki.severityFix') : t('artifacts.wiki.severityTip') }} · {{ issue.message }}
             </li>
           </ul>
         </section>
       </div>
-      <p v-else-if="!loading && !error">该批次没有页面更新建议。</p>
+      <p v-else-if="!loading && !error">{{ t('artifacts.wiki.review.empty') }}</p>
     </div>
     <template #footer>
-      <el-button :disabled="saving" @click="emit('close')">关闭</el-button>
+      <el-button :disabled="saving" @click="emit('close')">{{ t('artifacts.wiki.close') }}</el-button>
       <el-button v-if="detail?.status === 'pending' || detail?.status === 'stale'" :disabled="saving || loading"
-        data-test="wiki-page-candidate-keep" @click="decide('keep')">保留原页</el-button>
+        data-test="wiki-page-candidate-keep" @click="decide('keep')">{{ t('artifacts.wiki.review.keep') }}</el-button>
       <el-button v-if="detail?.status === 'pending'" type="primary" :loading="saving" :disabled="loading"
-        data-test="wiki-page-candidate-apply" @click="decide('apply')">应用更新</el-button>
+        data-test="wiki-page-candidate-apply" @click="decide('apply')">{{ t('artifacts.wiki.review.apply') }}</el-button>
     </template>
   </el-dialog>
 </template>
@@ -64,6 +64,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
+import { t } from '@/locales/t'
 import { useArtifactsApi } from '@/api/artifacts'
 import { apiErrorDetail } from '@/api/proxyClient'
 import type { WikiPageCandidateBatch, WikiPageCandidateDetail, WikiPageCandidateSummary } from '@/types/artifacts'
@@ -72,9 +73,11 @@ const props = defineProps<{ artifactId: string; batches: WikiPageCandidateBatch[
 const emit = defineEmits<{ close: []; applied: [] }>()
 const api = useArtifactsApi()
 const labels: Record<WikiPageCandidateSummary['status'], string> = {
-  pending: '待确认', applied: '已应用', kept: '已保留原页', stale: '已过期', unavailable: '仅查看',
+  pending: 'artifacts.wiki.review.statusPending', applied: 'artifacts.wiki.review.statusApplied',
+  kept: 'artifacts.wiki.review.statusKept', stale: 'artifacts.wiki.review.statusStale',
+  unavailable: 'artifacts.wiki.review.statusUnavailable',
 }
-const sides = [{ side: 'before', heading: '原正文' }, { side: 'after', heading: '建议正文' }] as const
+const sides = [{ side: 'before', heading: 'artifacts.wiki.review.beforeBody' }, { side: 'after', heading: 'artifacts.wiki.review.afterBody' }] as const
 const batchId = ref(props.batches[0]?.batch_id ?? '')
 const candidates = ref<WikiPageCandidateSummary[]>([])
 const selectedId = ref('')
@@ -91,7 +94,7 @@ const changedMetadata = computed(() => pretty(detail.value?.before.frontmatter) 
 const changedProvenance = computed(() => pretty(detail.value?.before.provenance) !== pretty(detail.value?.after.provenance))
 
 function formatDate(value: string): string {
-  return value ? new Date(value).toLocaleString() : '本轮编译'
+  return value ? new Date(value).toLocaleString() : t('artifacts.wiki.review.currentBatch')
 }
 
 async function load(preferred?: string): Promise<void> {
@@ -141,7 +144,7 @@ async function decide(action: 'apply' | 'keep'): Promise<void> {
     await api.decideWikiPageCandidate(props.artifactId, batchId.value, candidate.candidate_id,
       action, candidate.expected_updated_at)
     if (action === 'apply') emit('applied')
-    ElMessage.success(action === 'apply' ? '已应用到草稿' : '已保留原页')
+    ElMessage.success(action === 'apply' ? t('artifacts.wiki.review.appliedMessage') : t('artifacts.wiki.review.statusKept'))
     await load(candidate.candidate_id)
   } catch (cause) {
     const message = await apiErrorDetail(cause)

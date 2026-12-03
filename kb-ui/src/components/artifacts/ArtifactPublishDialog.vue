@@ -1,23 +1,23 @@
 <template>
   <el-dialog
     :model-value="modelValue"
-    title="发布制品"
+    :title="t('artifacts.publish.title')"
     width="680px"
     @update:model-value="$emit('update:modelValue', $event)"
     @closed="navigateToDiagnostic"
   >
     <div v-loading="diffLoading" class="publish-diff">
-      <p class="publish-diff__title">本次发布将产生的变化（draft vs 当前已发布版）：</p>
-      <p v-if="checkingWiki" class="publish-diff__none">正在校验 Wiki 草稿…</p>
+      <p class="publish-diff__title">{{ t('artifacts.publish.diffTitle') }}</p>
+      <p v-if="checkingWiki" class="publish-diff__none">{{ t('artifacts.publish.checking') }}</p>
       <el-alert v-if="wikiCheckError" :title="wikiCheckError" type="warning" :closable="false" />
       <ul v-if="wikiIssues.length" class="publish-diff__issues" data-test="wiki-publish-diagnostics">
         <li v-for="(issue, index) in wikiIssues" :key="index" :class="{ 'is-error': issue.severity === 'error' }">
-          {{ issue.severity === 'error' ? '待修复' : '提示' }} ·
+          {{ issue.severity === 'error' ? t('artifacts.reader.diagError') : t('artifacts.reader.diagHint') }} ·
           <el-button v-if="issue.page_key || issue.code === 'toc_invalid_shape'" type="primary" link
             data-test="wiki-locate-diagnostic" @click="locateWikiIssue(issue)">
-            {{ issue.node_id || issue.code === 'toc_invalid_shape' ? '定位目录' : issue.page_title || issue.page_key }}
+            {{ issue.node_id || issue.code === 'toc_invalid_shape' ? t('artifacts.publish.locateToc') : issue.page_title || issue.page_key }}
           </el-button>
-          {{ issue.line ? '第 ' + issue.line + ' 行 · ' : '' }}{{ issue.message }}
+          {{ issue.line ? t('artifacts.reader.linePrefix', { n: issue.line }) : '' }}{{ issue.message }}
         </li>
       </ul>
       <el-alert
@@ -25,31 +25,31 @@
         type="info"
         :closable="false"
         data-test="publish-no-pending"
-        title="无待发布变更"
-        description="当前已是发布态（草稿未开放）——编辑数据或改列后自动检出草稿，再来发布。"
+        :title="t('artifacts.publish.noPending')"
+        :description="t('artifacts.publish.noPendingDesc')"
       />
       <el-empty
         v-else-if="!diffLoading && !diffResult"
-        description="差异加载失败或无差异数据"
+        :description="t('artifacts.publish.diffLoadFailed')"
         :image-size="60"
       />
       <el-collapse v-else-if="diffResult" v-model="activeSections">
         <el-collapse-item name="added">
           <template #title>
-            新增 <b class="publish-diff__count">{{ diffResult.added_count }}</b> {{ unitLabel }}
+            {{ t('artifacts.publish.added') }} <b class="publish-diff__count">{{ diffResult.added_count }}</b> {{ unitLabel }}
           </template>
           <div class="publish-diff__keys">
             <el-tag v-for="key in diffResult.added" :key="key" size="small" type="success" effect="plain">
               {{ key }}
             </el-tag>
-            <span v-if="!diffResult.added.length" class="publish-diff__none">无</span>
+            <span v-if="!diffResult.added.length" class="publish-diff__none">{{ t('artifacts.publish.none') }}</span>
           </div>
         </el-collapse-item>
         <el-collapse-item name="changed">
           <template #title>
-            修改
+            {{ t('artifacts.publish.changed') }}
             <b class="publish-diff__count">{{ diffResult.changed_count }}</b>
-            {{ wikiDiff ? '页（页级明细）' : '处（列级明细）' }}
+            {{ wikiDiff ? t('artifacts.publish.pagesDetail') : t('artifacts.publish.changesDetail') }}
           </template>
           <!-- wiki 形态（66号 §10：不按表格行列格式硬套）——每页折叠卡：
                title/frontmatter/page_type 直显 old→new；body_md 渲染后端
@@ -80,7 +80,7 @@
                       >{{ line }}</div>
                     </div>
                     <div v-if="fieldTruncated(page.changes[field])" class="publish-diff__truncated">
-                      差异过长已截断
+                      {{ t('artifacts.publish.truncated') }}
                     </div>
                   </template>
                   <template v-else>
@@ -91,68 +91,68 @@
                 </div>
               </el-collapse-item>
             </el-collapse>
-            <span v-else class="publish-diff__none">无</span>
+            <span v-else class="publish-diff__none">{{ t('artifacts.publish.none') }}</span>
           </template>
           <!-- 表格形态（零改动） -->
           <template v-else>
             <el-table v-if="diffResult.changed.length" :data="diffResult.changed" size="small" max-height="260">
-              <el-table-column prop="row_key" label="行键" min-width="150" show-overflow-tooltip />
-              <el-table-column prop="column" label="列" width="130" />
-              <el-table-column label="旧值" min-width="120" show-overflow-tooltip>
+              <el-table-column prop="row_key" :label="t('artifacts.publish.rowKey')" min-width="150" show-overflow-tooltip />
+              <el-table-column prop="column" :label="t('artifacts.publish.column')" width="130" />
+              <el-table-column :label="t('artifacts.publish.oldValue')" min-width="120" show-overflow-tooltip>
                 <template #default="{ row }">{{ cellText(row.old) }}</template>
               </el-table-column>
-              <el-table-column label="新值" min-width="120" show-overflow-tooltip>
+              <el-table-column :label="t('artifacts.publish.newValue')" min-width="120" show-overflow-tooltip>
                 <template #default="{ row }">{{ cellText(row.new) }}</template>
               </el-table-column>
             </el-table>
-            <span v-else class="publish-diff__none">无</span>
+            <span v-else class="publish-diff__none">{{ t('artifacts.publish.none') }}</span>
           </template>
         </el-collapse-item>
         <el-collapse-item name="removed">
           <template #title>
-            删除 <b class="publish-diff__count">{{ diffResult.removed_count }}</b> {{ unitLabel }}
+            {{ t('artifacts.publish.removed') }} <b class="publish-diff__count">{{ diffResult.removed_count }}</b> {{ unitLabel }}
           </template>
           <div class="publish-diff__keys">
             <el-tag v-for="key in diffResult.removed" :key="key" size="small" type="danger" effect="plain">
               {{ key }}
             </el-tag>
-            <span v-if="!diffResult.removed.length" class="publish-diff__none">无</span>
+            <span v-if="!diffResult.removed.length" class="publish-diff__none">{{ t('artifacts.publish.none') }}</span>
           </div>
         </el-collapse-item>
       </el-collapse>
 
       <el-form label-width="90px" class="publish-diff__form">
-        <el-form-item label="使用说明">
+        <el-form-item :label="t('artifacts.publish.usageNote')">
           <el-input
             v-model="usageNote"
             type="textarea"
             :rows="3"
             data-test="publish-usage-note"
-            placeholder="给 Agent 使用者的说明——发布必填：何时用 / 何时不用"
+            :placeholder="t('artifacts.publish.usageNotePlaceholder')"
           />
           <span v-if="!usageNote.trim()" class="publish-diff__required">
-            发布必填：何时用 / 何时不用（SRA 实证：说明卡缺失等于没发布）
+            {{ t('artifacts.publish.usageNoteRequired') }}
           </span>
         </el-form-item>
-        <el-form-item label="变更摘要">
+        <el-form-item :label="t('artifacts.publish.changeSummary')">
           <el-input
             v-model="changeSummary"
             type="textarea"
             :rows="2"
-            placeholder="本次发布改了什么（写入版本历史）"
+            :placeholder="t('artifacts.publish.changeSummaryPlaceholder')"
           />
         </el-form-item>
       </el-form>
     </div>
     <template #footer>
-      <el-button @click="$emit('update:modelValue', false)">取消</el-button>
+      <el-button @click="$emit('update:modelValue', false)">{{ t('common.cancel') }}</el-button>
       <el-button
         type="primary"
         :loading="publishing"
         :disabled="!canPublish"
         data-test="publish-submit"
         @click="confirmPublish"
-      >确认发布</el-button>
+      >{{ t('artifacts.publish.confirm') }}</el-button>
     </template>
   </el-dialog>
 </template>
@@ -162,6 +162,7 @@ import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useArtifactsApi } from '@/api/artifacts'
 import { apiErrorDetail } from '@/api/proxyClient'
+import { t } from '@/locales/t'
 import type {
   ArtifactKind,
   DiffResult,
@@ -171,7 +172,7 @@ import type {
   WikiPageDiffFieldChange,
 } from '@/types/artifacts'
 
-const props = withDefaults(defineProps<{
+const props = defineProps<{
   artifactId: string
   modelValue: boolean
   /** 乐观锁令牌（artifact.updated_at）。 */
@@ -186,7 +187,7 @@ const props = withDefaults(defineProps<{
   /** 制品形态（DetailView 按 artifact.kind 传入）：wiki → 页级差异渲染
    * （diff<WikiDiffResult>）；缺省 = 表格行/列形态（行为零改动）。 */
   kind?: ArtifactKind
-}>(), { unitLabel: '行' })
+}>()
 
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
@@ -195,6 +196,9 @@ const emit = defineEmits<{
   /** 元信息已被本对话框推进（乐观锁令牌变化，父级应 reload）。 */
   changed: []
 }>()
+
+/** 差异/结果计数单位（缺省按表格「行」）。 */
+const unitLabel = computed(() => props.unitLabel ?? t('artifacts.publish.unitRow'))
 
 const api = useArtifactsApi()
 
@@ -246,7 +250,7 @@ async function loadWikiDiagnostics() {
     const result = await api.getWikiDiagnostics(props.artifactId)
     if (started === wikiCheck) wikiIssues.value = result
   } catch {
-    if (started === wikiCheck) wikiCheckError.value = '预检暂时不可用，提交发布时会重新校验草稿。'
+    if (started === wikiCheck) wikiCheckError.value = t('artifacts.publish.precheckUnavailable')
   } finally {
     if (started === wikiCheck) checkingWiki.value = false
   }
@@ -272,7 +276,7 @@ async function loadDiff(): Promise<void> {
       : await api.diff(props.artifactId)
   } catch (error) {
     // viewer / 无 draft 权限等场景：仍开放表单（后端发布时再拦），差异区留空提示
-    ElMessage.error(`差异加载失败：${await apiErrorDetail(error)}`)
+    ElMessage.error(`${t('artifacts.publish.diffLoadFailedShort')}：${await apiErrorDetail(error)}`)
   } finally {
     diffLoading.value = false
   }
@@ -339,7 +343,9 @@ async function confirmPublish(): Promise<void> {
       change_summary: changeSummary.value.trim(),
       expected_updated_at: token,
     })
-    ElMessage.success(`已发布 r${result.revision}（${result.row_count} ${props.unitLabel}）`)
+    ElMessage.success(t('artifacts.publish.publishedMsg', {
+      revision: result.revision, count: result.row_count, unit: unitLabel.value,
+    }))
     emit('published', result)
     emit('update:modelValue', false)
   } catch (error) {
@@ -348,14 +354,14 @@ async function confirmPublish(): Promise<void> {
     if (props.kind === 'wiki' && detail?.code === 'publish_validation_failed') {
       if (Array.isArray(detail.diagnostics)) wikiIssues.value = detail.diagnostics
       else await loadWikiDiagnostics()
-      ElMessage.error('Wiki 发布校验未通过，请修复下列问题后重试')
+      ElMessage.error(t('artifacts.publish.validationFailed'))
     } else if (props.kind === 'wiki' && detail?.code === 'compile_in_progress') {
       await loadWikiDiagnostics()
-      ElMessage.error('请先结束本轮 Wiki 编译')
+      ElMessage.error(t('artifacts.publish.compileInProgress'))
     } else if (isStale(error)) {
-      ElMessage.error('制品已被他人修改（409 stale_artifact），请刷新页面后重试')
+      ElMessage.error(t('artifacts.publish.staleRetry'))
     } else {
-      ElMessage.error(`发布失败：${await apiErrorDetail(error)}`)
+      ElMessage.error(`${t('artifacts.publish.publishFailed')}：${await apiErrorDetail(error)}`)
     }
   } finally {
     publishing.value = false
