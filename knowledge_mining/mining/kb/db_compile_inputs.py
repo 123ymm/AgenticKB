@@ -31,12 +31,18 @@ import logging
 import uuid
 from array import array
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from knowledge_mining.mining.kb.db import KbDB
-from knowledge_mining.mining.kb.db_wiki import WikiError
+from knowledge_mining.mining.kb.db_wiki import WikiDB, WikiError
+from knowledge_mining.mining.kb.wiki_compile_config import source_scopes
+
+from knowledge_mining.mining.kb.wiki_validation import WIKI_SOURCE_OWNERSHIP
 
 logger = logging.getLogger(__name__)
+
+ACTIVE_COMPILE_STATES = ("preparing", "awaiting_clusters", "generating_toc", "awaiting_toc",
+                         "writing", "awaiting_rebuild_apply")
 
 #: 单 kb 版「当前知识」CTE——latest 段与 kb/db.KbDB._CURRENT_SNAPSHOT_CTE
 #: 同构（``ANY(%(kb)s)`` 收窄为标量 ``%(kb)s``）；cur 段在单 kb 版加
@@ -149,8 +155,7 @@ class CompileInputsDB:
         返回绑定行。"""
         async with self._pool.connection() as conn:
             async with conn.transaction():
-                await self._assert_expected_updated_at(
-                    conn, artifact_id, expected_updated_at)
+                await self._lock_source_edit(conn, artifact_id, expected_updated_at)
                 cur = await conn.execute(
                     """INSERT INTO kb_artifact_sources
                        (id, artifact_id, kb_id, scope, fingerprint, status,
@@ -177,8 +182,7 @@ class CompileInputsDB:
         → False（service 翻 source_not_found）。权威比对+touch 同事务。"""
         async with self._pool.connection() as conn:
             async with conn.transaction():
-                await self._assert_expected_updated_at(
-                    conn, artifact_id, expected_updated_at)
+                await self._lock_source_edit(conn, artifact_id, expected_updated_at)
                 cur = await conn.execute(
                     """UPDATE kb_artifact_sources
                        SET status = 'removed'
@@ -193,7 +197,7 @@ class CompileInputsDB:
                 return hit
 
     async def update_fingerprint(
-        self, artifact_id: str, kb_id: str, fingerprint: dict[str, Any],
+        self, artifact_id: str, kb_id: str, fingerprint: dict[str, Any], *, batch_id: str | None = None,
     ) -> bool:
         """编译管线写「本次取材语料指纹」（批次3 _run_prepare 调用）。不
         touch——观测数据非用户可见变更（编译的页写自己会推进令牌）。绑定行
@@ -202,8 +206,11 @@ class CompileInputsDB:
             cur = await conn.execute(
                 """UPDATE kb_artifact_sources
                    SET fingerprint = %(fp)s::jsonb
-                   WHERE artifact_id = %(a)s AND kb_id = %(k)s""",
-                {"fp": _json(fingerprint), "a": artifact_id, "k": kb_id},
+                   WHERE artifact_id = %(a)s AND kb_id = %(k)s AND status = 'active'
+                   AND (%(batch)s::text IS NULL OR EXISTS (
+                        SELECT 1 FROM kb_artifact_batches WHERE batch_id = %(batch)s
+                        AND artifact_id = %(a)s AND details->>'state' = 'preparing'))""",
+                {"fp": _json(fingerprint), "a": artifact_id, "k": kb_id, "batch": batch_id},
             )
             return int(cur.rowcount or 0) > 0
 
@@ -283,7 +290,8 @@ class CompileInputsDB:
     # ------------------------------------------------------------ 编译取材
 
     async def collect_units(
-        self, kb_id: str, directories: list[str],
+        self, kb_id: str, directories: list[str], *, include_embeddings: bool = True,
+        max_rows: int | None = None,
     ) -> list[dict[str, Any]]:
         """编译取材（63号 §4.2 ①，Task 3 `_run_prepare` 唯一调用方）：kb
         当前快照范围内检索单元全量行。
@@ -314,11 +322,15 @@ class CompileInputsDB:
         调用方。
         """
         dirs = self._norm_dirs(directories)
-        params: dict[str, Any] = {"kb": kb_id}
+        params: dict[str, Any] = {"kb": kb_id, "max_rows": max_rows}
         where = ""
         if dirs:
             params["dirs"] = dirs
             where = f"WHERE {_DIR_FILTER}"
+        embedding_column = "e.embedding_vector_vec::text" if include_embeddings else "NULL::text"
+        embedding_join = """LEFT JOIN asset_retrieval_embeddings_v2 e
+                    ON e.representation_id = u.representation_id
+                   AND e.snapshot_id = u.snapshot_id AND e.dimension = 1024""" if include_embeddings else ""
         rows: list[dict[str, Any]] = []
         async with self._pool.connection() as conn:
             cur = await conn.execute(
@@ -326,16 +338,14 @@ class CompileInputsDB:
                     SELECT u.representation_id, u.snapshot_id, u.content_text,
                            u.structural_context, u.section_ref, u.ordinal,
                            u.dense_eligible, dp.directory_path,
-                           e.embedding_vector_vec::text AS embedding_text
+                           {embedding_column} AS embedding_text
                     FROM asset_retrieval_units_v2 u
                     JOIN cur ON cur.document_snapshot_id = u.snapshot_id
                     JOIN LATERAL ({_DIR_PATH_LATERAL}) dp ON TRUE
-                    LEFT JOIN asset_retrieval_embeddings_v2 e
-                           ON e.representation_id = u.representation_id
-                          AND e.snapshot_id = u.snapshot_id
-                          AND e.dimension = 1024
+                    {embedding_join}
                     {where}
-                    ORDER BY u.snapshot_id, u.ordinal, u.representation_id""",
+                    ORDER BY u.snapshot_id, u.ordinal, u.representation_id
+                    LIMIT %(max_rows)s""",
                 params,
             )
             while True:
@@ -370,46 +380,61 @@ class CompileInputsDB:
 
     async def unit_source(
         self, artifact_id: str, unit_id: str, revisions: list[int],
+        *, user_id: str, allowed_kb_ids: list[str] | None = None,
+        offset: int = 0, max_chars: int = 500, source_kb_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Q01 回原文（66号批次5 Task 5.2）单行查：unit 归属门 = 请求
-        revision 集内**本制品页 provenance 的 unit_ids 数组元素命中**
-        （kb_wiki_pages.provenance JSONB，``e->'unit_ids' ? unit``——
-        不开放任意 unit 反查）→ JOIN units v2 真身行（content_text/
-        section_ref/snapshot_id，原文真身在主表不在投影副本）。
-
-        kb_id 只从 provenance 条目取（编译语料归属账，group_provenance
-        分组键）——unit 行无 kb_id 列（collect_units 的 kb_id 是 Python 侧
-        回填）。多页含同一 unit 取 page_key 序首遇（确定性）；无行 =
-        非本制品 / 原文退役（真身删除）/ revision 不含，调用方一律翻 404
-        反探测，不区分口径。"""
+        """网页与 MCP 共用的来源读取。provenance 必须匹配真实 unit/快照及
+        源库文档归属；允许仍然存在的历史快照，不切换到文档最新版本。
+        allowed_kb_ids=None 为网页，[] 为钥匙未开放来源库。只取一页正文；
+        可见性仍复用 KbDB.is_visible，不能先 LIMIT 1 再误拒共享切片。
+        source_kb_id 用于续页固定来源，不允许分页中途换到另一来源库。
+        """
         async with self._pool.connection() as conn:
             cur = await conn.execute(
-                """WITH pv AS (
-                        SELECT e->>'kb_id' AS kb_id
+                f"""WITH pv AS (
+                        SELECT DISTINCT e->>'kb_id' AS kb_id,
+                                        e->>'snapshot_id' AS snapshot_id
                         FROM kb_wiki_pages p
                         CROSS JOIN LATERAL jsonb_array_elements(
-                            COALESCE(p.provenance, '[]'::jsonb)) AS e
+                            CASE WHEN jsonb_typeof(p.provenance) = 'array'
+                                 THEN p.provenance ELSE '[]'::jsonb END) AS e
                         WHERE p.artifact_id = %(a)s
                           AND p.revision = ANY(%(revs)s)
+                          AND jsonb_typeof(e->'unit_ids') = 'array'
                           AND e->'unit_ids' ? %(u)s
-                        ORDER BY p.page_key
-                        LIMIT 1
+                          AND (%(kbs)s::text[] IS NULL
+                               OR e->>'kb_id' = ANY(%(kbs)s))
+                          AND (%(source_kb)s::text IS NULL
+                               OR e->>'kb_id' = %(source_kb)s)
                     )
-                    SELECT pv.kb_id, u.snapshot_id, u.content_text, u.section_ref
+                    SELECT pv.kb_id, u.snapshot_id, u.section_ref,
+                           substring(COALESCE(u.content_text, '')
+                                     FROM %(start)s FOR %(size)s) AS content_text,
+                           char_length(COALESCE(u.content_text, '')) AS total_chars,
+                           md5(COALESCE(u.content_text, '')) AS content_hash
                     FROM pv
                     JOIN asset_retrieval_units_v2 u
-                           ON u.representation_id = %(u)s""",
+                      ON u.representation_id = %(u)s
+                     AND u.snapshot_id = pv.snapshot_id
+                    WHERE {WIKI_SOURCE_OWNERSHIP}
+                    ORDER BY pv.kb_id""",
                 {"a": artifact_id, "u": unit_id,
-                 "revs": [int(r) for r in (revisions or [])]},
+                 "revs": [int(r) for r in (revisions or [])],
+                 "kbs": allowed_kb_ids, "source_kb": source_kb_id,
+                 "start": offset + 1, "size": max_chars},
             )
-            row = await cur.fetchone()
-            return dict(row) if row else None
+            rows = await cur.fetchall()
+        # 先归还连接，再走复用的权限查询，避免小连接池嵌套占用。
+        for row in rows:
+            if await self.kb_readable(str(row["kb_id"]), user_id):
+                return dict(row)
+        return None
 
     # ------------------------------------------------------------ 编译批次
 
     async def update_batch_details(
         self, batch_id: str, patch: dict[str, Any],
-        *, guard_states: list[str] | None = None,
+        *, guard_states: list[str] | None = None, guard_toc_version: int | None = None,
     ) -> bool:
         """编译状态机增量合并写（批次3 决策1 铁律）：details || patch——后台
         任务 / confirm_toc / cancel 并发写者只动自己的键，禁全量覆盖（COALESCE
@@ -425,6 +450,9 @@ class CompileInputsDB:
         if guard_states is not None:
             guard = " AND details->>'state' = ANY(%(gs)s::text[])"
             params["gs"] = [str(s) for s in guard_states]
+        if guard_toc_version is not None:
+            guard += " AND COALESCE(details->>'toc_version', '0') = %(tv)s"
+            params["tv"] = str(guard_toc_version)
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 """UPDATE kb_artifact_batches
@@ -432,39 +460,70 @@ class CompileInputsDB:
                    WHERE batch_id = %(b)s""" + guard,
                 {**params, "b": batch_id},
             )
-            return int(cur.rowcount or 0) > 0
+            updated = int(cur.rowcount or 0) > 0
+            if updated and patch.get("state") in ("failed", "cancelled"):
+                await conn.execute("DELETE FROM kb_wiki_compile_pages WHERE batch_id = %s", (batch_id,))
+            return updated
+
+    async def stage_rebuild_page(self, artifact_id: str, batch_id: str, page: dict[str, Any]) -> str:
+        from .db_wiki_rebuild import stage_rebuild_page
+
+        return await stage_rebuild_page(self._pool, artifact_id, batch_id, page)
+
+    async def finish_rebuild(self, artifact_id: str, batch_id: str, actor: str, *,
+                             result: dict[str, Any] | None = None) -> str:
+        from .db_wiki_rebuild import finish_rebuild
+
+        return await finish_rebuild(self._pool, artifact_id, batch_id, actor, result=result)
 
     async def complete_batch(
         self, batch_id: str, patch: dict[str, Any], *, row_count: int,
+        draft_toc: tuple[str, dict[str, Any], str] | None = None,
     ) -> bool:
         """完结写（T3）：守卫 state='writing' + details 合并 + row_count 三者
         原子同笔——被 cancel 抢先（state 已 cancelled）则整体不落（False），
         row_count 不残留误导。守卫固定 'writing'：completed 只能从 writing
         迁入（决策1）。"""
         async with self._pool.connection() as conn:
-            cur = await conn.execute(
-                """UPDATE kb_artifact_batches
-                   SET details = COALESCE(details, '{}'::jsonb) || %(patch)s::jsonb,
-                       row_count = %(rc)s
-                   WHERE batch_id = %(b)s
-                     AND details->>'state' = 'writing'""",
-                {"patch": _json(patch), "rc": int(row_count), "b": batch_id},
-            )
-            return int(cur.rowcount or 0) > 0
+            async with conn.transaction():
+                if draft_toc is not None:
+                    artifact_id = draft_toc[0]
+                    await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (artifact_id,))
+                    await conn.execute("SELECT 1 FROM kb_artifacts WHERE artifact_id = %s FOR UPDATE",
+                                       (artifact_id,))
+                cur = await conn.execute(
+                    """UPDATE kb_artifact_batches
+                       SET details = COALESCE(details, '{}'::jsonb) || %(patch)s::jsonb,
+                           row_count = %(rc)s
+                       WHERE batch_id = %(b)s
+                         AND details->>'state' = 'writing'""",
+                    {"patch": _json(patch), "rc": int(row_count), "b": batch_id},
+                )
+                done = int(cur.rowcount or 0) > 0
+                if done and draft_toc is not None:
+                    from .db_wiki_toc import get_draft_toc, merge_compiled_tree, upsert_draft_toc
+
+                    artifact_id, generated, updated_by = draft_toc
+                    row = await get_draft_toc(conn, artifact_id)
+                    final = merge_compiled_tree(row["toc"] if row else None, generated)
+                    if not row or row["toc"] != final:
+                        await upsert_draft_toc(conn, artifact_id, final, updated_by=updated_by)
+                return done
 
     async def try_start_guard(
         self, artifact_id: str, created_by: str, *, max_units: int,
+        prepare: Callable[..., Awaitable[dict]] | None = None,
     ) -> dict[str, Any]:
         """编译 start 串行化门（批次3 决策1 + Task 3 裁定）：单事务
         ``pg_advisory_xact_lock(hashtext(artifact_id))`` 内依次——
 
-        ① 查最新 wiki_compile 批次，state ∈ preparing/awaiting_toc/writing
+        ① 查最新 wiki_compile 批次，优先返回仍处于活动态的批次
            （在飞）→ 原样返回该行（service 翻 409 compile_in_progress）；
         ② 查 active 源；无源 → 返回空 sources（service 翻 422 no_sources，
            **不建批**——不留孤儿批次行）；
         ③ Σ 各源 scope 内单元数（口径同 current_fingerprint 的 CTE/LATERAL/
-           FILTER 常量——同一连接内联执行，免嵌套取池）超 max_units → 返回
-           unit_total（service 翻 422 too_many_units，同样不建批）；
+           FILTER 常量——同一连接内联执行，免嵌套取池）为 0 或超 max_units 时，
+           返回 unit_total 供 service 翻译错误，不建批；
         ④ INSERT 新批次（channel=wiki_compile，file_name/sheet_name 空串——
            NOT NULL DEFAULT '' 列的显式放行口径，对齐 db_artifacts.create_batch
            的 wiki_compile 分支）。**details 随 INSERT 原子携带
@@ -481,6 +540,7 @@ class CompileInputsDB:
                     "SELECT pg_advisory_xact_lock(hashtext(%(a)s))",
                     {"a": artifact_id},
                 )
+                art = await WikiDB._lock_wiki_artifact(conn, artifact_id)
                 cur = await conn.execute(
                     """SELECT batch_id, artifact_id, channel, file_name,
                               sheet_name, row_count, created_by, created_at,
@@ -494,8 +554,7 @@ class CompileInputsDB:
                 row = await cur.fetchone()
                 if row is not None:
                     details = row["details"] or {}
-                    if str(details.get("state") or "") in (
-                            "preparing", "awaiting_toc", "writing"):
+                    if str(details.get("state") or "") in ACTIVE_COMPILE_STATES:
                         return {"in_flight": dict(row), "batch": None,
                                 "sources": [], "unit_total": 0}
                 cur = await conn.execute(
@@ -515,24 +574,80 @@ class CompileInputsDB:
                         (src.get("scope") or {}).get("directories") or [])
                     unit_total += await self._scope_unit_count_in_conn(
                         conn, str(src["kb_id"]), dirs)
-                if unit_total > int(max_units):
+                if unit_total == 0 or unit_total > int(max_units):
                     return {"in_flight": None, "batch": None,
                             "sources": sources, "unit_total": unit_total}
-                cur = await conn.execute(
-                    """INSERT INTO kb_artifact_batches
-                       (batch_id, artifact_id, channel, file_name, sheet_name,
-                        row_count, created_by, details)
-                       VALUES (%(bid)s, %(a)s, 'wiki_compile', '', '', 0, %(u)s,
-                               '{"state": "preparing"}'::jsonb)
-                       RETURNING batch_id, artifact_id, channel, file_name,
-                                 sheet_name, row_count, created_by, created_at,
-                                 details""",
-                    {"bid": f"bat_{uuid.uuid4().hex}", "a": artifact_id,
-                     "u": created_by},
-                )
-                batch = dict(await cur.fetchone())  # type: ignore[arg-type]
+                details = await prepare(conn, art, source_scopes(sources)) if prepare else {}
+                if details.get("rebuild"):
+                    revision = 0 if art["draft_open"] else int(art["current_revision"])
+                    cur = await conn.execute(
+                        """SELECT 1 FROM kb_wiki_pages WHERE artifact_id = %s AND revision = %s
+                           UNION ALL SELECT 1 FROM kb_wiki_tocs WHERE artifact_id = %s
+                           LIMIT 1""",
+                        (artifact_id, revision, artifact_id),
+                    )
+                    details["rebuild"] = await cur.fetchone() is not None
+                batch = await self._insert_compile(conn, artifact_id, created_by,
+                                                   {"state": "preparing", **details})
         return {"in_flight": None, "batch": batch,
                 "sources": sources, "unit_total": unit_total}
+
+    @staticmethod
+    async def _insert_compile(conn: Any, artifact_id: str, user: str, details: dict) -> dict:
+        cur = await conn.execute(
+            """INSERT INTO kb_artifact_batches
+               (batch_id, artifact_id, channel, file_name, sheet_name, row_count, created_by, details, created_at)
+               VALUES (%s, %s, 'wiki_compile', '', '', 0, %s, %s::jsonb, clock_timestamp())
+               RETURNING batch_id, artifact_id, channel, file_name, sheet_name,
+                         row_count, created_by, created_at, details""",
+            (f"bat_{uuid.uuid4().hex}", artifact_id, user, _json(details)),
+        )
+        return dict(await cur.fetchone())
+
+    async def transition_compile(self, artifact_id: str, batch_id: str, user: str, *,
+                                 states: tuple[str, ...], toc_version: int | None,
+                                 prepare: Callable[..., Awaitable[dict]], fork: bool) -> dict:
+        """Freeze settings and transition the latest batch under the schema/publication lock."""
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                await WikiDB._lock_compile_start(conn, artifact_id)
+                art = await WikiDB._lock_wiki_artifact(conn, artifact_id)
+                cur = await conn.execute(
+                    """SELECT * FROM kb_artifact_batches WHERE artifact_id = %s AND channel = 'wiki_compile'
+                       ORDER BY created_at DESC, batch_id DESC LIMIT 1 FOR UPDATE""", (artifact_id,),
+                )
+                row = await cur.fetchone()
+                if row is None or row["batch_id"] != batch_id:
+                    raise WikiError("stale_artifact")
+                details = row["details"] or {}
+                if details.get("state") not in states:
+                    raise WikiError("invalid_compile_state")
+                if toc_version is not None and details.get("toc_version") != toc_version:
+                    raise WikiError("stale_artifact")
+                cur = await conn.execute(
+                    "SELECT kb_id, scope FROM kb_artifact_sources WHERE artifact_id = %s AND status = 'active'",
+                    (artifact_id,),
+                )
+                scopes = source_scopes(await cur.fetchall())
+                if not scopes:
+                    raise WikiError("no_sources")
+                patch = await prepare(conn, art, scopes)
+                if patch["state"] == "preparing":
+                    total = sum([await self._scope_unit_count_in_conn(conn, kb, dirs) for kb, dirs in scopes.items()])
+                    if total > patch["system_limits"]["max_units"]:
+                        raise WikiError(f"too_many_units:{total}")
+                if fork:
+                    if details["state"] in ACTIVE_COMPILE_STATES:
+                        await conn.execute(
+                            "UPDATE kb_artifact_batches SET details = details || '{\"state\":\"superseded\"}'::jsonb "
+                            "WHERE batch_id = %s", (batch_id,),
+                        )
+                    return await self._insert_compile(conn, artifact_id, user, {**patch, "parent_batch_id": batch_id})
+                cur = await conn.execute(
+                    "UPDATE kb_artifact_batches SET details = details || %s::jsonb WHERE batch_id = %s RETURNING *",
+                    (_json(patch), batch_id),
+                )
+                return dict(await cur.fetchone())
 
     async def _scope_unit_count_in_conn(
         self, conn: Any, kb_id: str, dirs: list[str],
@@ -569,7 +684,7 @@ class CompileInputsDB:
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 """SELECT batch_id, artifact_id, channel, file_name, sheet_name,
-                          row_count, created_by, created_at, details
+                          row_count, created_by, created_at, details - 'page_candidates' AS details
                    FROM kb_artifact_batches
                    WHERE artifact_id = %s AND channel = 'wiki_compile'
                    ORDER BY created_at DESC, batch_id DESC
@@ -587,7 +702,7 @@ class CompileInputsDB:
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 """SELECT batch_id, artifact_id, channel, file_name, sheet_name,
-                          row_count, created_by, created_at, details
+                          row_count, created_by, created_at, details - 'page_candidates' AS details
                    FROM kb_artifact_batches
                    WHERE batch_id = %s""",
                 (batch_id,),
@@ -595,26 +710,29 @@ class CompileInputsDB:
             row = await cur.fetchone()
             return dict(row) if row else None
 
+    async def page_candidate_batches(self, artifact_id: str) -> list[dict]:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                """SELECT batch_id, created_at, details->>'state' AS state,
+                       (SELECT COUNT(*) FROM jsonb_each(details->'page_candidates')) AS candidate_count
+                   FROM kb_artifact_batches WHERE artifact_id = %s AND channel = 'wiki_compile'
+                   AND details ? 'page_candidates' AND details->>'state' IN ('completed', 'failed', 'cancelled')
+                   ORDER BY created_at DESC, batch_id DESC LIMIT 20""", (artifact_id,),
+            )
+            return [dict(row) for row in await cur.fetchall()]
+
     # ------------------------------------------------------------ 内部共用
 
-    async def _assert_expected_updated_at(
+    async def _lock_source_edit(
         self, conn: Any, artifact_id: str, expected_updated_at: Any,
     ) -> None:
-        """写路径乐观锁权威校验（口径同 db_wiki / db_artifacts 同名方法）：
-        FOR UPDATE 锁 kb_artifacts 行 → 全精度比对 updated_at（PG TIMESTAMPTZ
-        微秒）→ 失配 stale_artifact / 制品不存在 artifact_not_found。None
-        跳过（校验是否前置由 service 决定）。"""
-        if expected_updated_at is None:
-            return
-        cur = await conn.execute(
-            "SELECT updated_at FROM kb_artifacts WHERE artifact_id = %s FOR UPDATE",
-            (artifact_id,),
-        )
-        row = await cur.fetchone()
-        if row is None:
-            raise WikiError("artifact_not_found")
-        if row["updated_at"] != expected_updated_at:
+        await WikiDB._lock_compile_start(conn, artifact_id)
+        artifact = await WikiDB._lock_wiki_artifact(conn, artifact_id)
+        if expected_updated_at is not None and artifact["updated_at"] != expected_updated_at:
             raise WikiError("stale_artifact")
+        state = await WikiDB._compile_state(conn, artifact_id)
+        if state in ACTIVE_COMPILE_STATES and state != "awaiting_clusters":
+            raise WikiError("compile_in_progress")
 
     @staticmethod
     async def _touch_in_conn(conn: Any, artifact_id: str) -> None:

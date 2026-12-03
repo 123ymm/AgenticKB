@@ -152,6 +152,9 @@ DEFAULT_INSTRUCTIONS = """\
 工作流：先用 get_knowledge 不带参数看自己有什么（返回域→库树），或
 browse_directory="" 逐层看目录；要更新文件就 search_knowledge / get_knowledge
 拿到 document_id + content_revision 后走 manage_files(action="replace")。
+顶层浏览的 artifacts 每页最多 20 个制品；artifacts_has_more=true 时，把
+artifacts_cursor 原样传给 get_knowledge(cursor=...) 继续取下一页（不传 ref、
+kb_name 或 file_query）。知识库清单不受此分页限制。
 search_knowledge 模糊检索返回证据列表 evidence（每条带 ref/type/content/source），
 source 里同时有 document_id 和 document_ref。之后一切深入都走 get_knowledge：
 - ref 是 ev_（search 结果 evidence[].ref）：给内容原文，truncated=true 时加 mode
@@ -165,9 +168,13 @@ source 里同时有 document_id 和 document_ref。之后一切深入都走 get_
 - ref 是 art_（知识制品引用——顶层浏览 artifacts 段的 artifact_ref）：只传 ref
   给说明卡（元信息+列能力+行数），要查表格传 query（DSL 同 st_，字段名以说明卡
   columns 为准，limit/cursor 写在 query 里）。wiki 制品（说明卡 kind=wiki）query
-  四种形态：不传=说明卡（描述+用途+页数+embedding 进度）；{"q": 文本} 搜页，可带
+  五种形态：不传=说明卡（描述+用途+页数+embedding 进度）；{"q": 文本} 搜页，可带
   "mode"（dense|keyword|fusion）与 "top_k"；{"page": 页 key} 整读一页；
-  {"links": 页 key} 看单跳邻页，可带 "direction"（out|in）。query 只收 dict 或
+  {"links": 页 key} 看单跳邻页，可带 "direction"（out|in）；
+  {"source": unit_id} 读取页内 [[src:unit_id]] 引用的原始切片（不是 Wiki 搜索的 unit_key）。
+  可带 max_chars（默认 2000，上限 10000）；has_more=true 时将返回的 cursor
+  原样放回 query 继续读。用户及钥匙均须有 Wiki 和来源库读权，每页重验。
+  query 只收 dict 或
   不传——没有字符串形态（get_knowledge 入口即拒）。
 工具返回的错误带稳定 code（如 unknown_field / out_of_scope / expired_ref），
 按提示修正参数重试即可。
@@ -349,10 +356,10 @@ def _scope_kbs(ident: Identity, kb_names: list[str] | None) -> list[str]:
 
 
 def _serving_call(call, *args, **kwargs):
-    """统一把 serving 结构工具的 typed error 转成 Agent 可修正的 ToolError。"""
+    """统一把上游 typed error 转成 Agent 可修正的 ToolError。"""
     try:
         return call(*args, **kwargs)
-    except backend.ServingToolError as exc:
+    except backend.BackendToolError as exc:
         if exc.code == "artifact_not_found":
             # 61号批次3：404 反探测（不存在/无权/已停用/跨域同响应）——中文直述
             # 可修正路径，不透传上游英文 message（同 out_of_scope 的 denied 口径）。
@@ -374,7 +381,7 @@ def _serving_call(call, *args, **kwargs):
             hint = "请重新 search_knowledge 获取新 ref。"
         elif exc.code == "result_too_large":
             hint = "请缩小范围、增加过滤条件或使用 cursor 分页。"
-        status = "denied" if exc.code == "out_of_scope" else "invalid"
+        status = "denied" if exc.code in ("out_of_scope", "unit_not_found") else "invalid"
         raise LedgerToolError(
             f"[{exc.code}] {exc}。{hint}",
             ledger_status=status,
@@ -465,7 +472,8 @@ def get_knowledge(
     分流矩阵（返回都带 "view" 字段自标识）：
     | 你给的入口                        | 行为                     | view            |
     |-----------------------------------|--------------------------|-----------------|
-    | 什么都不传                        | 域→库 顶层浏览           | kb_tree         |
+    | 什么都不传                        | 域→库树 + 制品清单首页   | kb_tree         |
+    | 只传 cursor                       | 制品清单下一页 + 域→库树 | kb_tree         |
     | kb_name + browse_directory        | **目录逐层浏览**：直属   | directory       |
     |                                   | 子目录（空目录可见）+    |                 |
     |                                   | 直属文件（不递归）       |                 |
@@ -486,7 +494,7 @@ def get_knowledge(
     | ref=art_ + query                  | 表格 DSL 查询（同 st_）；| artifact_rows/  |
     |                                   | wiki={"q"}搜页/{"page"}  | artifact_aggregate；|
     |                                   | 整读/{"links"}邻页       | wiki_search/    |
-    |                                   | （详见 query 参数）      | wiki_page/wiki_links |
+    |                                   | {"source"}来源分页       | wiki_page/wiki_links/wiki_source |
 
     ev_/doc_ 是内容引用——只传 ref 就直接给内容（默认粒度/首页）；st_ 是结构
     引用——只传 ref 给能力报告，告诉你 relation/query 能传什么。ev_ 来自 search
@@ -498,6 +506,11 @@ def get_knowledge(
     cursor 写在 query 里，不吃顶层分页参数）；wiki={"q": 文本}[+"mode"/"top_k"]
     搜页、{"page": 页 key} 整读一页、{"links": 页 key}[+"direction"] 看单跳邻页
     （query 只收 dict 或不传，无字符串形态）。kb_names 不影响制品——按域开放。
+
+    顶层浏览的 artifacts 每页最多 20 个；artifacts_has_more=true 时，用返回的
+    artifacts_cursor 调 get_knowledge(cursor=...) 继续翻页，不传 ref/kb_name/
+    file_query。末页 artifacts_cursor=null、artifacts_has_more=false。每次仍返回
+    完整的开放知识库清单。首页制品服务异常时省略制品字段；翻页异常会明确报错。
 
     browse_directory 与 directory_prefix 的分工（都用 / 分隔的目录路径，如
     "产品文档/手册"）：browse_directory=**打开文件夹看一眼**（只列本层直属
@@ -536,9 +549,13 @@ def get_knowledge(
             不是模糊搜索。st_ 行数超 limit 时响应带 cursor/has_more——翻页把
             工具顶层 cursor 参数原样传回（不要自己往 query 里塞 cursor，工具会
             代劳合并）；art_ 表格的 limit/cursor 直接写在 query 里（不吃顶层
-            分页参数）。wiki 制品三种 dict 形态：{"q": 文本} 搜页（可带
+            分页参数）。wiki 制品四种 dict 形态：{"q": 文本} 搜页（可带
             "mode": dense|keyword|fusion 与 "top_k"）；{"page": 页 key} 整读
-            一页；{"links": 页 key} 看单跳邻页（可带 "direction": out|in）。
+            一页；{"links": 页 key} 看单跳邻页（可带 "direction": out|in）；
+            {"source": unit_id} 读 [[src:unit_id]] 原始切片（当前发布版）。
+            可带 max_chars（1–10000，默认 2000）及 cursor；来源分页的 cursor
+            放在 query 内，末页 cursor=null、has_more=false；不可与 q/page/links
+            混用。用户和钥匙必须均能读 Wiki 及来源知识库。游标失效须重新读页。
         browse_directory: 目录逐层浏览（须配 kb_name）：" "=库根目录，
             "产品文档/手册"=该目录直属内容（child_directories+documents，
             空目录可见，不递归）。与 ref/file_query/directory_prefix/status 互斥。
@@ -555,7 +572,8 @@ def get_knowledge(
             默认50）/ documents·file_results·directory 的 documents 每页
             （≤200 默认50）。
         cursor: 分页游标：上一页返回的 cursor 原样传回（doc_ 与 navigation 与
-            st_+query 表格行分页——三处通用，不要自行改写）。
+            st_+query 表格行分页）；顶层浏览则传上一页的 artifacts_cursor，
+            继续读取制品清单（每页最多 20 个）。不同入口的游标不可混用或改写。
         offset: 仅 documents/file_results/directory 视图：分页偏移。
         kb_names: 仅 ref 分支：限定库范围（与 search_knowledge 的 kb_names 同义，
             默认全部开放库）。注意与 kb_name（浏览目标库）是两回事。
@@ -615,7 +633,7 @@ def get_knowledge(
             "directory_prefix/status 只在 file_query（跨库搜文件）或 kb_name+file_query"
             "（库内搜文件）场景下生效：请同时传 file_query，或去掉过滤参数。"
         )
-    return _browse_top(ident, domain)
+    return _browse_top(ident, domain, cursor)
 
 
 def _get_by_ref(ident: Identity, ref: str, domain: str | None,
@@ -644,6 +662,12 @@ def _get_by_ref(ident: Identity, ref: str, domain: str | None,
             raise ToolError(
                 "mode（展开粒度）只用于 ev_ 证据引用，与 art_ 制品引用互斥。"
             )
+        if isinstance(query, dict) and "source" in query:
+            if limit is not None or cursor is not None or depth is not None or kb_names:
+                raise ToolError(
+                    "Wiki 来源读取只使用 query.source/max_chars/cursor；"
+                    "请把来源游标放入 query，不要传顶层 limit/cursor/depth/kb_names。")
+            return _serving_call(backend.read_wiki_source, ref, query, resolved, ident)
         out = _serving_call(backend.query_artifact, ref, query, resolved, ident)
         # 上游三视图自带 view 自标识（artifact_card/artifact_rows/artifact_aggregate）
         return {**out}
@@ -783,10 +807,11 @@ def _search_files_across_kbs(
     }
 
 
-def _browse_top(ident: Identity, domain: str | None) -> dict:
+def _browse_top(ident: Identity, domain: str | None, cursor: str | None = None) -> dict:
     """顶层：开放库按钥匙域分组（批次2 单域钥匙——分组只含 key_domain，
     不再按 listing 的域聚合多组；不回内部 id，Agent 只需要 name）。"""
     resolved = _domain(ident, domain)  # 校验参数：不传=钥匙域；传了必须相等
+    cursor = cursor if cursor and cursor.strip() else None
     try:
         listing = backend.list_knowledge_bases(ident.username, ident.key_id)
     except backend.ToolBackendError as exc:
@@ -807,16 +832,23 @@ def _browse_top(ident: Identity, domain: str | None) -> dict:
             "检索内容用 search_knowledge；按文件名找文件用 get_knowledge 传 "
             "file_query（跨库）；知识制品（表格与 Wiki）在 artifacts 段（仅本钥匙"
             "被开放的部分），用其 artifact_ref（art_）配 get_knowledge 的 query "
-            "精确查询；domain 可不传（自动使用本钥匙绑定的知识域）。"
+            "精确查询；artifacts 每页最多 20 个，artifacts_has_more=true 时用 "
+            "get_knowledge(cursor=artifacts_cursor) 取下一页，不传 ref/kb_name/"
+            "file_query；domain 可不传（自动使用本钥匙绑定的知识域）。"
         ),
     }
-    # 61号批次3：发现通道——顶层浏览附带域内可见制品说明卡（前 20 张，Agent
-    # 要深入就用卡里的 art_ ref 走 get_knowledge(ref=art_…[, query=…])）。
-    # 发现通道挂了不影响主浏览：静默降级为不带 artifacts 段。
+    # 发现通道每页 20 个制品，游标由 serving 生成和校验，MCP 原样透传。
+    # 首页失败沿用降级行为；主动翻页失败必须报错，不能伪装成已到末页。
     try:
-        listing_artifacts = backend.list_artifacts(resolved, ident, limit=20)
+        listing_artifacts = _serving_call(
+            backend.list_artifacts, resolved, ident, cursor=cursor, limit=20,
+        )
         out["artifacts"] = listing_artifacts.get("artifacts") or []
+        out["artifacts_cursor"] = listing_artifacts.get("cursor")
+        out["artifacts_has_more"] = bool(listing_artifacts.get("has_more", False))
     except Exception as exc:  # noqa: BLE001 —— 降级面必须兜住一切上游异常
+        if cursor:
+            raise
         logger.warning("artifact discovery degraded: %r", exc)
     return out
 

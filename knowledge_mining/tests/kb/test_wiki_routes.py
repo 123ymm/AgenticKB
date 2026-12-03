@@ -100,6 +100,34 @@ async def _token(env) -> str:
 
 # ------------------------------------------------------------ 页面 CRUD
 
+async def test_schema_registers_and_reuses_custom_page_type(env):
+    url = f"/api/artifacts/{WID}/wiki/schema"
+    response = await env.client.get(url, params={"draft": True})
+    assert response.status_code == 200
+    draft = response.json()
+    schema = draft["schema"]
+    schema["page_types"].append({"key": "faq", "name": "故障问答", "blocks": [
+        {"key": "question", "name": "问题", "required": True},
+    ]})
+    payload = {"schema_json": schema, "expected_updated_at": draft["updated_at"]}
+    response = await env.client.put(url, json=payload)
+    assert response.status_code == 200
+    for title in ("问答一", "问答二"):
+        response = await env.client.put(
+            f"/api/artifacts/{WID}/wiki/page/{_hex(title)}",
+            json={"title": title, "page_type": "faq", "body_md": "# " + title},
+        )
+        assert response.status_code == 200
+        assert response.json()["page_type"] == "faq"
+    response = await env.client.get(url, params={"draft": True})
+    assert response.json()["schema"]["page_types"][-1]["key"] == "faq"
+    response = await env.client.put(url, json=payload)
+    assert response.status_code == 409
+    env.holder["user"] = _user("u-viewer")
+    response = await env.client.get(url, params={"draft": True})
+    assert response.status_code == 403
+
+
 async def test_page_crud_roundtrip_hex_chinese(env):
     """PUT 新建（page_key 缺省后端归一）→ GET hex 往返中文键 → PUT 更新 →
     DELETE → 404。"""
@@ -242,6 +270,7 @@ async def test_404_anti_probe_non_member(env):
 async def test_put_validation_422_loc(env):
     """422 定位断言：缺 title / 非法 page_type → loc=["body",字段]；非法 hex
     path → 422 invalid_page_key；专页缺必填键 → 422 invalid_frontmatter:字段。"""
+    env.wdb.schemas[WID] = (await env.wdb.get_schema(WID, draft=True))["schema"]
     r = await env.client.put(
         f"/api/artifacts/{WID}/wiki/page/{_hex('x')}", json={"body_md": "无标题"})
     assert r.status_code == 422
@@ -249,9 +278,15 @@ async def test_put_validation_422_loc(env):
 
     r = await env.client.put(
         f"/api/artifacts/{WID}/wiki/page/{_hex('x')}",
-        json={"title": "t", "page_type": "dashboard"})
+        json={"title": "t", "page_type": "Bad type"})
     assert r.status_code == 422
     assert r.json()["detail"][0]["loc"] == ["body", "page_type"]
+
+    r = await env.client.put(
+        f"/api/artifacts/{WID}/wiki/page/{_hex('x')}",
+        json={"title": "t", "page_type": "unregistered"})
+    assert r.status_code == 200
+    assert any(issue["code"] == "invalid_page_type" for issue in r.json()["diagnostics"])
 
     r = await env.client.put(
         f"/api/artifacts/{WID}/wiki/page/zz-not-hex",
@@ -262,15 +297,15 @@ async def test_put_validation_422_loc(env):
         f"/api/artifacts/{WID}/wiki/page/{_hex('矛盾')}",
         json={"title": "矛盾页", "page_type": "contradiction",
               "frontmatter": {"claim_b": "B", "severity": "low"}})
-    assert r.status_code == 422
-    assert "invalid_frontmatter:claim_a" in r.text
+    assert r.status_code == 200
+    assert any(issue.get("field_key") == "claim_a" for issue in r.json()["diagnostics"])
 
     # glossary 缺 term 同口径
     r = await env.client.put(
         f"/api/artifacts/{WID}/wiki/page/{_hex('词条')}",
         json={"title": "词条页", "page_type": "glossary", "frontmatter": {}})
-    assert r.status_code == 422
-    assert "invalid_frontmatter:term" in r.text
+    assert r.status_code == 200
+    assert any(issue.get("field_key") == "term" for issue in r.json()["diagnostics"])
 
 
 async def test_stale_token_maps_409(env):
@@ -382,13 +417,20 @@ async def test_pages_links_revision_envelope(env):
         f"/api/artifacts/{WID}/wiki/links", params={"draft": "true"})
     assert r.json()["revision"] == 0
 
-    # 显式历史 revision 原样回填（design 角色）——仅 pages 端点：links 路由
-    # 不收 revision 查询参数（FastAPI 静默丢弃后走 runtime，恰与 1 同值是
-    # 巧合而非契约，审查 #4 勘正删除——links 信封 revision 只随 draft/缺省
-    # 视图口径，见路由 docstring）。
+    # 第二次发布清除 A 的链接。历史链接仍来自对应版本。
+    await env.client.put(
+        f"/api/artifacts/{WID}/wiki/page/{_hex('A页')}", json={"title": "A页", "body_md": "新正文"})
+    await _publish(env)
     r = await env.client.get(
         f"/api/artifacts/{WID}/wiki/pages", params={"revision": 1})
     assert r.status_code == 200 and r.json()["revision"] == 1
+    r = await env.client.get(f"/api/artifacts/{WID}/wiki/links", params={"revision": 1})
+    assert r.status_code == 200 and r.json()["revision"] == 1 and len(r.json()["links"]) == 1
+    r = await env.client.get(f"/api/artifacts/{WID}/wiki/links")
+    assert r.json() == {"revision": 2, "links": []}
+    env.holder["user"] = _user("u-viewer")
+    r = await env.client.get(f"/api/artifacts/{WID}/wiki/links", params={"revision": 1})
+    assert r.status_code == 403
 
 
 async def test_status_endpoint(env):
@@ -664,7 +706,10 @@ async def test_toc_revision_history_and_null_fallback(env):
     assert r.status_code == 200, r.text
     assert r.json() == {
         "sections": [{"section_title": "S1", "page_keys": ["页A"]}],
-        "flat": False, "revision": 1}
+        "flat": False, "revision": 1, "format_version": 2, "nodes": r.json()["nodes"]}
+    legacy_nodes = r.json()["nodes"]
+    assert legacy_nodes[0]["title"] == "S1"
+    assert legacy_nodes[0]["children"][0]["page_key"] == "页A"
 
     r = await env.client.get(f"/api/artifacts/{WID}/wiki/toc",
                              params={"revision": 99})
@@ -679,14 +724,14 @@ async def test_toc_revision_history_and_null_fallback(env):
     assert r.status_code == 200, r.text
     assert r.json() == {
         "sections": [{"section_title": "S1", "page_keys": ["页A"]}],
-        "flat": False, "revision": 1}   # revision 视图形态（无 pages_total）
+        "flat": False, "revision": 1, "format_version": 2, "nodes": legacy_nodes}
 
     # 旧版快照回落：目录定版前发布的版本行无 toc → sections=[] flat=true
     env.wdb.revisions[WID][1]["schema_json"]["toc"] = None
     r = await env.client.get(f"/api/artifacts/{WID}/wiki/toc",
                              params={"revision": 1})
     assert r.status_code == 200, r.text
-    assert r.json() == {"sections": [], "flat": True, "revision": 1}
+    assert r.json() == {"sections": [], "flat": True, "revision": 1, "format_version": 2, "nodes": []}
 
 
 async def test_toc_put_lock_and_validation(env):

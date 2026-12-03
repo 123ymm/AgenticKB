@@ -63,7 +63,6 @@ migrations:
     path: core/20261116_012_kb_workspaces.sql
     mode: online_expand
     checksum: 23b850288210072dd2ef21a78d95050a1e6e465d742d4f415e7602d00521be89
-
   - id: core/20261124_013_asset_figure_caption_cache
     path: core/20261124_013_asset_figure_caption_cache.sql
     mode: online_expand
@@ -80,3 +79,13 @@ migrations:
     path: core/20261125_016_image_mime_snapshot.sql
     mode: online_expand
     checksum: 1d37d932f8d6a292b10c631c1d05bfa259f0dc28c12cf900512ed2c9d8613404
+  # PR#16 Wiki 升级两条：原分支编号 013/014 与上列 asset_core 侧 013~016
+  # 撞号，合并时重编号为 017/018（文件同名改号、内容未动，checksum 不变）。
+  - id: core/20261128_017_kb_wiki_draft_schemas
+    path: core/20261128_017_kb_wiki_draft_schemas.sql
+    mode: online_expand
+    checksum: 77eb47f6b19ae1e84b5cc0858578b4c185159fb77a80f53aec1bfea2178f3405
+  - id: core/20261202_018_kb_wiki_compile_pages
+    path: core/20261202_018_kb_wiki_compile_pages.sql
+    mode: online_expand
+    checksum: c671b99dd813e6adb0f8db137b67dbd364aafbe407549613413b48c542d14fef

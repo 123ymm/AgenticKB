@@ -33,7 +33,7 @@ WikiService/CompileService 同一 async_pool + _FlatTaskClient 压平 embedding
 3. 域撤销（66号 §11）：成员被移出域后制品读写全拒（直调服务不能绕过），
    钥匙开放子集随撤域静默收缩（子集不放大）。
 4. 保存闭环：toc PUT 乐观锁（stale→409/行存在缺令牌→409）；元信息 PATCH
-   即时生效；discard 不动 toc 行（设计决策：discard 只弃页草稿）。
+   即时生效；丢弃草稿时清理页和目录草稿。
 5. 异常闭环：并发发布冲突(409)、来源无权 404、编译失败态（status 可辨识）、
    投影 failed→reproject 幂等重建、vector 未就绪 status 口径（pending 计数）。
 """
@@ -61,7 +61,7 @@ from knowledge_mining.mining.kb.db import KbDB  # noqa: E402
 from knowledge_mining.mining.kb.db_artifacts import ArtifactDB  # noqa: E402
 from knowledge_mining.mining.kb.db_compile_inputs import CompileInputsDB  # noqa: E402
 from knowledge_mining.mining.kb.db_wiki import WikiDB  # noqa: E402
-from knowledge_mining.mining.kb.db_wiki_toc import derive_compile_toc  # noqa: E402
+from knowledge_mining.mining.kb.db_wiki_toc import derive_compile_toc, toc_view  # noqa: E402
 from knowledge_mining.mining.kb.deps import (  # noqa: E402
     get_artifact_db,
     get_artifact_service,
@@ -89,11 +89,14 @@ from knowledge_mining.mining.kb.services.wiki_service import (  # noqa: E402
     WikiService,
 )
 from knowledge_mining.tests.kb.test_wiki_acceptance import (  # noqa: E402
+    CORPUS_UNITS,
     _FlatTaskClient,
     _body,
     _drain_embeds,
-    _provenance,
+    _machine_page,
+    _source_body,
 )
+from knowledge_mining.tests.kb.test_wiki_db import _add_doc, _seed_build, _seed_kb  # noqa: E402
 from knowledge_mining.tests.kb.test_wiki_compile import (  # noqa: E402
     FakeGenerationClient,
 )
@@ -146,19 +149,6 @@ async def _make_wiki(env, user: dict | None = None) -> str:
     return art["artifact_id"]
 
 
-async def _machine_page(env, aid: str, *, page_key: str, title: str,
-                        ordinal: int, body: str | None = None) -> str:
-    """模拟编译产物直写 rev0（裁定同 test_wiki_acceptance：绕过完整编译
-    管线——其全链已有 test_wiki_compile.py 覆盖）。"""
-    text = body if body is not None else _body(title)
-    await env.wdb.upsert_page(
-        aid, page_key=page_key, title=title, page_type="topic",
-        frontmatter={"type": "topic", "aliases": [title]},
-        body_md=text, provenance=_provenance(), flags={},
-        ordinal=ordinal, origin="machine", updated_by="wiki_compile")
-    return text
-
-
 async def _seed_compile_toc(env, aid: str, confirmed: list[dict]) -> dict:
     """编译 completed 钩子的目录首落（Task 1.3 同款口径：真 derive_compile_toc
     派生 + upsert_draft_toc 跳锁整体替换——照 _seed_draft_toc 逐行语义）。"""
@@ -198,6 +188,10 @@ async def env(async_pool):
     app.dependency_overrides[get_artifact_service] = lambda: art_svc
     app.dependency_overrides[get_wiki_service] = lambda: wiki_svc
     transport = ASGITransport(app=app)
+    source_db, kb_id = await _seed_kb(async_pool)
+    doc_id = await _add_doc(source_db, kb_id)
+    snapshot = await _seed_build(async_pool, kb_id=kb_id, document_id=doc_id, units=len(CORPUS_UNITS))
+    source_ids = {unit: f"ru-{snapshot[:16]}-{index}" for index, unit in enumerate(CORPUS_UNITS)}
     try:
         async with AsyncClient(
                 transport=transport, base_url="http://test") as client:
@@ -207,6 +201,7 @@ async def env(async_pool):
                 key_owner=key_owner, foreign=foreign,
                 art_svc=art_svc, wiki_svc=wiki_svc, compile_svc=compile_svc,
                 key_svc=key_svc, client=client, holder=holder,
+                kb_id=kb_id, snapshot=snapshot, source_ids=source_ids,
             )
     finally:
         await _drain_embeds()
@@ -231,9 +226,15 @@ async def test_loop_wiki_toc_chain(env):
 
     # 编译 completed 落 draft toc（真派生；两页归一节）
     await env.wdb.ensure_draft(aid)
-    await _machine_page(env, aid, page_key="页A", title="页A", ordinal=1001,
-                        body=_body("页A") + "\n\n延伸阅读：[[页B]]")
-    await _machine_page(env, aid, page_key="页B", title="页B", ordinal=1002)
+    schema = await env.wdb.get_schema(aid, draft=True)
+    topic = next(item for item in schema["schema"]["page_types"] if item["key"] == "topic")
+    topic["blocks"] = []
+    await env.wdb.save_schema(aid, schema["schema"], expected_updated_at=schema["updated_at"],
+                              updated_by=env.owner["id"])
+    await env.wdb.upsert_page(aid, page_key="页A", title="页A", ordinal=1001,
+                              origin="machine", body_md="延伸阅读：[[页B]]")
+    await env.wdb.upsert_page(aid, page_key="页B", title="页B", ordinal=1002,
+                              origin="machine", body_md="页 B 正文")
     toc_row = await _seed_compile_toc(
         env, aid, [{"section_title": "云核词条",
                     "page_hints": [{"title": "页A"}, {"title": "页B"}]}])
@@ -243,8 +244,7 @@ async def test_loop_wiki_toc_chain(env):
     # 改内容供 diff）+ 断链制造（删 页B → 页A→页B 边落 broken）
     await env.wiki_svc.upsert_page(
         env.owner, aid, page_key="页A", title="页A",
-        body_md="> 人工摘要。\n\n## 核心事实\n- 人工修订事实 [[src:u0]]\n\n"
-                "延伸阅读：[[页B]]",
+        body_md="> 人工摘要。\n\n延伸阅读：[[页B]]",
         expected_updated_at=await _token(env, aid))
     await env.wiki_svc.delete_page(
         env.owner, aid, page_key="页B", expected_updated_at=await _token(env, aid))
@@ -252,12 +252,27 @@ async def test_loop_wiki_toc_chain(env):
         user=env.owner, artifact_id=aid, page_key="页A", draft=True)
     assert links == [{"from_page": "页A", "to_page": "页B",
                       "anchor_text": "", "status": "broken"}]
+    preview = await env.client.get(f"/api/artifacts/{aid}/wiki/validation")
+    assert preview.status_code == 200
+    issue = next(d for d in preview.json()["diagnostics"] if d["code"] == "wiki_link_not_found")
+    assert issue["page_title"] == "页A" and issue["line"] == 3
+    blocked = await env.client.post(f"/api/artifacts/{aid}/publish", json={})
+    assert blocked.status_code == 409
+    assert issue in blocked.json()["detail"]["diagnostics"]
+    assert await env.adb.get_revision(aid, 1) is None
+    await env.wiki_svc.upsert_page(
+        env.owner, aid, page_key="页A", title="页A", body_md="> 人工摘要。",
+        expected_updated_at=await _token(env, aid))
 
-    # save_toc 编辑（把死键 页B 剔出目录——页键存在性写入面）
+    # 删除页B已在同一事务移除叶节点。目录编辑继续使用删除后的令牌。
+    after_delete = await env.wdb.get_draft_toc(aid)
+    assert toc_view(after_delete["toc"])["sections"] == [
+        {"section_title": "云核词条", "page_keys": ["页A"]}]
+    assert after_delete["updated_at"] != toc_row["updated_at"]
     row = await env.wiki_svc.save_toc(
         user=env.owner, artifact_id=aid,
         toc={"sections": [{"section_title": "云核词条", "page_keys": ["页A"]}]},
-        expected_updated_at=toc_row["updated_at"])
+        expected_updated_at=after_delete["updated_at"])
     assert row["toc"]["sections"] == [
         {"section_title": "云核词条", "page_keys": ["页A"]}]
 
@@ -272,7 +287,7 @@ async def test_loop_wiki_toc_chain(env):
         expected_updated_at=await _token(env, aid))
     assert result["revision"] == 1 and result["row_count"] == 1
     rev1 = await env.adb.get_revision(aid, 1)
-    frozen = rev1["schema_json"]["toc"]
+    frozen = toc_view(rev1["schema_json"]["toc"])
     # 定版断言：节标题 + 页键 + 无死键（covered == 全部页面键）
     assert frozen["sections"] == [
         {"section_title": "云核词条", "page_keys": ["页A"]}]
@@ -281,7 +296,7 @@ async def test_loop_wiki_toc_chain(env):
     assert covered == all_keys and len(set(covered)) == len(covered)
 
     # 人工再改页 → 页级 diff 内容（body hunks + 字段 old/new）
-    new_body = "> 人工摘要二。\n\n## 核心事实\n- 二次修订事实 [[src:u0]]"
+    new_body = "> 人工摘要二。\n\n## 核心事实\n- 二次修订事实"
     await env.wiki_svc.upsert_page(
         env.owner, aid, page_key="页A", title="页A", body_md=new_body,
         expected_updated_at=await _token(env, aid))
@@ -292,7 +307,7 @@ async def test_loop_wiki_toc_chain(env):
     assert change["page_key"] == "页A"
     body = change["changes"]["body_md"]
     assert body["new_preview"] == new_body
-    assert any(h.startswith("@@ -1,") for h in body["diff_hunks"])
+    assert any(h.startswith("@@ -1") for h in body["diff_hunks"])
     assert any(h.startswith("-") and "人工摘要。" in h for h in body["diff_hunks"])
     assert any(h.startswith("+") and "二次修订" in h for h in body["diff_hunks"])
 
@@ -304,6 +319,9 @@ async def test_loop_wiki_toc_chain(env):
     hist = await env.wiki_svc.toc(
         user=env.owner, artifact_id=aid, revision=1)
     assert hist["sections"] == frozen["sections"]
+    historical_schema = await env.wiki_svc.schema(env.owner, aid, revision=1)
+    assert historical_schema["schema"] == rev1["schema_json"]["wiki_schema"]
+    assert historical_schema["editable"] is False
 
     # 搜索转发桩：artifact_ref 口径（REF_PREFIX+DB id）+ domain/username 透传
     forward = _StubForward()
@@ -467,10 +485,10 @@ async def test_loop_domain_revocation(env):
 
 async def test_loop_save_semantics(env):
     """保存闭环：toc PUT 乐观锁（stale→409 / 行存在缺令牌→409，路由级）；
-    元信息 PATCH 即时生效；discard 只弃页草稿、不动 toc 行。"""
+    元信息 PATCH 即时生效；丢弃草稿时清理目录和页面。"""
     aid = await _make_wiki(env)
     await env.wdb.ensure_draft(aid)
-    await _machine_page(env, aid, page_key="页A", title="页A", ordinal=1001)
+    await env.wdb.upsert_page(aid, page_key="页A", title="页A", ordinal=1001)
     toc_row = await _seed_compile_toc(
         env, aid, [{"section_title": "云核词条",
                     "page_hints": [{"title": "页A"}]}])
@@ -502,13 +520,12 @@ async def test_loop_save_semantics(env):
     assert r.status_code == 200
     assert (await env.adb.get_artifact(aid))["description"] == "统一界面验收制品"
 
-    # discard：页草稿清空，toc 行不动（设计决策：discard 只弃页草稿）
+    # 同一个草稿中的目录和页面一起丢弃。
     await env.art_svc.discard_draft(
         user=env.owner, artifact_id=aid,
         expected_updated_at=await _token(env, aid))
     assert await env.wdb.count_pages(aid, 0) == 0
-    row = await env.wdb.get_draft_toc(aid)
-    assert row is not None and row["toc"]["sections"][0]["section_title"] == "第二节"
+    assert await env.wdb.get_draft_toc(aid) is None
 
 
 # --------------------------------------------------- 闭环5：异常
@@ -523,7 +540,7 @@ async def test_loop_concurrent_publish_conflict(env):
     # 并发面：另一写者抢先写页推进制品令牌（乐观锁对象=制品行 updated_at）
     await env.wiki_svc.upsert_page(
         env.owner, aid, page_key="页A", title="页A",
-        body_md=_body("页A", ("u0",)), expected_updated_at=stale)
+        body_md=_source_body(env, _body("页A", ("u0",))), expected_updated_at=stale)
     with pytest.raises(StaleArtifact):
         await env.art_svc.publish(
             user=env.owner, artifact_id=aid, change_summary="stale",

@@ -8,53 +8,26 @@ service 转出、WikiLifecycle.publish 复用——仅 kind=wiki 走该路径）
 from __future__ import annotations
 
 import logging
-import re
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from knowledge_mining.mining.kb.db_wiki import WikiError, normalize_page_key
+from knowledge_mining.mining.kb.wiki_markdown import wiki_references
+from knowledge_mining.mining.kb.wiki_validation import (
+    density_streak, wiki_diagnostic_messages,
+)
 
 logger = logging.getLogger(__name__)
-
-#: 密度告警阈值（63号 §4.4：连续 ≥3 事实句无引用）。
-DENSITY_STREAK = 3
 
 #: 专页数量上限（术语 30 / 待解 20——超出截断记 stats）。
 GLOSSARY_CAP = 30
 OPEN_QUESTION_CAP = 20
 
-#: 行内引用标记 ``[[src:representation_id]]``（与 db_wiki._WIKI_LINK_RE 的
-#: src 跳过口径互补——本模块专抽 src 形态做存在性校验）。
-_SRC_REF_RE = re.compile(r"\[\[src:([^\[\]]+)\]\]")
-
-
 def extract_src_refs(body_md: str) -> list[str]:
-    """抽正文行内引用 ``[[src:id]]`` → 去重保序 id 列表（存在性校验素材）。"""
-    seen: set[str] = set()
-    out: list[str] = []
-    for m in _SRC_REF_RE.finditer(body_md or ""):
-        rid = m.group(1).strip()
-        if rid and rid not in seen:
-            seen.add(rid)
-            out.append(rid)
-    return out
-
-
-def density_streak(body_md: str) -> bool:
-    """密度 lint（§4.4）：连续 ≥DENSITY_STREAK 个 ``- `` 事实行无 ``[[src:`` →
-    True。非列表非空行（标题等）打断连续段；空行不打断（markdown 同列表）。"""
-    streak = 0
-    for line in (body_md or "").split("\n"):
-        stripped = line.strip()
-        if stripped.startswith("- "):
-            if "[[src:" in stripped:
-                streak = 0
-            else:
-                streak += 1
-                if streak >= DENSITY_STREAK:
-                    return True
-        elif stripped:
-            streak = 0
-    return False
+    return list(dict.fromkeys(
+        target[4:].strip() for target, _, _ in wiki_references(body_md)
+        if target.startswith("src:")
+    ))
 
 
 def toc_validation_error(obj: Any) -> str | None:
@@ -274,57 +247,9 @@ def tags_from_label(label: str, fallback: str) -> list[str]:
 async def validate_pages_for_publish(
     wdb: Any, artifact_id: str,
 ) -> tuple[list[str], list[str]]:
-    """发布前对 rev0 全页的确定性校验（决策7；WikiLifecycle.publish 复用）。
-
-    返回 (blocking, warnings)：
-    - 任何页行内 ``[[src:]]`` 悬空（∉ 该页 provenance unit_ids ∪ 全 rev0
-      provenance 并集）→ blocking（§4.4 铁律：LLM 只复核不判存在性）。
-      **悬空口径分层（审查 F3+Minor）**：编译期（page_flags）用页簇成员
-      并集（严，与 provenance 记账同口径——跨簇引用编译期即捕获）；本函数
-      收窄到 rev0 provenance 并集——发布时拿不到编译语料/簇账，rev0 内证
-      有据即放行（err-safe 方向为放行），有意分层非不一致；
-    - machine **topic** 页 provenance 空 → blocking（机器可查来源账硬性）；
-    - manual 页 provenance 空 → warning（记录偏差：设计「硬性」降警告——批次2
-      编辑器无 provenance 录入 UI，硬阻断封死人工页发布路径；补录入 UI 后可
-      收紧）；
-    - 密度（连续 ≥3 事实句无引用）→ warning（告警不阻断）；
-    - 专页宽免：contradiction/open_question/glossary 的 machine 页不参与
-      provenance 门（来源账在 frontmatter source_a/source_b/
-      definition_source）。contradiction 页的 provenance 取双方来源页并集，
-      通常非空但来源页自身无 provenance 时可为空——一律按专页宽免处理，
-      不做非空断言。
-    """
-    blocking: list[str] = []
-    warnings: list[str] = []
-    listing = await wdb.list_pages(artifact_id, revision=0)
-    pages: list[dict[str, Any]] = []
-    for meta in listing:
-        page = await wdb.get_page(artifact_id, 0, str(meta["page_key"]))
-        if page is not None:
-            pages.append(page)
-    union_ids: set[str] = set()
-    for page in pages:
-        for entry in page.get("provenance") or []:
-            if isinstance(entry, dict):
-                union_ids.update(
-                    str(u) for u in (entry.get("unit_ids") or []))
-    for page in pages:
-        key = str(page.get("page_key") or "")
-        origin = str(page.get("origin") or "")
-        page_type = str(page.get("page_type") or "topic")
-        provenance = page.get("provenance") or []
-        body = str(page.get("body_md") or "")
-        dangling = [r for r in extract_src_refs(body) if r not in union_ids]
-        if dangling:
-            blocking.append(f"{key}: 悬空引用 {dangling[:5]}")
-        if page_type == "topic":
-            if origin == "machine" and not provenance:
-                blocking.append(f"{key}: machine 页 provenance 缺失")
-            elif origin == "manual" and not provenance:
-                warnings.append(f"{key}: 人工页未登记 provenance")
-        if density_streak(body):
-            warnings.append(f"{key}: 密度告警（连续≥3 事实句无引用）")
-    return blocking, warnings
+    """Present the shared publication diagnostics in the legacy string format."""
+    issues = await wdb.draft_diagnostics(artifact_id)
+    return wiki_diagnostic_messages(issues, "error"), wiki_diagnostic_messages(issues, "warning")
 
 
 # ------------------------------------------------- 页写与专页生成（模板）
@@ -334,25 +259,50 @@ _ORDINAL_CONTRADICTION = 910000
 _ORDINAL_OPEN_QUESTION = 920000
 _ORDINAL_GLOSSARY = 930000
 
+_READ_BASELINE = object()
+PageStager = Callable[[dict[str, Any]], Awaitable[str]]
+
 
 async def write_machine_page(
     wdb: Any, artifact_id: str, *, page_key: str, title: str,
     page_type: str, frontmatter: dict[str, Any], body_md: str,
     provenance: list[Any], flags: dict[str, Any], ordinal: int, user: str,
+    preserve_existing: bool = False,
+    compile_batch_id: str | None = None,
+    baseline: Any = _READ_BASELINE,
+    stage_page: PageStager | None = None,
 ) -> str:
-    """origin 保护写（§3.2）：rev0 同键 manual → 'conflict'（不碰）；否则
-    machine UPSERT（覆盖旧 machine 页=重编译语义）。expected_updated_at 恒
-    None（跳比对仍 touch——批次2 已核实的编译口径）。"""
-    existing = await wdb.get_page(artifact_id, 0, page_key)
+    """保留同键人工页，暂存已有机器页的编译建议，新页直接写入草稿。"""
+    if stage_page is not None:
+        return await stage_page({
+            "page_key": page_key, "title": title, "page_type": page_type, "frontmatter": frontmatter,
+            "body_md": body_md, "provenance": provenance, "flags": flags, "ordinal": ordinal,
+        })
+    existing = await wdb.get_page(artifact_id, 0, page_key) if baseline is _READ_BASELINE else baseline
     if existing is not None and str(existing.get("origin") or "") == "manual":
         return "conflict"
-    await wdb.upsert_page(
-        artifact_id, page_key=page_key, title=title,
-        page_type=page_type, frontmatter=frontmatter,
-        body_md=body_md, provenance=provenance, flags=flags,
-        ordinal=ordinal, origin="machine", updated_by=user,
-        expected_updated_at=None,
-    )
+    if existing is not None and compile_batch_id is not None:
+        return await wdb.stage_page_candidate(artifact_id, compile_batch_id, page_key, existing["updated_at"], {
+            "title": title, "page_type": page_type, "frontmatter": frontmatter,
+            "body_md": body_md, "provenance": provenance, "flags": flags,
+        })
+    if preserve_existing and existing is not None:
+        return "reused"
+    options = {"insert_only": True} if preserve_existing or compile_batch_id is not None else {}
+    if compile_batch_id is not None:
+        options["compile_batch_id"] = compile_batch_id
+    try:
+        await wdb.upsert_page(
+            artifact_id, page_key=page_key, title=title,
+            page_type=page_type, frontmatter=frontmatter,
+            body_md=body_md, provenance=provenance, flags=flags,
+            ordinal=ordinal, origin="machine", updated_by=user,
+            expected_updated_at=None, **options,
+        )
+    except WikiError as exc:
+        if (preserve_existing or compile_batch_id is not None) and exc.code == "stale_artifact":
+            return "conflict"
+        raise
     return "written"
 
 
@@ -361,7 +311,10 @@ async def write_derived_pages(
     glossary: list[dict[str, Any]],
     open_questions: list[dict[str, Any]],
     provenance_by_key: dict[str, list[Any]],
-    written: list[dict[str, Any]],
+    written: list[dict[str, Any]], *, preserve_existing: bool = False,
+    glossary_limit: int = GLOSSARY_CAP, question_limit: int = OPEN_QUESTION_CAP,
+    compile_batch_id: str | None = None,
+    stage_page: PageStager | None = None,
 ) -> dict[str, Any]:
     """专页生成（代码模板非逐页 LLM）：contradiction（质量步）/open_question
     （质量缺口+prepare 问题合并，cap 20）/glossary（prepare 术语表，cap 30）。
@@ -375,6 +328,10 @@ async def write_derived_pages(
     open_question_pages = 0
     glossary_pages = 0
     conflicts_note: list[str] = []   # 专页撞 manual 键跳过（计数不阻断）
+    question_conflicts = 0
+    glossary_conflicts = 0
+    candidate_count = 0
+    candidate_failures = []
 
     for entry in quality.get("contradictions") or []:
         if not isinstance(entry, dict):
@@ -411,12 +368,16 @@ async def write_derived_pages(
                 list(provenance_by_key.get(key_a) or [])
                 + list(provenance_by_key.get(key_b) or [])),
             flags={}, ordinal=_ORDINAL_CONTRADICTION + contradictions,
-            user=user,
+            user=user, preserve_existing=preserve_existing, compile_batch_id=compile_batch_id, stage_page=stage_page,
         )
         if outcome == "written":
             contradictions += 1
-        else:
+        elif outcome == "conflict":
             conflicts_note.append(title)
+        elif outcome == "candidate":
+            candidate_count += 1
+        elif outcome == "candidate_too_large":
+            candidate_failures.append(title)
 
     # 待解页：质量缺口在前 + prepare 开放问题在后，cap 合计 20
     merged_questions: list[dict[str, str]] = []
@@ -433,8 +394,8 @@ async def write_derived_pages(
                 "question": question,
                 "context": str(item.get("why") or "").strip(),
             })
-    questions_dropped = max(0, len(merged_questions) - OPEN_QUESTION_CAP)
-    for item in merged_questions[:OPEN_QUESTION_CAP]:
+    questions_dropped = max(0, len(merged_questions) - question_limit)
+    for item in merged_questions[:question_limit]:
         question = item["question"]
         if not question.rstrip().endswith(("?", "？")):
             question = question.rstrip() + "？"
@@ -454,19 +415,23 @@ async def write_derived_pages(
             },
             body_md=body, provenance=[], flags={},
             ordinal=_ORDINAL_OPEN_QUESTION + open_question_pages, user=user,
+            preserve_existing=preserve_existing, compile_batch_id=compile_batch_id, stage_page=stage_page,
         )
         if outcome == "written":
             open_question_pages += 1
-        else:
+        elif outcome == "conflict":
             conflicts_note.append(title)
+            question_conflicts += 1
+        elif outcome == "candidate":
+            candidate_count += 1
+        elif outcome == "candidate_too_large":
+            candidate_failures.append(title)
 
     # 术语页：prepare 术语表逐条，cap 30
-    glossary_dropped = max(0, len(glossary) - GLOSSARY_CAP)
-    for item in glossary[:GLOSSARY_CAP]:
+    valid_glossary = [item for item in glossary if str(item.get("term") or "").strip()]
+    glossary_dropped = max(0, len(valid_glossary) - glossary_limit)
+    for item in valid_glossary[:glossary_limit]:
         term = str(item.get("term") or "").strip()
-        if not term:
-            glossary_dropped += 1
-            continue
         hint = str(item.get("definition_hint") or "").strip()
         title = f"术语-{term}"
         body = (
@@ -483,11 +448,17 @@ async def write_derived_pages(
             },
             body_md=body, provenance=[], flags={},
             ordinal=_ORDINAL_GLOSSARY + glossary_pages, user=user,
+            preserve_existing=preserve_existing, compile_batch_id=compile_batch_id, stage_page=stage_page,
         )
         if outcome == "written":
             glossary_pages += 1
-        else:
+        elif outcome == "conflict":
             conflicts_note.append(title)
+            glossary_conflicts += 1
+        elif outcome == "candidate":
+            candidate_count += 1
+        elif outcome == "candidate_too_large":
+            candidate_failures.append(title)
 
     if conflicts_note:
         logger.info("wiki 专页撞 manual 键跳过 artifact=%s pages=%s",
@@ -498,4 +469,11 @@ async def write_derived_pages(
         "open_questions_dropped": questions_dropped,
         "glossary_pages": glossary_pages,
         "glossary_dropped": glossary_dropped,
+        "glossary_limit": glossary_limit,
+        "open_question_limit": question_limit,
+        "glossary_conflicts": glossary_conflicts,
+        "open_question_conflicts": question_conflicts,
+        "special_page_candidates": candidate_count,
+        "special_page_candidate_failures": candidate_failures,
+        "special_page_conflicts": conflicts_note,
     }

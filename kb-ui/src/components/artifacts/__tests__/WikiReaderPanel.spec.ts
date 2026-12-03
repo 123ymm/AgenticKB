@@ -6,6 +6,7 @@ const state = vi.hoisted(() => ({
   api: {
     listWikiPages: vi.fn(),
     getWikiPage: vi.fn(),
+    getWikiSchema: vi.fn(),
     listWikiLinks: vi.fn(),
     searchWiki: vi.fn(),
     getWikiToc: vi.fn(),
@@ -36,6 +37,7 @@ vi.mock('element-plus', () => ({
 }))
 
 import WikiReaderPanel from '../WikiReaderPanel.vue'
+import WikiBodyEditor from '../WikiBodyEditor.vue'
 import WikiGraphCanvas from '../WikiGraphCanvas.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import type {
@@ -58,9 +60,9 @@ interface ReaderVm {
   startEditBody: () => void
   saveBody: () => Promise<void>
   startNewPage: () => void
-  removePage: (meta: WikiPageMeta) => Promise<void>
-  onDragStart: (key: string) => void
-  moveDraggedTo: (sectionIndex: number, insertAt: number) => void
+  saveProps: () => Promise<void>
+  propsForm: { title: string; pageType: string }
+  pageTypeOptions: { value: string; label: string }[]
   saveToc: () => Promise<void>
   tocDirty: boolean
 }
@@ -102,12 +104,13 @@ const inLinks: WikiLink[] = [
   { from_page: 'home', to_page: 'glossary-mop', anchor_text: '术语', status: 'valid' },
 ]
 
-function mountReader(canWrite = false): VueWrapper {
+function mountReader(canWrite = false, revision?: number): VueWrapper {
   return shallowMount(WikiReaderPanel, {
-    props: { artifactId: 'art-1', canWrite },
+    props: { artifactId: 'art-1', canWrite, revision },
     global: {
       // el-dialog 桩渲染默认+footer 插槽（Q01 溯源弹层内容可达）
       stubs: {
+        WikiDirectoryTree: false,
         ElDialog: {
           // 不硬编码 data-test——组件上的 data-test 经 attrs 透传到各自桩根
           template: '<div class="el-dialog-stub"><slot /><slot name="footer" /></div>',
@@ -120,6 +123,7 @@ function mountReader(canWrite = false): VueWrapper {
 beforeEach(() => {
   // D03.1 信封形态：{revision, pages}（清单只消费 pages）
   state.api.listWikiPages.mockReset().mockResolvedValue({ revision: 3, pages: metaPages })
+  state.api.getWikiSchema.mockReset().mockResolvedValue(null)
   state.api.getWikiPage.mockReset().mockImplementation(
     (_id: string, key: string) => Promise.resolve(key === 'home' ? homePage : glossaryPage))
   // D03.1 信封形态：{revision, links}（侧栏只消费 links）
@@ -149,6 +153,51 @@ beforeEach(() => {
 })
 
 describe('WikiReaderPanel', () => {
+  it('loads a historical directory, page, links and schema from the same version', async () => {
+    const wrapper = mountReader(false, 3)
+    await flushPromises()
+    const view = { revision: 3 }
+    expect(state.api.listWikiPages).toHaveBeenCalledWith('art-1', view)
+    expect(state.api.listWikiLinks).toHaveBeenCalledWith('art-1', view)
+    expect(state.api.getWikiToc).toHaveBeenCalledWith('art-1', view)
+    expect(state.api.getWikiSchema).toHaveBeenCalledWith('art-1', view)
+    expect(state.api.getWikiPage).toHaveBeenCalledWith('art-1', 'glossary-mop', view)
+    expect(wrapper.find('[data-test="wiki-new-page"]').exists()).toBe(false)
+  })
+
+  it('focuses the Markdown line reported by the publish preflight', async () => {
+    const wrapper = shallowMount(WikiBodyEditor, {
+      props: { artifactId: 'art-1', modelValue: '# 标题\n\n第二段含 [[断链]]\n', pageType: 'topic', targets: [], defined: true },
+      attachTo: document.body,
+    })
+    await wrapper.vm.focusDiagnostic({ code: 'wiki_link_not_found', severity: 'error', line: 3, message: '链接失效' })
+    const input = wrapper.get<HTMLTextAreaElement>('textarea').element
+    expect(document.activeElement).toBe(input)
+    expect(input.value.slice(input.selectionStart, input.selectionEnd)).toBe('第二段含 [[断链]]')
+    wrapper.unmount()
+  })
+
+  it('loads custom types from the page revision and sends the chosen key when creating a page', async () => {
+    state.api.getWikiSchema.mockResolvedValue({
+      revision: 3, schema: {
+        schema_format_version: 1,
+        page_types: [{ key: 'topic', name: '主题页' }, { key: 'faq', name: '故障问答' }],
+      },
+    })
+    const wrapper = mountReader(true)
+    await flushPromises()
+    const vm = wrapper.vm as unknown as ReaderVm
+    expect(vm.pageTypeOptions).toContainEqual({ value: 'faq', label: '故障问答' })
+    vm.startNewPage()
+    vm.propsForm.title = '电源告警'
+    vm.propsForm.pageType = 'faq'
+    await vm.saveProps()
+    expect(state.api.upsertWikiPage).toHaveBeenCalledWith('art-1', '电源告警', expect.objectContaining({
+      page_type: 'faq',
+      title: '电源告警',
+    }))
+  })
+
   it('目录按 ordinal 排序、自动加载第一页并渲染正文（运行态 draft=false）', async () => {
     const wrapper = mountReader()
     await flushPromises()
@@ -525,6 +574,21 @@ describe('WikiReaderPanel 溯源回原文（Q01）', () => {
     expect(state.routerPush).toHaveBeenCalledWith('/kb/kb-1')
   })
 
+  it('正文的独立来源条目打开原文', async () => {
+    state.api.getWikiPage.mockResolvedValueOnce({
+      ...glossaryPage, body_md: `${glossaryPage.body_md}\n\n## 来源\n\n- [[src:unit-9]]`,
+    })
+    state.api.getWikiUnitSource.mockResolvedValueOnce(unitSource)
+    const wrapper = mountReader()
+    await flushPromises()
+
+    await wrapper.get('button.wiki-src-entry[data-unit-id="unit-9"]').trigger('click')
+    await flushPromises()
+    expect(state.api.getWikiUnitSource).toHaveBeenCalledWith('art-1', 'unit-9')
+    expect(wrapper.get('[data-test="wiki-unit-source-dialog"]').text()).toContain('MOP 是移动对外门户')
+    expect(state.clipboard.writeText).not.toHaveBeenCalled()
+  })
+
   it('无权/失效（404 unit_not_found 同面）→ 弹层显示后端文案，不崩不白屏', async () => {
     state.apiErrorDetail.mockResolvedValueOnce('来源单元不存在或无权限访问')
     state.api.getWikiUnitSource.mockRejectedValueOnce({
@@ -585,10 +649,11 @@ describe('WikiReaderPanel 设计态（统一视图写入口）', () => {
     expect(wrapper.find('[data-test="wiki-reader-body"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="wiki-body-editor"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="wiki-edit-body"]').exists()).toBe(true)
-    // 目录写入口：新建页/新增节/删除页；拖拽开启（draggable）
+    // 目录保留新建与拖动，行内操作从侧栏移除。
     expect(wrapper.find('[data-test="wiki-new-page"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="wiki-toc-add-section"]').exists()).toBe(true)
-    expect(wrapper.findAll('[data-test="wiki-reader-toc-item"]')[0].attributes('draggable')).toBe('true')
+    expect(wrapper.find('[data-node-id][draggable="true"]').exists()).toBe(true)
+    expect(wrapper.find('.wiki-reader__toc [data-test="wiki-page-delete"]').exists()).toBe(false)
   })
 
   it('编辑正文：进入 markdown 编辑态 → upsert 整页（属性沿用）→ 刷新回阅读', async () => {
@@ -599,7 +664,7 @@ describe('WikiReaderPanel 设计态（统一视图写入口）', () => {
 
     vm.startEditBody()
     await flushPromises()
-    expect(wrapper.find('[data-test="wiki-body-editor"]').exists()).toBe(true)
+    expect(wrapper.findComponent(WikiBodyEditor).exists()).toBe(true)
 
     vm.editBody = '# 改后的正文'
     await vm.saveBody()
@@ -667,12 +732,13 @@ describe('WikiReaderPanel 设计态（统一视图写入口）', () => {
     }))
   })
 
-  it('删除页：确认后删除并刷新清单', async () => {
+  it('从页面属性删除页面，确认后刷新清单', async () => {
     const wrapper = mountReader(true)
     await flushPromises()
-    const vm = wrapper.vm as unknown as ReaderVm
-
-    await vm.removePage(metaPages[0])   // 删首页
+    await wrapper.findAll('[data-test="wiki-reader-toc-item"]')[1].trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test="wiki-page-props"]').trigger('click')
+    await wrapper.get('[data-test="wiki-page-delete"]').trigger('click')
     await flushPromises()
 
     expect(state.api.deleteWikiPage).toHaveBeenCalledWith('art-1', 'home', undefined)
@@ -680,7 +746,7 @@ describe('WikiReaderPanel 设计态（统一视图写入口）', () => {
     expect(state.api.listWikiPages).toHaveBeenCalledTimes(2)   // 删除后刷新
   })
 
-  it('目录拖拽调整：拖到目标节目标位 → dirty → 保存 PUT 节构', async () => {
+  it('拖动页面到分组内，保存节点 ID 和页面键', async () => {
     state.api.getWikiToc.mockResolvedValueOnce({
       sections: [
         { section_title: '基础', page_keys: ['glossary-mop'] },
@@ -692,9 +758,17 @@ describe('WikiReaderPanel 设计态（统一视图写入口）', () => {
     await flushPromises()
     const vm = wrapper.vm as unknown as ReaderVm
 
-    // glossary-mop 从「基础」拖到「进阶」尾部（节 1，位 1）
-    vm.onDragStart('glossary-mop')
-    vm.moveDraggedTo(1, 1)
+    const moved = wrapper.get('[data-node-id="legacy-page-0-0"]')
+    const target = wrapper.get('[data-node-id="legacy-group-1"]')
+    expect(wrapper.find('.directory-tree__action').exists()).toBe(false)
+    expect(wrapper.find('.directory-tree__moves').exists()).toBe(false)
+    const dragData = new Map<string, string>()
+    const dataTransfer = {
+      setData: (key: string, value: string) => dragData.set(key, value),
+      getData: (key: string) => dragData.get(key),
+    }
+    await moved.trigger('dragstart', { dataTransfer })
+    await target.trigger('drop', { dataTransfer, clientY: 0.5 })
     await flushPromises()
     expect(vm.tocDirty).toBe(true)
     expect(wrapper.find('[data-test="wiki-toc-save"]').exists()).toBe(true)
@@ -702,9 +776,13 @@ describe('WikiReaderPanel 设计态（统一视图写入口）', () => {
     await vm.saveToc()
     await flushPromises()
     expect(state.api.saveWikiToc).toHaveBeenCalledWith('art-1', {
-      sections: [
-        { section_title: '基础', page_keys: [] },
-        { section_title: '进阶', page_keys: ['home', 'glossary-mop'] },
+      format_version: 2,
+      nodes: [
+        { type: 'group', node_id: 'legacy-group-0', title: '基础', children: [] },
+        { type: 'group', node_id: 'legacy-group-1', title: '进阶', children: [
+          { type: 'page', node_id: 'legacy-page-1-0', page_key: 'home' },
+          { type: 'page', node_id: 'legacy-page-0-0', page_key: 'glossary-mop' },
+        ] },
       ],
       expected_updated_at: 'toc-tok-1',
     })

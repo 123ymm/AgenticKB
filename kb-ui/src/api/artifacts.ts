@@ -22,20 +22,34 @@ import type {
   PreviewEnvelope,
   PublishResult,
   RevisionInfo,
+  WikiBlockAssignment,
+  WikiBodyLayout,
   WikiCompileStatus,
   WikiDiffResult,
+  WikiDiagnostic,
   WikiLinksEnvelope,
   WikiPage,
   WikiPageType,
   WikiPagesEnvelope,
   WikiReprojectResult,
+  WikiSchemaDefinition,
+  WikiSchemaEnvelope,
   WikiSearchResult,
   WikiSource,
   WikiStatus,
+  WikiCandidateLeaf,
+  WikiCandidatePayload,
+  WikiPageCandidateSummary,
+  WikiPageCandidateDetail,
+  WikiCompileAction,
+  WikiCompileSettings,
+  WikiCompileStagePayload,
+  WikiTocLeaf,
   WikiTocPutPayload,
   WikiTocSection,
   WikiTocSnapshot,
   WikiTocSnapshotResolved,
+  WikiTocTree,
   WikiUnitSource,
 } from '@/types/artifacts'
 
@@ -391,13 +405,56 @@ export function useArtifactsApi() {
      * 信封含 revision（D03.1 混版判定，口径同 listWikiPages）。 */
     async listWikiLinks(
       artifactId: string,
-      params?: { page_key?: string; direction?: 'out' | 'in'; draft?: boolean },
+      params?: { page_key?: string; direction?: 'out' | 'in'; draft?: boolean; revision?: number },
     ): Promise<WikiLinksEnvelope> {
       const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/links`, { params })
       return data
     },
 
     /** units embedding 进度（运行态信息，viewer+ 可读）。 */
+    async getWikiSchema(
+      artifactId: string, params?: { draft?: boolean; revision?: number },
+    ): Promise<WikiSchemaEnvelope> {
+      const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/schema`, { params })
+      return data
+    },
+
+    async saveWikiSchema(
+      artifactId: string, schema: WikiSchemaDefinition, expectedUpdatedAt: string,
+    ): Promise<WikiSchemaEnvelope> {
+      const { data } = await client.put(`/api/artifacts/${artifactId}/wiki/schema`, {
+        schema_json: schema,
+        expected_updated_at: expectedUpdatedAt,
+      })
+      return data
+    },
+
+    async getWikiBodyLayout(
+      artifactId: string, payload: {
+        body_md: string
+        page_type: WikiPageType
+        assignments?: WikiBlockAssignment[]
+        append_block?: string
+      },
+    ): Promise<WikiBodyLayout> {
+      const { data } = await client.post(`/api/artifacts/${artifactId}/wiki/body-layout`, payload)
+      return data
+    },
+
+    async getWikiDiagnostics(artifactId: string): Promise<WikiDiagnostic[]> {
+      const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/validation`)
+      return data.diagnostics
+    },
+
+    async downloadWikiMarkdown(
+      artifactId: string, pageKey: string, params: { draft?: boolean; revision?: number },
+    ): Promise<string> {
+      const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/page/${encodePageKey(pageKey)}/markdown`, {
+        params, responseType: 'text',
+      })
+      return data
+    },
+
     async getWikiStatus(artifactId: string): Promise<WikiStatus> {
       const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/status`)
       return data
@@ -465,7 +522,7 @@ export function useArtifactsApi() {
       updated_at: string
       updated_by: string
       /** 后端 RETURNING 附带的归一形态目录（可选消费）。 */
-      toc?: { sections: WikiTocSnapshotResolved[] }
+      toc?: WikiTocTree<WikiTocLeaf> | { sections: WikiTocSnapshotResolved[] }
     }> {
       const { data } = await client.put(`/api/artifacts/${artifactId}/wiki/toc`, payload)
       return data
@@ -505,9 +562,50 @@ export function useArtifactsApi() {
     /** 启动编译 → {batch_id, state:'preparing'}（在飞 409 / 无源·超限 422）。 */
     async startCompile(
       artifactId: string, expectedUpdatedAt?: string,
+      settings?: Pick<WikiCompileStagePayload, 'schema_token' | 'config'>,
     ): Promise<{ batch_id: string; state: string }> {
       const { data } = await client.post(
         `/api/artifacts/${artifactId}/wiki/compile`,
+        { expected_updated_at: expectedUpdatedAt, ...settings })
+      return data
+    },
+
+    async wikiCompileSettings(artifactId: string): Promise<WikiCompileSettings> {
+      const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/compile/settings`)
+      return data
+    },
+
+    async advanceWikiCompile(artifactId: string, action: WikiCompileAction,
+      payload: WikiCompileStagePayload): Promise<{ batch_id: string; state: string; rerun_from: string }> {
+      const { data } = await client.post(`/api/artifacts/${artifactId}/wiki/compile/${action}`, payload)
+      return data
+    },
+
+    async rewriteWikiPages(artifactId: string, batchId: string,
+      payload: Pick<WikiCompileStagePayload, 'schema_token' | 'config'>): Promise<{ batch_id: string; state: string }> {
+      const { data } = await client.post(`/api/artifacts/${artifactId}/wiki/compile/${batchId}/rewrite`, payload)
+      return data
+    },
+
+    async applyWikiRebuild(artifactId: string, batchId: string): Promise<{ state: string }> {
+      const { data } = await client.post(`/api/artifacts/${artifactId}/wiki/compile/${batchId}/apply-rebuild`)
+      return data
+    },
+
+    async listWikiPageCandidates(artifactId: string, batchId: string): Promise<{ candidates: WikiPageCandidateSummary[] }> {
+      const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/compile/${batchId}/page-candidates`)
+      return data
+    },
+
+    async getWikiPageCandidate(artifactId: string, batchId: string, candidateId: string): Promise<WikiPageCandidateDetail> {
+      const { data } = await client.get(`/api/artifacts/${artifactId}/wiki/compile/${batchId}/page-candidates/${candidateId}`)
+      return data
+    },
+
+    async decideWikiPageCandidate(artifactId: string, batchId: string, candidateId: string,
+      decision: 'apply' | 'keep', expectedUpdatedAt: string): Promise<{ status: 'applied' | 'kept' }> {
+      const { data } = await client.post(
+        `/api/artifacts/${artifactId}/wiki/compile/${batchId}/page-candidates/${candidateId}/${decision}`,
         { expected_updated_at: expectedUpdatedAt })
       return data
     },
@@ -520,21 +618,30 @@ export function useArtifactsApi() {
 
     /** 确认（可编辑）目录 → writing（展开页数 >200 后端 422 too_many_pages）。 */
     async confirmToc(
-      artifactId: string, toc: WikiTocSection[], expectedUpdatedAt?: string,
+      artifactId: string, toc: WikiTocSection[] | WikiCandidatePayload, expectedUpdatedAt?: string,
     ): Promise<{ state: string }> {
       const { data } = await client.post(
         `/api/artifacts/${artifactId}/wiki/compile/toc`,
-        { toc, expected_updated_at: expectedUpdatedAt })
+        { ...(Array.isArray(toc) ? { toc } : toc), expected_updated_at: expectedUpdatedAt })
+      return data
+    },
+
+    async saveWikiCandidate(artifactId: string, payload: WikiCandidatePayload): Promise<{
+      batch_id: string
+      toc_version: number
+      toc_candidate: WikiTocTree<WikiCandidateLeaf>
+    }> {
+      const { data } = await client.put(`/api/artifacts/${artifactId}/wiki/compile/toc`, payload)
       return data
     },
 
     /** 取消在飞编译（awaiting_toc 即时生效；writing 批边界停止）。 */
     async cancelCompile(
-      artifactId: string, expectedUpdatedAt?: string,
+      artifactId: string, expectedUpdatedAt?: string, batchId?: string,
     ): Promise<{ state: string }> {
       const { data } = await client.post(
         `/api/artifacts/${artifactId}/wiki/compile/cancel`,
-        { expected_updated_at: expectedUpdatedAt })
+        { expected_updated_at: expectedUpdatedAt, batch_id: batchId })
       return data
     },
   }

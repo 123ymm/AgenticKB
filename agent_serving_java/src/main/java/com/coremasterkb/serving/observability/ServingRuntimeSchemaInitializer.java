@@ -45,8 +45,10 @@ public class ServingRuntimeSchemaInitializer implements DomainSchemaEnsurer {
     // S1 文件格式支持补全：加 014（快照 MIME 白名单放宽，legacy office）后刷新。
     // S2 文件格式支持补全：加 015（快照 MIME 白名单放宽，csv/json）后刷新。
     // S3 文件格式支持补全：加 016（快照 MIME 白名单放宽，image png/jpeg）后刷新。
+    // PR#16 Wiki 升级合并：加 017/018（kb_wiki_draft_schemas + kb_wiki_compile_pages，
+    // 原分支 013/014 重编号）后刷新。
     private static final String EXPECTED_SCHEMA_CHECKSUM =
-            "c2dcb652ddc31c9d70de332ab6b3247d08deae93b2a8e3a2f44d899027ece262";
+            "0e2a4d03beeb81e7bae1bcee39a77f2d7c6492b6c798c9c1c3c502bc94065e82";
     private static final String EXPECTED_SCHEMA_MARKER =
             "schema/" + EXPECTED_SCHEMA_VERSION;
 

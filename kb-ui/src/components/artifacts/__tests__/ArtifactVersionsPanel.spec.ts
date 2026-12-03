@@ -15,6 +15,8 @@ vi.mock('element-plus', () => ({
 }))
 
 import ArtifactVersionsPanel from '../ArtifactVersionsPanel.vue'
+import WikiReaderPanel from '../WikiReaderPanel.vue'
+import WikiSchemaPanel from '../WikiSchemaPanel.vue'
 import type { RevisionInfo } from '@/types/artifacts'
 
 interface VersionsVm {
@@ -58,6 +60,7 @@ function mountPanel(kind?: 'table' | 'wiki'): VueWrapper {
         },
         ElTag: { template: '<span class="el-tag-stub"><slot /></span>' },
         ElButton: { template: '<span class="el-button-stub"><slot /></span>' },
+        ElDialog: { template: '<div><slot /></div>' },
       },
       directives: { loading: {} },
     },
@@ -77,6 +80,15 @@ beforeEach(() => {
 })
 
 describe('ArtifactVersionsPanel', () => {
+  it('opens the selected Wiki snapshot without invoking rollback', async () => {
+    const wrapper = mountPanel('wiki')
+    await flushPromises()
+    await wrapper.get('[data-test="view-wiki-revision"]').trigger('click')
+    expect(wrapper.getComponent(WikiReaderPanel).props()).toMatchObject({ revision: 2, canWrite: false })
+    expect(wrapper.getComponent(WikiSchemaPanel).props('revision')).toBe(2)
+    expect(state.api.rollback).not.toHaveBeenCalled()
+  })
+
   it('loads revisions with the current-revision tag on the pointer row', async () => {
     const wrapper = mountPanel()
     await flushPromises()

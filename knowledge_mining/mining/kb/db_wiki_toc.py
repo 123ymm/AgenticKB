@@ -1,31 +1,10 @@
-"""KB Wiki 目录草稿（66号批次1）—— kb_wiki_tocs 仓储 + 发布解析。
-
-独立模块防 db_wiki.py 破千行；WikiError/_json 复用 db_wiki（异常口径不
-新造第二套：stale → WikiError("stale_artifact")，服务层 _WIKI_CODE_TO_ERROR
-映射 StaleArtifact/409）。本模块不做 pool 管理——调用方给 conn（发布解析
-必须在 publish 同事务；CRUD 由服务层在自有连接/事务内调用）。
-
-机制权威 = docs/superpowers/plans/2026-11-03-artifacts-unified-ui.md 批次1
-「目录定版设计」（表 DDL = 迁移 011 / 启动链 019 同文）：
-- 草稿 toc 行（artifact_id 单行，page_key 级）写路径带乐观锁——比对**本行**
-  updated_at（与 wiki 页 PUT 比对 kb_artifacts.updated_at 同口径的全精度
-  比对；行不存在时首次写入跳过锁检查——编译钩子/用户首次编辑场景）。
-- resolve_toc 发布解析：有 toc 行 → 剔除已不存在页键（warnings 记
-  toc_dropped_page_keys）+ 未收录现存页追加尾部「其他」节（warnings 记
-  toc_appended_page_keys）；无 toc 行 → 按 ordinal 派生（机器页
-  ordinal//1000-1 为节索引归节 f"第{n}节"；专页 910000/920000/930000 基段
-  归固定节「矛盾对照/开放问题/术语表」；manual 手工页归「手工页」节）。
-  返回的 toc 永远是完整 page_key 级目录（所有现存页都出现在某节中）。
-- 编译 completed 钩子（Task 1.3）经 derive_compile_toc 派生带确认节名的
-  目录 → upsert_draft_toc(expected_updated_at=None) 整体重替换首落。
-- warnings 是 list[str]（与 validate_pages_for_publish 的发布 warnings 同构
-  ——服务层直接拼接透传）。
-"""
+"""Wiki draft directory storage and publish-time resolution against a page manifest."""
 from __future__ import annotations
 
 from typing import Any
 
 from .db_wiki import WikiError, _json
+from .wiki_toc import legacy_sections, legacy_tree, node_id, tree, validate_tree, walk_pages
 
 #: 专页固定节：ordinal 基段 [base, base+10000) → 节名（输出序即此序）。
 _SPECIAL_BASES: tuple[tuple[int, str], ...] = (
@@ -48,6 +27,8 @@ def validate_toc(toc: Any) -> dict[str, Any]:
     归属唯一）。归一形态只保留两个契约键（多余键不落库）。"""
     if not isinstance(toc, dict):
         raise ValueError("toc must be an object with a 'sections' list")
+    if "format_version" in toc or "nodes" in toc:
+        return validate_tree(toc)
     sections = toc.get("sections")
     if not isinstance(sections, list):
         raise ValueError("toc.sections must be a list")
@@ -74,6 +55,17 @@ def validate_toc(toc: Any) -> dict[str, Any]:
             seen.add(key)
         normalized.append({"section_title": title, "page_keys": list(keys)})
     return {"sections": normalized}
+
+
+def toc_view(value: Any) -> dict[str, Any]:
+    toc = validate_toc(value or {"sections": []})
+    if "nodes" in toc:
+        return {**toc, "sections": legacy_sections(toc["nodes"])}
+    return {**legacy_tree(toc["sections"]), **toc}
+
+
+def toc_page_keys(value: dict[str, Any]) -> set[str]:
+    return {page["page_key"] for page in walk_pages(toc_view(value)["nodes"])}
 
 
 async def get_draft_toc(conn: Any, artifact_id: str) -> dict[str, Any] | None:
@@ -195,6 +187,138 @@ def derive_compile_toc(
     return _derive_toc_from_manifest(page_manifest, section_titles=titles)
 
 
+def compiled_tree(candidate: dict[str, Any], manifest: list[dict[str, Any]],
+                  included: set[str]) -> dict[str, Any]:
+    def project(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        result = []
+        for item in nodes:
+            if item["type"] == "group":
+                result.append({**item, "children": project(item["children"])})
+            elif item["page_key"] in included:
+                result.append({key: item[key] for key in ("node_id", "type", "page_key")})
+        return result
+
+    result = project(candidate["nodes"])
+    sections = _derive_toc_from_manifest(manifest)["sections"]
+    special_titles = {title for _, title in _SPECIAL_BASES}
+    for group in legacy_tree(sections)["nodes"]:
+        if group["title"] in special_titles:
+            group["children"] = [p for p in group["children"] if p["page_key"] not in included]
+            if group["children"]:
+                group["node_id"] = node_id(f"special/{group['title']}")
+                for page in group["children"]:
+                    page["node_id"] = node_id(f"special/{page['page_key']}")
+                result.append(group)
+    return resolve_toc_payload(tree(result), manifest)[0]
+
+
+def rebuilt_tree(candidate: dict[str, Any], manifest: list[dict[str, Any]]) -> dict[str, Any]:
+    machine = [page for page in manifest if page["origin"] == "machine"]
+    ordinary_keys = {page["page_key"] for page in walk_pages(candidate["nodes"])}
+    result = compiled_tree(candidate, machine, ordinary_keys & {page["page_key"] for page in machine})
+    manual = [page for page in manifest if page["origin"] == "manual"]
+    if manual:
+        result["nodes"].append({
+            "node_id": node_id("rebuild/manual"),
+            "type": "group",
+            "title": "人工维护",
+            "children": [
+                {"node_id": node_id(f"rebuild/manual/{page['page_key']}"),
+                 "type": "page", "page_key": page["page_key"]}
+                for page in manual
+            ],
+        })
+    return validate_tree(result)
+
+
+def merge_compiled_tree(current: Any, generated: dict[str, Any]) -> dict[str, Any]:
+    """Keep existing page positions and append new pages to their default groups."""
+    prior = toc_view(current)["nodes"] if current else []
+    if not prior:
+        return generated
+    current_keys = {page["page_key"] for page in walk_pages(prior)}
+    special_ids = {node_id(f"special/{title}"): title for _, title in _SPECIAL_BASES}
+    groups = {title: [] for title in (*special_ids.values(), "待归类")}
+    legacy_groups = set(special_ids.values()) if "nodes" not in generated else set()
+    ids: set[str] = set()
+    existing_groups: dict[str, dict[str, Any]] = {}
+
+    def collect(nodes: list[dict[str, Any]]) -> None:
+        for node in nodes:
+            ident = node["node_id"]
+            ids.add(ident)
+            if node["type"] == "group":
+                title = special_ids.get(ident, node["title"])
+                if title in groups:
+                    existing_groups.setdefault(title, node)
+                collect(node["children"])
+
+    def assign(nodes: list[dict[str, Any]], group: str = "待归类") -> None:
+        for node in nodes:
+            if node["type"] == "group":
+                title = node["title"]
+                assign(node["children"], special_ids.get(node["node_id"], title if title in legacy_groups else group))
+            elif node["page_key"] not in current_keys:
+                current_keys.add(node["page_key"])
+                groups[group].append({**node, "node_id": available_id(node["node_id"])})
+
+    def available_id(ident: str) -> str:
+        while ident in ids:
+            ident = node_id(ident)
+        ids.add(ident)
+        return ident
+
+    collect(prior)
+    assign(toc_view(generated)["nodes"])
+    for title, children in groups.items():
+        if children and title not in existing_groups:
+            prior.append({"type": "group", "node_id": available_id(node_id(f"special/{title}")),
+                          "title": title, "children": children})
+        elif children:
+            existing_groups[title]["children"].extend(children)
+    return tree(prior)
+
+
+def _resolve_tree(draft: dict[str, Any], keys: list[str]) -> tuple[dict[str, Any], list[str]]:
+    existing = set(keys)
+    covered: set[str] = set()
+    ids: set[str] = set()
+    dropped = []
+
+    def prune(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        kept = []
+        for node in nodes:
+            ids.add(node["node_id"])
+            if node["type"] == "group":
+                kept.append({**node, "children": prune(node["children"])})
+            elif node["page_key"] in existing:
+                covered.add(node["page_key"])
+                kept.append(node)
+            else:
+                dropped.append(node["page_key"])
+        return kept
+
+    def fresh_id(path: str) -> str:
+        ident = node_id(path)
+        while ident in ids:
+            ident = node_id(ident)
+        ids.add(ident)
+        return ident
+
+    nodes = prune(draft["nodes"])
+    appended = [key for key in keys if key not in covered]
+    if appended:
+        nodes.append({"node_id": fresh_id("unassigned"), "type": "group", "title": "待归类",
+                      "children": [{"node_id": fresh_id(f"unassigned/{key}"), "type": "page",
+                                    "page_key": key} for key in appended]})
+    warnings = []
+    if dropped:
+        warnings.append("toc_dropped_page_keys:" + ",".join(dropped))
+    if appended:
+        warnings.append("toc_appended_page_keys:" + ",".join(appended))
+    return tree(nodes), warnings
+
+
 def resolve_toc_payload(
     draft_toc: Any, page_manifest: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], list[str]]:
@@ -210,6 +334,13 @@ def resolve_toc_payload(
     existing = set(existing_keys)
     if draft_toc is None:
         return _derive_toc_from_manifest(page_manifest), []
+
+    if isinstance(draft_toc, dict) and "nodes" in draft_toc:
+        try:
+            normalized = validate_tree(draft_toc)
+        except ValueError:
+            normalized = tree([])
+        return _resolve_tree(normalized, existing_keys)
 
     draft = draft_toc if isinstance(draft_toc, dict) else {}
     sections_in = draft.get("sections")
@@ -245,14 +376,52 @@ def resolve_toc_payload(
 
 async def resolve_toc(
     conn: Any, artifact_id: str, page_manifest: list[dict[str, Any]],
-) -> tuple[dict[str, Any], list[str]]:
-    """发布目录解析（publish 同事务调用）→ (toc, warnings)。
-
-    有 toc 行：死键剔除（warnings 记 toc_dropped_page_keys:键1,键2）+
-    未收录现存页追加尾部「其他」节（warnings 记 toc_appended_page_keys）；
-    空节保留（用户显式组织的节结构不因页删除静默消失）。无 toc 行：按
-    ordinal 派生（见 _derive_toc_from_manifest），无警示。两种路径都保证
-    返回完整 page_key 级目录（所有现存页都出现在某节中）。"""
+) -> tuple[dict[str, Any], list[str], list[dict[str, Any]]]:
+    """Use the same directory and diagnostics for preview and authoritative publication."""
     row = await get_draft_toc(conn, artifact_id)
-    return resolve_toc_payload(
-        None if row is None else row["toc"], page_manifest)
+    raw = None if row is None else row["toc"]
+    toc, warnings = resolve_toc_payload(raw, page_manifest)
+    resolved = toc if "nodes" in toc else legacy_tree(toc["sections"])
+    issues: list[dict[str, Any]] = []
+    if row is None:
+        return resolved, warnings, issues
+
+    manifest = {page["page_key"]: page for page in page_manifest}
+    try:
+        nodes = toc_view(raw)["nodes"]
+    except ValueError:
+        # Older malformed section payloads keep their compatibility recovery.
+        if isinstance(raw, dict) and ("nodes" in raw or "format_version" in raw):
+            issues.append({"code": "toc_invalid_shape", "severity": "error",
+                           "message": "草稿目录格式不合法，请核对后重新保存目录。"})
+        nodes = []
+    directory_pages = {leaf["page_key"]: leaf for leaf in walk_pages(nodes)}
+    for key, leaf in directory_pages.items():
+        if key not in manifest:
+            issues.append({"code": "toc_page_not_found", "severity": "error", "page_key": key,
+                           "node_id": leaf["node_id"], "message": f"目录引用了已不存在的页面「{key}」，请移除该节点。"})
+    destination = "待归类" if "nodes" in toc else _TAIL_SECTION_TITLE
+    for key, page in manifest.items():
+        if key not in directory_pages:
+            issues.append({"code": "toc_page_unplaced", "severity": "warning", "page_key": key,
+                           "page_title": page["title"], "message": f"页面尚未加入目录，发布时将归入「{destination}」。"})
+    return resolved, warnings, issues
+
+
+async def remove_draft_toc_page(conn: Any, artifact_id: str, page_key: str) -> None:
+    """Remove the leaf belonging to a page explicitly deleted in the same transaction."""
+    row = await get_draft_toc(conn, artifact_id)
+    if row is None:
+        return
+    try:
+        nodes = toc_view(row["toc"])["nodes"]
+    except ValueError:
+        return
+    if not any(leaf["page_key"] == page_key for leaf in walk_pages(nodes)):
+        return
+
+    def remove(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{**node, "children": remove(node["children"])} if node["type"] == "group" else node
+                for node in nodes if node["type"] == "group" or node["page_key"] != page_key]
+
+    await upsert_draft_toc(conn, artifact_id, tree(remove(nodes)), updated_by=row["updated_by"])

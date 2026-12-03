@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
 
 from knowledge_mining.mining.kb.auth import current_user
@@ -40,6 +41,9 @@ from knowledge_mining.mining.kb.routes.artifacts import (
 )
 from knowledge_mining.mining.kb.services.artifact_service import ArtifactError
 from knowledge_mining.mining.kb.services.wiki_compile_service import MAX_UNITS
+from knowledge_mining.mining.kb.wiki_compile_config import CONFIG_LIMITS, DEFAULT_COMPILE_CONFIG
+from knowledge_mining.mining.kb.wiki_schema import WikiCompileConfig, WikiKey, WikiSchema
+from knowledge_mining.mining.kb.wiki_markdown import export_wiki_markdown
 
 router = APIRouter(prefix="/api/artifacts", tags=["wiki-artifacts"])
 
@@ -54,8 +58,7 @@ class WikiPagePut(BaseModel):
     path 键不同 = 改名流（63号 §3.1：改名=新页+旧页删，服务不自动迁移）。
     """
     title: str = Field(min_length=1, max_length=200)
-    page_type: Literal["topic", "contradiction", "open_question", "glossary"] \
-        = "topic"
+    page_type: WikiKey = "topic"
     frontmatter: dict[str, Any] = Field(default_factory=dict)
     body_md: str = ""
     page_key: str | None = Field(default=None, min_length=1, max_length=200)
@@ -67,6 +70,24 @@ class WikiPagePut(BaseModel):
 
 class WikiPageDeleteReq(BaseModel):
     expected_updated_at: str | None = None
+
+
+class WikiSchemaPut(BaseModel):
+    schema_json: WikiSchema
+    expected_updated_at: str = Field(min_length=1)
+
+
+class WikiBlockAssignment(BaseModel):
+    start_line: int = Field(ge=0, strict=True)
+    end_line: int = Field(gt=0, strict=True)
+    block_key: WikiKey
+
+
+class WikiBodyLayoutRequest(BaseModel):
+    page_type: WikiKey
+    body_md: str = ""
+    assignments: list[WikiBlockAssignment] = Field(default_factory=list, max_length=256)
+    append_block: WikiKey | None = None
 
 
 class WikiSourcePut(BaseModel):
@@ -95,6 +116,26 @@ class WikiCompileStartReq(BaseModel):
     """POST 编译启动（批次3 Task 3）：expected_updated_at 乐观锁快检（编译
     页写在事务内自行推进令牌——start 后前端须刷新制品详情）。"""
     expected_updated_at: str | None = None
+    schema_token: str | None = None
+    config: dict[str, Any] | None = None
+    legacy_auto_toc: bool = False
+
+
+class WikiCompileStageReq(BaseModel):
+    batch_id: str = Field(min_length=1)
+    toc_version: int | None = Field(default=None, ge=1)
+    schema_token: str | None = None
+    config: dict[str, Any] | None = None
+    directory_instruction: str | None = Field(default=None, max_length=4000)
+
+
+class WikiCompileRewriteReq(BaseModel):
+    schema_token: str | None = None
+    config: dict[str, Any] | None = None
+
+
+class WikiPageCandidateDecision(BaseModel):
+    expected_updated_at: str | None = None
 
 
 class WikiTocPageHint(BaseModel):
@@ -113,14 +154,23 @@ class WikiTocSection(BaseModel):
 class WikiCompileTocReq(BaseModel):
     """POST 目录确认：toc 为用户（前端目录树编辑后）完整版本；展开页数
     >200 → 422 too_many_pages。"""
-    toc: list[WikiTocSection]
+    toc: list[WikiTocSection] | dict[str, Any]
     expected_updated_at: str | None = None
+    batch_id: str | None = None
+    toc_version: int | None = None
+
+
+class WikiCompileTocSave(BaseModel):
+    batch_id: str
+    toc_version: int = Field(ge=1)
+    toc: dict[str, Any]
 
 
 class WikiCompileCancelReq(BaseModel):
     """POST 取消：expected_updated_at 不参与校验（取消是安全操作，且编译
     页写持续推令牌——校验必假阳性；字段保留对齐其余编译端点信封）。"""
     expected_updated_at: str | None = None
+    batch_id: str | None = None
 
 
 class WikiTocPut(BaseModel):
@@ -131,7 +181,9 @@ class WikiTocPut(BaseModel):
     invalid_frontmatter 的裸 code:detail 透传）。expected_updated_at 是
     **toc 行**的乐观锁令牌（行已存在时必传，缺 → 409 stale_artifact；
     首写免令牌——铁律见 wiki_service.save_toc）。"""
-    sections: list[Any]
+    sections: list[Any] | None = None
+    format_version: int | None = None
+    nodes: list[Any] | None = None
     expected_updated_at: str | None = None
 
 
@@ -160,14 +212,22 @@ _WIKI_HTTP_STATUS: dict[str, int] = {
     "page_key_conflict": 409,
     "compile_in_progress": 409,
     "invalid_compile_state": 409,
+    "compile_material_changed": 409,
+    "compile_candidate_unavailable": 409,
+    "page_candidate_not_found": 404,
+    "page_candidate_stale": 409,
+    "invalid_compile_config": 422,
     "invalid_page_key": 422,
     "invalid_page_type": 422,
+    "invalid_wiki_schema": 422,
+    "invalid_block_assignment": 422,
     "invalid_frontmatter": 422,
     "invalid_title": 422,
     "invalid_scope": 422,
     "invalid_toc": 422,
     "invalid_query": 422,
     "no_sources": 422,
+    "no_units": 422,
     "too_many_units": 422,
     "too_many_pages": 422,
     # 批次4 Task 4：serving 转发故障族——网关类基础设施错误统一 502
@@ -188,6 +248,10 @@ _WIKI_MESSAGES: dict[str, str] = {
     "invalid_compile_state": "编译状态不允许该操作（如确认目录仅限 "
                              "awaiting_toc 态）",
     "compile_not_found": "该制品尚无编译批次（先启动编译）",
+    "compile_material_changed": "来源或聚类结果已变化。已保存的目录仍可查看，请重新聚类并生成目录",
+    "compile_candidate_unavailable": "原候选的页型定义已变化，或候选已不可用，请重新生成目录",
+    "page_candidate_not_found": "该批次不存在此页面更新建议",
+    "page_candidate_stale": "页面、草稿版本或页型定义已变化，请重新生成并审阅更新建议",
     "toc_not_found": "该制品尚无已发布目录（先发布或切草稿视图编辑）",
     # 质量审查 M-2：无后缀 404 码统一走 {code,message} 信封（与 toc_not_found
     # 同面）；带细节后缀的 422 码（invalid_toc_shape/toc_unknown_page_keys）
@@ -196,6 +260,7 @@ _WIKI_MESSAGES: dict[str, str] = {
     # Q01：与「不存在」同面——不向无源库读权者泄露 unit 存在性。
     "unit_not_found": "来源单元不存在或无权限访问",
     "no_sources": "未绑定任何知识库来源，请先在来源面板绑定",
+    "no_units": "绑定范围内没有可用于编译的切片。请先完成文档入库，或绑定已有可用切片的知识库",
     # 上限数从服务常量派生（审查 Minor：文案与 MAX_UNITS 不双源漂移）。
     "too_many_units": f"绑定范围内检索单元超上限（{MAX_UNITS}），"
                       "请收窄目录范围",
@@ -211,8 +276,11 @@ _WIKI_MESSAGES: dict[str, str] = {
 
 
 def _map_wiki_error(exc: WikiError) -> HTTPException:
-    code = str(exc.code).split(":", 1)[0]
+    code, _, message = str(exc.code).partition(":")
     status = _WIKI_HTTP_STATUS.get(code, 400)
+    if exc.diagnostics:
+        return HTTPException(status, {"code": code, "message": _WIKI_MESSAGES.get(code, message or code),
+                                      "diagnostics": exc.diagnostics})
     if code in _WIKI_MESSAGES:
         return HTTPException(status, {"code": code,
                                       "message": _WIKI_MESSAGES[code]})
@@ -238,6 +306,64 @@ def _decode_hex(page_key_hex: str) -> str:
 
 
 # --------------------------------------------------------------- endpoints
+
+@router.get("/{artifact_id}/wiki/schema")
+async def get_schema(
+    artifact_id: str,
+    draft: bool = Query(default=False),
+    revision: int | None = Query(default=None, ge=1),
+    user: dict[str, Any] = Depends(current_user),
+    svc: Any = Depends(get_wiki_service),
+):
+    try:
+        return await svc.schema(user, artifact_id, draft=draft, revision=revision)
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.put("/{artifact_id}/wiki/schema")
+async def put_schema(
+    artifact_id: str,
+    body: WikiSchemaPut,
+    user: dict[str, Any] = Depends(current_user),
+    svc: Any = Depends(get_wiki_service),
+):
+    try:
+        return await svc.save_schema(
+            user, artifact_id, body.schema_json,
+            expected_updated_at=body.expected_updated_at,
+        )
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.post("/{artifact_id}/wiki/body-layout")
+async def body_layout(
+    artifact_id: str,
+    body: WikiBodyLayoutRequest,
+    user: dict[str, Any] = Depends(current_user),
+    svc: Any = Depends(get_wiki_service),
+):
+    try:
+        return await svc.body_layout(
+            user, artifact_id, body_md=body.body_md, page_type=body.page_type,
+            assignments=[item.model_dump() for item in body.assignments], append=body.append_block,
+        )
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.get("/{artifact_id}/wiki/validation")
+async def validate_draft(
+    artifact_id: str,
+    user: dict[str, Any] = Depends(current_user),
+    svc: Any = Depends(get_wiki_service),
+):
+    try:
+        return await svc.diagnostics(user, artifact_id)
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
 
 @router.get("/{artifact_id}/wiki/toc")
 async def get_toc(
@@ -270,7 +396,9 @@ async def put_toc(
     try:
         return await svc.save_toc(
             user=user, artifact_id=artifact_id,
-            toc={"sections": body.sections},
+            toc=(body.model_dump(include={"format_version", "nodes"})
+                 if body.nodes is not None or body.format_version is not None
+                 else {"sections": body.sections}),
             expected_updated_at=body.expected_updated_at,
         )
     except (ArtifactError, WikiError) as exc:
@@ -312,6 +440,23 @@ async def get_page(
         return await svc.get_page(
             user=user, artifact_id=artifact_id, page_key=page_key,
             draft=draft, revision=revision)
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.get("/{artifact_id}/wiki/page/{page_key_hex}/markdown")
+async def download_markdown(
+    artifact_id: str,
+    page_key_hex: str,
+    draft: bool = Query(default=False),
+    revision: int | None = Query(default=None, ge=1),
+    user: dict[str, Any] = Depends(current_user),
+    svc: Any = Depends(get_wiki_service),
+) -> PlainTextResponse:
+    try:
+        page = await svc.get_page(user, artifact_id, decode_page_key(page_key_hex),
+                                  draft=draft, revision=revision)
+        return PlainTextResponse(export_wiki_markdown(page["body_md"]), media_type="text/markdown")
     except (ArtifactError, WikiError) as exc:
         raise _map_error(exc) from None
 
@@ -364,17 +509,17 @@ async def list_links(
     page_key: str | None = Query(default=None),
     direction: Literal["out", "in"] = Query(default="out"),
     draft: bool = Query(default=False),
+    revision: int | None = Query(default=None, ge=1),
     user: dict[str, Any] = Depends(current_user),
     svc: Any = Depends(get_wiki_service),
 ):
-    """出边/入边。信封回填 revision=实际读取版本（口径同 pages 端点——66号
-    D03.1 混版判定；links 不支持显式 revision 查询参数，随 draft/缺省视图）。"""
+    """出边/入边。明确指定版本时，沿用历史页面的读取权限。"""
     try:
         resolved = await svc.resolve_view_revision(
-            user=user, artifact_id=artifact_id, draft=draft)
+            user=user, artifact_id=artifact_id, draft=draft, revision=revision)
         return {"revision": resolved, "links": await svc.list_links(
             user=user, artifact_id=artifact_id, page_key=page_key,
-            direction=direction, draft=draft)}
+            direction=direction, draft=draft, revision=revision)}
     except (ArtifactError, WikiError) as exc:
         raise _map_error(exc) from None
 
@@ -527,7 +672,7 @@ async def start_compile(
     try:
         return await svc.start(
             user=user, artifact_id=artifact_id,
-            expected_updated_at=(body or WikiCompileStartReq()).expected_updated_at,
+            **(body or WikiCompileStartReq()).model_dump(exclude_defaults=True),
         )
     except (ArtifactError, WikiError) as exc:
         raise _map_error(exc) from None
@@ -547,6 +692,33 @@ async def compile_status(
         raise _map_error(exc) from None
 
 
+@router.get("/{artifact_id}/wiki/compile/settings")
+async def compile_settings(artifact_id: str, user: dict[str, Any] = Depends(current_user),
+                           svc: Any = Depends(get_wiki_service)):
+    try:
+        view = await svc.schema(user, artifact_id, draft=True)
+        schema = view["schema"]
+        return {"config": WikiCompileConfig.model_validate(schema.get("compile_config") or {}).model_dump(),
+                "defaults": DEFAULT_COMPILE_CONFIG, "limits": CONFIG_LIMITS,
+                "schema_token": view.get("updated_at"),
+                "directory_instruction": (schema.get("directory") or {}).get("generation_instruction", "")}
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.put("/{artifact_id}/wiki/compile/toc")
+async def save_compile_toc(
+    artifact_id: str,
+    body: WikiCompileTocSave,
+    user: dict[str, Any] = Depends(current_user),
+    svc: Any = Depends(get_compile_service),
+):
+    try:
+        return await svc.save_toc_candidate(user, artifact_id, **body.model_dump())
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
 @router.post("/{artifact_id}/wiki/compile/toc")
 async def confirm_toc(
     artifact_id: str,
@@ -556,10 +728,14 @@ async def confirm_toc(
 ):
     """确认（可编辑）目录 → writing。返回 {state}。"""
     try:
+        options = ({"batch_id": body.batch_id, "toc_version": body.toc_version}
+                   if isinstance(body.toc, dict) else {})
         return await svc.confirm_toc(
             user=user, artifact_id=artifact_id,
-            toc=[section.model_dump() for section in body.toc],
+            toc=body.toc if isinstance(body.toc, dict)
+            else [section.model_dump() for section in body.toc],
             expected_updated_at=body.expected_updated_at,
+            **options,
         )
     except (ArtifactError, WikiError) as exc:
         raise _map_error(exc) from None
@@ -575,6 +751,70 @@ async def cancel_compile(
     """取消在飞编译（awaiting_toc 即时生效；writing 批边界停止）。返回
     {state}。"""
     try:
-        return await svc.cancel(user=user, artifact_id=artifact_id)
+        options = {"target_batch_id": body.batch_id} if body and body.batch_id else {}
+        return await svc.cancel(user=user, artifact_id=artifact_id, **options)
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.post("/{artifact_id}/wiki/compile/{action}")
+async def compile_stage(artifact_id: str,
+                        action: Literal["generate-toc", "recluster", "regenerate-toc", "back-to-clusters",
+                                        "restore-toc", "adjust-writing"],
+                        body: WikiCompileStageReq, user: dict[str, Any] = Depends(current_user),
+                        svc: Any = Depends(get_compile_service)):
+    try:
+        return await svc.change_stage(user, artifact_id, action=action, **body.model_dump())
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.post("/{artifact_id}/wiki/compile/{batch_id}/rewrite")
+async def rewrite_pages(artifact_id: str, batch_id: str, body: WikiCompileRewriteReq,
+                        user: dict[str, Any] = Depends(current_user), svc: Any = Depends(get_compile_service)):
+    try:
+        return await svc.rewrite(user, artifact_id, batch_id=batch_id, **body.model_dump())
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.post("/{artifact_id}/wiki/compile/{batch_id}/apply-rebuild")
+async def apply_compile_rebuild(artifact_id: str, batch_id: str,
+                                user: dict[str, Any] = Depends(current_user),
+                                svc: Any = Depends(get_compile_service)):
+    try:
+        return await svc.apply_rebuild(user, artifact_id, batch_id)
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.get("/{artifact_id}/wiki/compile/{batch_id}/page-candidates")
+async def read_page_candidates(artifact_id: str, batch_id: str,
+                               user: dict[str, Any] = Depends(current_user),
+                               svc: Any = Depends(get_compile_service)):
+    try:
+        return await svc.page_candidates(user, artifact_id, batch_id)
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.get("/{artifact_id}/wiki/compile/{batch_id}/page-candidates/{candidate_id}")
+async def read_page_candidate(artifact_id: str, batch_id: str, candidate_id: str,
+                              user: dict[str, Any] = Depends(current_user),
+                              svc: Any = Depends(get_compile_service)):
+    try:
+        return await svc.page_candidates(user, artifact_id, batch_id, candidate_id)
+    except (ArtifactError, WikiError) as exc:
+        raise _map_error(exc) from None
+
+
+@router.post("/{artifact_id}/wiki/compile/{batch_id}/page-candidates/{candidate_id}/{decision}")
+async def decide_page_candidate(artifact_id: str, batch_id: str, candidate_id: str,
+                                decision: Literal["apply", "keep"], body: WikiPageCandidateDecision,
+                                user: dict[str, Any] = Depends(current_user),
+                                svc: Any = Depends(get_compile_service)):
+    try:
+        return await svc.decide_page_candidate(user, artifact_id, batch_id, candidate_id,
+                                               decision, body.expected_updated_at)
     except (ArtifactError, WikiError) as exc:
         raise _map_error(exc) from None

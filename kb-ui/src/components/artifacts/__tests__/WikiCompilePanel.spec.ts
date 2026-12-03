@@ -9,8 +9,16 @@ const state = vi.hoisted(() => ({
     deleteWikiSource: vi.fn(),
     startCompile: vi.fn(),
     compileStatus: vi.fn(),
+    saveWikiCandidate: vi.fn(),
+    wikiCompileSettings: vi.fn(),
+    advanceWikiCompile: vi.fn(),
     confirmToc: vi.fn(),
     cancelCompile: vi.fn(),
+    rewriteWikiPages: vi.fn(),
+    applyWikiRebuild: vi.fn(),
+    listWikiPageCandidates: vi.fn(),
+    getWikiPageCandidate: vi.fn(),
+    decideWikiPageCandidate: vi.fn(),
   },
   kbApi: { listKbs: vi.fn() },
   domainStore: {
@@ -35,11 +43,25 @@ vi.mock('element-plus', () => ({
 }))
 
 import WikiCompilePanel from '../WikiCompilePanel.vue'
+import WikiCandidateEditor from '../WikiCandidateEditor.vue'
+import WikiCompileSettingsDialog from '../WikiCompileSettingsDialog.vue'
 import WikiCompileReport from '../WikiCompileReport.vue'
+import WikiPageCandidateReview from '../WikiPageCandidateReview.vue'
 import WikiTocEditor from '../WikiTocEditor.vue'
-import type { WikiCompileStatus, WikiSource, WikiTocSection } from '@/types/artifacts'
+import type {
+  WikiCandidateLeaf, WikiCompileConfig, WikiCompileStatus, WikiPageCandidateDetail, WikiSource,
+  WikiTocSection, WikiTocTree,
+} from '@/types/artifacts'
 
 const TOKEN = '2026-10-16T08:00:00+00:00'
+const COMPILE_CONFIG: WikiCompileConfig = {
+  cluster: { assignment_threshold: 0.62, merge_threshold: 0.85, max_cluster_size: 100 },
+  toc_top_clusters: 150, toc_target_pages: null, writing_units_per_cluster: 12,
+  pages_per_batch: 25, special_page_limits: { glossary: 30, open_question: 20 },
+}
+const COMPILE_SETTINGS = {
+  config: COMPILE_CONFIG, defaults: COMPILE_CONFIG, limits: {}, directory_instruction: '', schema_token: TOKEN,
+}
 
 interface PanelVm {
   addDomain: string
@@ -109,8 +131,11 @@ beforeEach(() => {
   state.api.startCompile.mockReset().mockResolvedValue({ batch_id: 'b1', state: 'preparing' })
   state.api.compileStatus.mockReset().mockResolvedValue(
     { batch_id: 'b0', state: 'completed', stats: {}, conflicts: [] } as WikiCompileStatus)
+  state.api.wikiCompileSettings.mockReset()
+  state.api.advanceWikiCompile.mockReset()
   state.api.confirmToc.mockReset().mockResolvedValue({ state: 'writing' })
   state.api.cancelCompile.mockReset().mockResolvedValue({ state: 'cancelled' })
+  state.api.applyWikiRebuild.mockReset().mockResolvedValue({ state: 'completed' })
   state.kbApi.listKbs.mockReset().mockResolvedValue(kbFixture)
   state.ui.confirm.mockReset().mockResolvedValue('confirm')
   state.ui.success.mockReset()
@@ -123,6 +148,230 @@ afterEach(() => {
 })
 
 describe('WikiCompilePanel', () => {
+  it('部分重编失败时展示缺失页并允许应用成功结果', async () => {
+    state.api.compileStatus.mockResolvedValueOnce({
+      batch_id: 'rebuild-1', state: 'awaiting_rebuild_apply',
+      failed_toc_pages: [{ node_id: 'node-1', page_key: 'missing', title: '缺失的页面' }],
+    })
+    const wrapper = mountPanel()
+    await flush()
+
+    const decision = wrapper.get('[data-test="wiki-rebuild-decision"]')
+    expect(decision.text()).toContain('缺失的页面')
+    expect(decision.text()).toContain('保留旧草稿')
+    await decision.get('[data-test="wiki-rebuild-apply"]').trigger('click')
+    await flush()
+    expect(state.api.applyWikiRebuild).toHaveBeenCalledWith('art-1', 'rebuild-1')
+    expect(wrapper.emitted('changed')).toHaveLength(1)
+    expect(wrapper.find('[data-test="wiki-rebuild-decision"]').exists()).toBe(false)
+  })
+
+  it('沿用确认目录重写时提交本轮参数，并可打开历史更新建议', async () => {
+    const config: WikiCompileConfig = {
+      cluster: { assignment_threshold: 0.62, merge_threshold: 0.85, max_cluster_size: 100 },
+      toc_top_clusters: 150, toc_target_pages: null, writing_units_per_cluster: 12,
+      pages_per_batch: 25, special_page_limits: { glossary: 30, open_question: 20 },
+    }
+    const batches = [{ batch_id: 'b0', state: 'completed', created_at: TOKEN, candidate_count: 1 }]
+    const scope = { machine_pages: 1, manual_pages: 1, missing_pages: 0 }
+    state.api.compileStatus.mockResolvedValueOnce({
+      batch_id: 'b0', state: 'completed', can_rewrite: true, compile_config_snapshot: config,
+      page_candidate_batches: batches, rewrite_scope: scope,
+    })
+    state.api.wikiCompileSettings.mockResolvedValueOnce({
+      config: { ...config, pages_per_batch: 10 }, defaults: config, limits: {}, schema_token: TOKEN,
+    })
+    state.api.rewriteWikiPages.mockResolvedValueOnce({ batch_id: 'b1', state: 'writing' })
+    const wrapper = mountPanel()
+    await flush()
+    await wrapper.get('[data-test="wiki-review-page-candidates"]').trigger('click')
+    const review = wrapper.getComponent(WikiPageCandidateReview)
+    expect(review.props('batches')).toEqual(batches)
+    review.vm.$emit('close')
+    await wrapper.get('[data-test="wiki-rewrite-pages"]').trigger('click')
+    await flush()
+    const dialog = wrapper.getComponent(WikiCompileSettingsDialog)
+    expect(dialog.props('mode')).toBe('rewrite')
+    expect(dialog.props('settings')?.config).toEqual(config)
+    expect(dialog.props('rewriteScope')).toEqual(scope)
+    const edited = { ...config, writing_units_per_cluster: 16 }
+    dialog.vm.$emit('submit', edited)
+    await flush()
+    expect(state.api.rewriteWikiPages).toHaveBeenCalledWith('art-1', 'b0', { schema_token: TOKEN, config: edited })
+    wrapper.unmount()
+  })
+
+  it('审阅时展示新旧正文，用户点击应用后才提交页面令牌', async () => {
+    const summary = { candidate_id: 'c1', page_key: 'supply', title: '供电', page_type: 'topic' }
+    const before = { title: '供电', page_type: 'topic', body_md: '原页面内容', frontmatter: {}, provenance: [] }
+    const detail: WikiPageCandidateDetail = {
+      ...summary, status: 'pending', before, after: { ...before, body_md: '建议页面内容' },
+      expected_updated_at: TOKEN, diagnostics: [], diff_hunks: ['- 原页面内容', '+ 建议页面内容'], diff_truncated: false,
+    }
+    state.api.listWikiPageCandidates.mockReset()
+      .mockResolvedValueOnce({ candidates: [{ ...summary, status: 'pending' }] })
+      .mockResolvedValueOnce({ candidates: [{ ...summary, status: 'applied' }] })
+    state.api.getWikiPageCandidate.mockReset()
+      .mockResolvedValueOnce(detail).mockResolvedValueOnce({ ...detail, status: 'applied' })
+    state.api.decideWikiPageCandidate.mockReset().mockResolvedValueOnce({ status: 'applied' })
+    const wrapper = shallowMount(WikiPageCandidateReview, {
+      props: { artifactId: 'art-1', batches: [{ batch_id: 'b0', state: 'completed', created_at: TOKEN, candidate_count: 1 }] },
+      global: { stubs: {
+        ElDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+        ElButton: { template: '<button><slot /></button>' },
+      }, directives: { loading: () => {} } },
+    })
+    await flush()
+    expect(wrapper.text()).toContain('原页面内容')
+    expect(wrapper.text()).toContain('建议页面内容')
+    expect(state.api.decideWikiPageCandidate).not.toHaveBeenCalled()
+    await wrapper.get('[data-test="wiki-page-candidate-apply"]').trigger('click')
+    await flush(16)
+    expect(state.api.decideWikiPageCandidate).toHaveBeenCalledWith('art-1', 'b0', 'c1', 'apply', TOKEN)
+    expect(wrapper.emitted('applied')).toHaveLength(1)
+    expect(wrapper.find('[data-test="wiki-page-candidate-apply"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('聚类后显示独立生成入口，并提交当前批次和 schema 令牌', async () => {
+    state.api.compileStatus.mockResolvedValueOnce({ batch_id: 'cluster-1', state: 'awaiting_clusters',
+      clusters: [{ cluster_id: 'c1', label: '供电', members: 3 }] })
+    state.api.wikiCompileSettings.mockResolvedValue(COMPILE_SETTINGS)
+    state.api.advanceWikiCompile.mockResolvedValueOnce({ batch_id: 'cluster-1', state: 'generating_toc' })
+    const wrapper = mountPanel()
+    await flush()
+    expect(wrapper.find('[data-test="wiki-cluster-review"]').exists()).toBe(true)
+    expect(state.api.confirmToc).not.toHaveBeenCalled()
+    const actions = wrapper.get('[data-test="wiki-directory-actions"]')
+    await actions.get('[data-test="wiki-directory-settings"]').trigger('click')
+    await flush()
+    const dialog = wrapper.getComponent(WikiCompileSettingsDialog)
+    expect(dialog.props('mode')).toBe('generate-toc')
+    const edited = { ...COMPILE_CONFIG, toc_target_pages: 3 }
+    dialog.vm.$emit('submit', edited, '按产品分组')
+    await flush()
+    expect(state.api.advanceWikiCompile).toHaveBeenCalledWith('art-1', 'generate-toc', {
+      batch_id: 'cluster-1', toc_version: undefined, schema_token: TOKEN,
+      config: edited, directory_instruction: '按产品分组',
+    })
+    wrapper.unmount()
+  })
+
+  it('从目录区直接生成，不经过配置弹窗', async () => {
+    state.api.compileStatus.mockResolvedValueOnce({ batch_id: 'cluster-1', state: 'awaiting_clusters' })
+    state.api.wikiCompileSettings.mockResolvedValueOnce(COMPILE_SETTINGS)
+    state.api.advanceWikiCompile.mockResolvedValueOnce({ batch_id: 'cluster-1', state: 'generating_toc' })
+    const wrapper = mountPanel()
+    await flush()
+    await wrapper.get('[data-test="wiki-directory-actions"] [data-test="wiki-generate-toc"]').trigger('click')
+    await flush()
+    expect(wrapper.findComponent(WikiCompileSettingsDialog).exists()).toBe(false)
+    expect(state.api.advanceWikiCompile).toHaveBeenCalledWith('art-1', 'generate-toc', {
+      batch_id: 'cluster-1', toc_version: undefined, schema_token: TOKEN,
+      config: COMPILE_CONFIG, directory_instruction: '',
+    })
+    wrapper.unmount()
+  })
+
+  it('在目录编辑器底部调整写作参数，提交后仍等待确认目录', async () => {
+    const candidate: WikiTocTree<WikiCandidateLeaf> = { format_version: 2, nodes: [
+      { type: 'page', node_id: 'page', title: '排查', page_type: 'topic', cluster_ids: ['c1'] },
+    ] }
+    const stage = { batch_id: 'b1', state: 'awaiting_toc', toc_version: 1, toc_candidate: candidate }
+    const edited = { ...COMPILE_CONFIG, writing_units_per_cluster: 16 }
+    state.api.compileStatus.mockResolvedValueOnce({ ...stage, compile_config_snapshot: COMPILE_CONFIG })
+      .mockResolvedValueOnce({ ...stage, batch_id: 'b2', compile_config_snapshot: edited })
+    state.api.wikiCompileSettings.mockResolvedValueOnce(COMPILE_SETTINGS)
+    state.api.advanceWikiCompile.mockResolvedValueOnce({ batch_id: 'b2', state: 'awaiting_toc' })
+    const wrapper = shallowMount(WikiCompilePanel, {
+      props: { artifactId: 'art-1', canWrite: true },
+      global: { stubs: { WikiCandidateEditor: false } },
+    })
+    await flush()
+    expect(wrapper.get('[data-test="wiki-directory-actions"]').text()).toContain('重新生成目录')
+    const footer = wrapper.get('[data-test="wiki-candidate-editor"] .wiki-candidate__foot')
+    expect(footer.text()).toContain('确认目录，开始写作')
+    await footer.get('[data-test="wiki-writing-settings"]').trigger('click')
+    await flush()
+    const dialog = wrapper.getComponent(WikiCompileSettingsDialog)
+    expect(dialog.props('mode')).toBe('adjust-writing')
+    dialog.vm.$emit('submit', edited)
+    await flush()
+    expect(state.api.advanceWikiCompile).toHaveBeenCalledWith('art-1', 'adjust-writing', {
+      batch_id: 'b1', toc_version: 1, schema_token: TOKEN, config: edited, directory_instruction: undefined,
+    })
+    expect(state.api.confirmToc).not.toHaveBeenCalled()
+    expect(wrapper.getComponent(WikiCandidateEditor).props('candidate')).toEqual(candidate)
+    wrapper.unmount()
+  })
+
+  it('目录节点可拖动，只有已关联或发生重名的页面显示写入目标', async () => {
+    const leaf = (id: string, title: string): WikiCandidateLeaf => ({
+      type: 'page', node_id: id, title, page_type: 'topic', cluster_ids: ['c1'],
+    })
+    const candidate: WikiTocTree<WikiCandidateLeaf> = { format_version: 2, nodes: [
+      { type: 'group', node_id: 'group', title: '供电', children: [
+        leaf('p1', '供电配置'), leaf('p2', '供电配置！'), { ...leaf('p3', '巡检'), page_key: 'inspection' },
+        leaf('p4', '规格'),
+      ] },
+    ] }
+    state.api.compileStatus.mockResolvedValueOnce({
+      batch_id: 'b1', state: 'awaiting_toc', toc_version: 1, toc_candidate: candidate,
+      toc_page_types: ['topic'], toc_existing_pages: [
+        { page_key: 'inspection', title: '巡检', page_type: 'topic' },
+        { page_key: 'spec', title: '规格', page_type: 'topic' },
+      ],
+    })
+    state.api.confirmToc.mockRejectedValueOnce({ response: { data: { detail: {
+      code: 'invalid_toc_shape', diagnostics: [{ code: 'wiki_toc_target_required', node_id: 'p2' }],
+    } } } })
+    const wrapper = shallowMount(WikiCompilePanel, {
+      props: { artifactId: 'art-1', canWrite: true },
+      global: { stubs: { WikiCandidateEditor: false, WikiDirectoryTree: false } },
+    })
+    await flush()
+    const editor = wrapper.get('[data-test="wiki-candidate-editor"]')
+    expect(editor.find('.directory-tree__action').exists()).toBe(false)
+    expect(editor.find('[aria-label="移除待写页"]').exists()).toBe(false)
+    expect(editor.get('[data-node-id="p1"]').attributes('draggable')).toBe('true')
+    expect(editor.findAll('[aria-label="写入目标"]')).toHaveLength(2)
+    expect(editor.find('[data-node-id="p4"] [aria-label="写入目标"]').exists()).toBe(true)
+    await editor.get('[data-test="wiki-toc-confirm"]').trigger('click')
+    await flush()
+    expect(editor.find('[data-node-id="p2"] [aria-label="写入目标"]').exists()).toBe(true)
+    expect(editor.find('[data-node-id="p1"] [aria-label="写入目标"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+  it('保存候选后用新令牌确认，重新打开时读取已保存的目录', async () => {
+    const candidate: WikiTocTree<WikiCandidateLeaf> = { format_version: 2, nodes: [
+      { type: 'group', node_id: 'group', title: '运维', children: [
+        { type: 'page', node_id: 'page', title: '排查', page_type: 'topic', cluster_ids: ['c1'] },
+      ] },
+    ] }
+    const updated: WikiTocTree<WikiCandidateLeaf> = { format_version: 2, nodes: [
+      { type: 'page', node_id: 'page', title: 'FAQ', page_type: 'faq', cluster_ids: ['c1', 'c2'] },
+    ] }
+    const initial = { state: 'awaiting_toc', batch_id: 'b1', toc_version: 1, toc_candidate: candidate }
+    const saved = { batch_id: 'b1', toc_version: 2, toc_candidate: updated }
+    state.api.compileStatus.mockResolvedValue(initial)
+    state.api.saveWikiCandidate.mockResolvedValueOnce(saved)
+    const wrapper = mountPanel()
+    await flush()
+    wrapper.getComponent(WikiCandidateEditor).vm.$emit('save', updated)
+    await flush()
+    expect(state.api.saveWikiCandidate).toHaveBeenCalledWith('art-1', { batch_id: 'b1', toc_version: 1, toc: updated })
+    expect(wrapper.getComponent(WikiCandidateEditor).props('candidate')).toEqual(updated)
+    wrapper.unmount()
+    state.api.compileStatus.mockResolvedValue({ ...initial, ...saved })
+    const refreshed = mountPanel()
+    await flush()
+    const editor = refreshed.getComponent(WikiCandidateEditor)
+    expect(editor.props('candidate')).toEqual(updated)
+    editor.vm.$emit('confirm', updated)
+    await flush()
+    expect(state.api.confirmToc).toHaveBeenCalledWith('art-1', { batch_id: 'b1', toc_version: 2, toc: updated }, TOKEN)
+    refreshed.unmount()
+  })
   it('渲染来源列表：目录 chips（空=全库）+ dirty 三态徽标 + 脏横幅', async () => {
     const wrapper = mountPanel()
     await flush()
@@ -374,7 +623,7 @@ describe('WikiCompilePanel', () => {
     const report = wrapper.findComponent(WikiCompileReport)
     expect(report.exists()).toBe(true)
     expect(report.props('status')).toMatchObject({ state: 'completed' })
-    expect(wrapper.text()).toContain('上一轮编译已完成')
+    expect(wrapper.get('[data-test="wiki-compile-flow-detail"]').text()).toBe('编译完成')
     // 终态仍可重编译
     expect(wrapper.find('[data-test="wiki-compile-start"]').attributes('disabled')).toBeUndefined()
   })
@@ -389,7 +638,7 @@ describe('WikiCompilePanel', () => {
 
     expect(wrapper.findComponent(WikiCompileReport).props('status'))
       .toMatchObject({ state: 'failed' })
-    expect(wrapper.text()).toContain('上一轮编译失败')
+    expect(wrapper.get('[data-test="wiki-compile-flow-detail"]').text()).toContain('编译失败')
   })
 
   it('canWrite=false：不拉编译状态（design-only）、无任何写入口', async () => {
@@ -432,7 +681,7 @@ describe('WikiCompilePanel', () => {
 
     await wrapper.setProps({ artifactId: 'art-2' })
     await flush()
-    expect(wrapper.text()).toContain('上一轮编译已完成')
+    expect(wrapper.get('[data-test="wiki-compile-flow-detail"]').text()).toBe('编译完成')
 
     // A 的迟到响应（awaiting_toc 带 toc）不得把 B 页面拉回目录确认态
     resolveA({
@@ -441,7 +690,7 @@ describe('WikiCompilePanel', () => {
     } as WikiCompileStatus)
     await flush()
     expect(wrapper.findComponent(WikiTocEditor).exists()).toBe(false)
-    expect(wrapper.text()).toContain('上一轮编译已完成')
+    expect(wrapper.get('[data-test="wiki-compile-flow-detail"]').text()).toBe('编译完成')
   })
 
   it('compile_not_found → idle 映射：无错误提示、空转 interval 已拆（I-2/Minor#4）', async () => {
@@ -451,7 +700,7 @@ describe('WikiCompilePanel', () => {
     await flush()
 
     expect(wrapper.find('[data-test="wiki-compile-start"]').exists()).toBe(true)
-    expect(wrapper.text()).toContain('编译将取材绑定来源')
+    expect(wrapper.get('[data-test="wiki-directory-stage"]').text()).toContain('聚类完成后')
     expect(state.ui.error).not.toHaveBeenCalled()   // 404 不是错误
     await vi.advanceTimersByTimeAsync(10000)
     expect(state.api.compileStatus).toHaveBeenCalledTimes(1)   // mount 首拉后无新请求
@@ -482,6 +731,68 @@ describe('WikiCompilePanel', () => {
     await flush()
     expect(state.ui.error).toHaveBeenCalledWith('制品已被他人修改，已刷新最新状态')
     expect(wrapper.emitted('changed')).toBeTruthy()
+  })
+})
+
+describe('WikiCandidateEditor', () => {
+  it('只在弹窗显示素材簇，取消保留原选项，确认后更新当前页的多选', async () => {
+    const page: WikiCandidateLeaf = {
+      type: 'page', node_id: 'p1', title: '电源模块', page_type: 'topic', cluster_ids: ['c1'],
+    }
+    const wrapper = shallowMount(WikiCandidateEditor, {
+      props: {
+        candidate: { format_version: 2, nodes: [page] },
+        clusters: [
+          { cluster_id: 'c1', label: '供电配置', members: 7 },
+          { cluster_id: 'c2', label: '指示灯与告警', members: 9 },
+        ],
+        pageTypes: ['topic'], typeLabels: { topic: '主题页' }, canWrite: true, busy: false,
+      },
+      global: { stubs: {
+        WikiDirectoryTree: false,
+        ElCheckboxGroup: { name: 'ElCheckboxGroup', props: ['modelValue'], template: '<div><slot /></div>' },
+      } },
+    })
+    const picker = '[data-test="wiki-pick-clusters"]'
+    const checkboxes = () => wrapper.getComponent({ name: 'ElCheckboxGroup' })
+    expect(wrapper.get(picker).text()).toBe('选择素材簇')
+    expect(wrapper.text()).not.toContain('供电配置')
+
+    await wrapper.get(picker).trigger('click')
+    expect(checkboxes().text()).toContain('指示灯与告警')
+    expect(checkboxes().props('modelValue')).toEqual(['c1'])
+    checkboxes().vm.$emit('update:modelValue', ['c1', 'c2'])
+    await wrapper.findAll('button').find(button => button.text() === '取消')!.trigger('click')
+
+    await wrapper.get(picker).trigger('click')
+    expect(checkboxes().props('modelValue')).toEqual(['c1'])
+    checkboxes().vm.$emit('update:modelValue', ['c1', 'c2'])
+    await wrapper.get('[data-test="wiki-apply-clusters"]').trigger('click')
+    expect(wrapper.get(picker).text()).toBe('选择素材簇')
+    expect(wrapper.text()).not.toContain('指示灯与告警')
+    await wrapper.get('[data-test="wiki-candidate-save"]').trigger('click')
+    expect(wrapper.emitted('save')).toEqual([[{
+      format_version: 2, nodes: [{ ...page, cluster_ids: ['c1', 'c2'] }],
+    }]])
+    wrapper.unmount()
+  })
+})
+
+describe('WikiCompileSettingsDialog', () => {
+  it.each([
+    ['start', ['聚类']],
+    ['recluster', ['聚类']],
+    ['generate-toc', ['目录']],
+    ['regenerate-toc', ['目录']],
+    ['adjust-writing', ['正文写作', '系统专页']],
+    ['rewrite', ['正文写作', '系统专页']],
+  ] as const)('在 %s 只显示对应阶段的参数', (mode, groups) => {
+    const wrapper = shallowMount(WikiCompileSettingsDialog, {
+      props: { mode, settings: COMPILE_SETTINGS, busy: false },
+      global: { stubs: { ElInputNumber: true } },
+    })
+    expect(wrapper.findAll('legend').map(legend => legend.text())).toEqual(groups)
+    wrapper.unmount()
   })
 })
 
@@ -640,5 +951,11 @@ describe('WikiCompileReport', () => {
     expect(wrapper.find('[data-test="wiki-compile-error"]').text())
       .toContain('writing_failed:TimeoutError')
     expect(wrapper.find('[data-test="wiki-compile-conflicts"]').exists()).toBe(false)
+  })
+
+  it('没有可用切片时显示中文失败原因', () => {
+    const wrapper = mountReport({ batch_id: 'b1', state: 'failed', error: 'no_units' })
+    expect(wrapper.get('[data-test="wiki-compile-error"]').text()).toContain('绑定范围内没有可用切片')
+    wrapper.unmount()
   })
 })

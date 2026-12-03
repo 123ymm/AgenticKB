@@ -91,6 +91,8 @@ EXPORT_TABLES = [
     "kb_wiki_page_units",
     # wiki 目录草稿（66号批次1，迁移 011，019 启动链同文；无外键）
     "kb_wiki_tocs",
+    "kb_wiki_draft_schemas",
+    "kb_wiki_compile_pages",
     # 知识制品工作台（67号 MVP，迁移 012，021 启动链同文）：父表先导
     # （workspaces→members/sources，runs→run_outputs；bindings/exports 无外键）
     "kb_workspaces",

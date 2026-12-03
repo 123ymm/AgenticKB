@@ -12,9 +12,11 @@ T1）/ collect_units 编译取材（批次3 T2：列/scope 过滤/向量解码/�
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import uuid
 from array import array
+from pathlib import Path
 
 import pytest
 
@@ -36,8 +38,11 @@ from knowledge_mining.mining.kb.db_wiki import (  # noqa: E402
 )
 from knowledge_mining.mining.kb.db_wiki_toc import (  # noqa: E402
     get_draft_toc,
+    toc_view,
     upsert_draft_toc,
 )
+from knowledge_mining.mining.kb.wiki_schema import legacy_wiki_schema  # noqa: E402
+from knowledge_mining.mining.kb.wiki_markdown import annotate_legacy_wiki_body  # noqa: E402
 
 _EMPTY_DIFF = {
     "added": [], "removed": [], "changed": [],
@@ -70,6 +75,7 @@ async def _upsert(wdb: WikiDB, artifact_id: str, page: dict,
 
 async def _make_wiki(
     async_pool, *, usage_note: str = "何时用：团队词条库",
+    default_blocks: bool = False,
 ) -> tuple[ArtifactDB, WikiDB, str]:
     """建 wiki 制品（owner + 可选 usage_note），返回 (adb, wdb, artifact_id)。"""
     kbdb = KbDB(async_pool)
@@ -84,6 +90,12 @@ async def _make_wiki(
         art = await adb.update_artifact_meta(
             art["artifact_id"], usage_note=usage_note,
         )
+    if not default_blocks:
+        draft = await wdb.get_schema(art["artifact_id"], draft=True)
+        schema = draft["schema"]
+        topic = next(item for item in schema["page_types"] if item["key"] == "topic")
+        topic["blocks"] = []
+        await wdb.save_schema(art["artifact_id"], schema, expected_updated_at=draft["updated_at"], updated_by="fixture")
     return adb, wdb, art["artifact_id"]
 
 
@@ -100,6 +112,302 @@ async def _publish_v1(adb: ArtifactDB, wdb: WikiDB, artifact_id: str,
 
 
 # ------------------------------------------------------------ 页面 CRUD
+
+async def test_tree_toc_publish_checkout_discard_and_batch_cas(async_pool) -> None:
+    adb, wdb, aid = await _make_wiki(async_pool)
+    await _upsert(wdb, aid, _page("a", "首页", "正文"))
+    await _upsert(wdb, aid, _page("b", "进阶", "参照 [[a|首页]]"))
+    leaf = {"type": "page", "node_id": "leaf-a", "page_key": "a"}
+    nested = {"type": "group", "node_id": "inner", "title": "子分组", "children": [leaf]}
+    original = {"format_version": 2, "nodes": [
+        {"type": "group", "node_id": "outer", "title": "外层", "children": [nested]}]}
+    saved = await wdb.upsert_draft_toc(aid, original, require_token_if_exists=True)
+    assert saved["toc"] == original
+    with pytest.raises(WikiError, match="stale_artifact"):
+        await wdb.upsert_draft_toc(aid, original, require_token_if_exists=True)
+    published = await wdb.publish(aid)
+    assert "toc_appended_page_keys:b" in published["warnings"]
+    toc = (await wdb.get_revision_snapshot(aid, 1))["toc"]
+    assert toc["nodes"][0]["children"][0] == nested
+    assert toc["nodes"][1]["children"][0]["page_key"] == "b"
+    assert await wdb.get_draft_toc(aid) is None
+    await wdb.ensure_draft(aid)
+    checkout = await wdb.get_draft_toc(aid)
+    assert checkout["toc"] == toc
+
+    inputs = CompileInputsDB(async_pool)
+    owner = (await adb.get_artifact(aid))["owner_user_id"]
+    batch = await adb.create_batch(aid, channel="wiki_compile", file_name="", sheet_name="",
+                                   row_count=0, created_by=owner)
+    batch_id = batch["batch_id"]
+    assert await inputs.update_batch_details(batch_id, {"state": "awaiting_toc", "toc_version": 1})
+    assert await inputs.update_batch_details(batch_id, {"toc_version": 2},
+                                             guard_toc_version=1, guard_states=["awaiting_toc"])
+    assert not await inputs.update_batch_details(batch_id, {"state": "writing"},
+                                                 guard_toc_version=1, guard_states=["awaiting_toc"])
+    assert await inputs.update_batch_details(batch_id, {"state": "writing"},
+                                             guard_toc_version=2, guard_states=["awaiting_toc"])
+    assert await inputs.complete_batch(batch_id, {"state": "completed"}, row_count=0,
+                                       draft_toc=(aid, original, "compiler"))
+    assert (await wdb.get_draft_toc(aid))["toc"] == toc
+    await wdb.discard_draft(aid)
+    assert await wdb.get_draft_toc(aid) is None
+    assert (await wdb.get_revision_snapshot(aid, 1))["toc"] == toc
+
+
+@pytest.mark.parametrize("published", [False, True])
+async def test_rebuild_swaps_draft_and_recomputes_links_in_transaction(async_pool, published) -> None:
+    from knowledge_mining.mining.kb.db_wiki_rebuild import rebuild_base
+    from knowledge_mining.mining.kb.wiki_toc import tree, walk_pages
+
+    adb, wdb, aid = await _make_wiki(async_pool)
+    await _upsert(wdb, aid, _page("old", "旧机器页", "旧稿", origin="machine",
+                                  provenance=[{"kb_id": "kb-1", "snapshot_id": "snap-1", "unit_ids": ["u1"]}]))
+    await _upsert(wdb, aid, _page("manual", "人工页", "人工原文"))
+    await wdb.upsert_draft_toc(aid, tree([
+        {"type": "page", "node_id": "old-node", "page_key": "old"},
+        {"type": "page", "node_id": "old-manual-node", "page_key": "manual"},
+    ]))
+    if published:
+        await wdb.publish(aid)
+    artifact = await adb.get_artifact(aid)
+    actor = artifact["owner_user_id"]
+    batch = await adb.create_batch(aid, channel="wiki_compile", file_name="", sheet_name="",
+                                   row_count=0, created_by=actor)
+    batch_id = batch["batch_id"]
+    inputs = CompileInputsDB(async_pool)
+    candidate = tree([
+        {"type": "page", "node_id": "new-node", "page_key": "new"},
+        {"type": "page", "node_id": "candidate-manual-node", "page_key": "manual"},
+        {"type": "page", "node_id": "failed-node", "page_key": "failed"},
+    ])
+    await inputs.update_batch_details(batch_id, {"state": "writing", "rebuild": True, "toc_candidate": candidate})
+    page = _page("new", "新机器页", "[[manual|人工]] [[old|原页]]", origin="machine")
+    assert await inputs.stage_rebuild_page(aid, batch_id, page) == "written"
+    old_toc = await wdb.get_draft_toc(aid)
+    result = {"rebuild_base": rebuild_base(artifact, (old_toc or {}).get("updated_at")),
+              "stats": {"pages_written": 1},
+              "failed_toc_pages": [{"title": "未生成"}]}
+    assert await inputs.finish_rebuild(aid, batch_id, actor, result=result) == "awaiting_rebuild_apply"
+    old_revision = 1 if published else 0
+    assert await wdb.get_page(aid, old_revision, "old") is not None
+    assert await wdb.get_page(aid, 0, "new") is None
+
+    assert await inputs.finish_rebuild(aid, batch_id, actor) == "completed"
+    assert await wdb.get_page(aid, 0, "old") is None
+    assert (await wdb.get_page(aid, 0, "manual"))["body_md"] == "人工原文"
+    toc = (await wdb.get_draft_toc(aid))["toc"]
+    assert [page["page_key"] for page in walk_pages(toc["nodes"])] == ["new", "manual"]
+    assert toc["nodes"][1]["title"] == "人工维护"
+    assert {edge["to_page"]: edge["status"] for edge in await wdb.list_links(aid, revision=0)} == {
+        "manual": "valid", "old": "broken",
+    }
+    if published:
+        assert await wdb.get_page(aid, 1, "old") is not None
+    async with async_pool.connection() as conn:
+        remaining = await conn.execute("SELECT 1 FROM kb_wiki_compile_pages WHERE batch_id = %s", (batch_id,))
+        assert await remaining.fetchone() is None
+
+
+async def test_compile_stage_freeze_and_cancelled_page_write_guard(async_pool) -> None:
+    from knowledge_mining.mining.kb.wiki_compile_config import DEFAULT_COMPILE_CONFIG
+
+    adb, wdb, aid = await _make_wiki(async_pool)
+    owner = (await adb.get_artifact(aid))["owner_user_id"]
+    source_db, kb_id = await _seed_kb(async_pool)
+    doc_id = await _add_doc(source_db, kb_id)
+    await _seed_build(async_pool, kb_id=kb_id, document_id=doc_id, units=2)
+    inputs = CompileInputsDB(async_pool)
+    await inputs.upsert_source(aid, kb_id, {"directories": []}, owner)
+    assert len(await inputs.collect_units(kb_id, [], include_embeddings=False, max_rows=1)) == 1
+
+    original = await wdb.get_schema(aid, draft=True)
+    config = {**DEFAULT_COMPILE_CONFIG, "pages_per_batch": 1}
+
+    async def begin(conn, artifact, scopes):
+        schema = await wdb.compile_schema(conn, artifact, user=owner, expected_token=original["updated_at"],
+                                          check_token=True, settings={"compile_config": config})
+        return {"prepared_scopes": scopes, "compile_config_snapshot": schema["compile_config"]}
+
+    started = (await inputs.try_start_guard(aid, owner, max_units=30_000, prepare=begin))["batch"]
+    assert started["details"]["prepared_scopes"] == {kb_id: []}
+    assert started["details"]["compile_config_snapshot"] == config
+    first_id = started["batch_id"]
+    await inputs.update_batch_details(first_id, {"state": "awaiting_clusters"}, guard_states=["preparing"])
+    assert (await inputs.try_start_guard(aid, owner, max_units=30_000))["in_flight"]["batch_id"] == first_id
+    draft = await wdb.get_schema(aid, draft=True)
+    assert draft["editable"] is True
+
+    async def freeze(conn, artifact, scopes):
+        schema = await wdb.compile_schema(conn, artifact, user=owner, expected_token=draft["updated_at"],
+                                          check_token=True)
+        return {"schema_snapshot": schema, "state": "generating_toc"}
+
+    generated = await inputs.transition_compile(aid, first_id, owner, states=("awaiting_clusters",),
+                                                toc_version=None, prepare=freeze, fork=False)
+    assert generated["details"]["schema_snapshot"]["compile_config"] == config
+    with pytest.raises(WikiError, match="compile_in_progress"):
+        await wdb.save_schema(aid, draft["schema"], expected_updated_at=draft["updated_at"], updated_by=owner)
+
+    await inputs.update_batch_details(first_id, {"state": "awaiting_toc", "toc_version": 2})
+
+    async def successor(conn, artifact, scopes):
+        return {"state": "writing"}
+
+    with pytest.raises(WikiError, match="stale_artifact"):
+        await inputs.transition_compile(aid, first_id, owner, states=("awaiting_toc",),
+                                        toc_version=1, prepare=successor, fork=True)
+    next_batch = await inputs.transition_compile(aid, first_id, owner, states=("awaiting_toc",),
+                                                 toc_version=2, prepare=successor, fork=True)
+    assert (await inputs.batch_state(first_id))["details"]["state"] == "superseded"
+    assert next_batch["details"]["parent_batch_id"] == first_id
+    await wdb.upsert_page(aid, page_key="written", title="写入页", origin="machine",
+                          compile_batch_id=next_batch["batch_id"])
+    await inputs.update_batch_details(next_batch["batch_id"], {"state": "cancelled"}, guard_states=["writing"])
+    with pytest.raises(WikiError, match="invalid_compile_state"):
+        await wdb.upsert_page(aid, page_key="late", title="迟到页", origin="machine",
+                              compile_batch_id=next_batch["batch_id"])
+    assert [p["page_key"] for p in await wdb.list_pages(aid, revision=0)] == ["written"]
+
+
+async def test_page_update_candidates_apply_keep_and_stale_checks(async_pool) -> None:
+    from knowledge_mining.mining.kb.services.artifact_service import ArtifactService
+
+    adb, wdb, aid = await _make_wiki(async_pool)
+    artifact = await adb.get_artifact(aid)
+    owner = artifact["owner_user_id"]
+    await KbDB(async_pool).bind_domain(user_id=owner, domain=artifact["domain_id"])
+    service = ArtifactService(adb)
+    user = {"id": owner, "site_role": "user"}
+    inputs = CompileInputsDB(async_pool)
+
+    async def authorize(conn, art):
+        await service._assert_role(user, aid, "owner", "editor", locked_artifact=art, conn=conn)
+
+    actual = {}
+    for key in ("apply", "keep", "stale"):
+        actual[key] = await wdb.upsert_page(aid, page_key=key, title=key, body_md="原正文", origin="machine", ordinal=7)
+    manual = await wdb.upsert_page(aid, page_key="manual", title="人工页", body_md="原正文", origin="manual")
+    row = await adb.create_batch(aid, channel="wiki_compile", file_name="", sheet_name="", row_count=0, created_by=owner)
+    batch_id = row["batch_id"]
+    await inputs.update_batch_details(batch_id, {"state": "writing"})
+    proposed = {"title": "新标题", "page_type": "topic", "body_md": "新正文 [[manual|参照]]",
+                "flags": {}, "frontmatter": {"aliases": ["新标题"]}, "provenance": []}
+    for key, page in actual.items():
+        assert await wdb.stage_page_candidate(aid, batch_id, key, page["updated_at"], proposed) == "candidate"
+    assert await wdb.stage_page_candidate(aid, batch_id, "manual", manual["updated_at"], proposed) == "conflict"
+    unavailable = (await wdb.read_page_candidates(aid, batch_id))["candidates"]
+    assert {item["status"] for item in unavailable} == {"unavailable"}
+    with pytest.raises(WikiError, match="invalid_compile_state"):
+        await wdb.decide_page_candidate(aid, batch_id, unavailable[0]["candidate_id"], owner,
+                                         "apply", actual["apply"]["updated_at"], authorize)
+    assert await inputs.complete_batch(batch_id, {"state": "completed"}, row_count=0)
+    assert (await inputs.page_candidate_batches(aid))[0]["candidate_count"] == 3
+    assert any(issue["code"] == "unapplied_page_candidates" for issue in await wdb.draft_diagnostics(aid))
+    review = {item["page_key"]: item for item in (await wdb.read_page_candidates(aid, batch_id))["candidates"]}
+    candidate_id = review["apply"]["candidate_id"]
+    detail = await wdb.read_page_candidates(aid, batch_id, candidate_id)
+    assert detail["before"]["body_md"] == "原正文"
+    assert detail["after"]["body_md"] == proposed["body_md"]
+    assert (await wdb.get_page(aid, 0, "apply"))["body_md"] == "原正文"
+    with pytest.raises(WikiError, match="page_candidate_stale"):
+        await wdb.decide_page_candidate(aid, batch_id, candidate_id, owner, "apply", None, authorize)
+    applied = await wdb.decide_page_candidate(aid, batch_id, candidate_id, owner, "apply", actual["apply"]["updated_at"], authorize)
+    assert applied["status"] == "applied"
+    page = await wdb.get_page(aid, 0, "apply")
+    assert (page["title"], page["body_md"], page["ordinal"], page["origin"]) == (
+        "新标题", proposed["body_md"], 7, "machine")
+    assert (await wdb.list_links(aid, revision=0, page_key="apply"))[0]["to_page"] == "manual"
+    await wdb.decide_page_candidate(aid, batch_id, candidate_id, owner, "apply", actual["apply"]["updated_at"], authorize)
+    assert (await wdb.get_page(aid, 0, "apply"))["updated_at"] == page["updated_at"]
+    kept = await wdb.decide_page_candidate(aid, batch_id, review["keep"]["candidate_id"], owner, "keep", None, authorize)
+    assert kept["status"] == "kept" and (await wdb.get_page(aid, 0, "keep"))["body_md"] == "原正文"
+    await wdb.upsert_page(aid, page_key="stale", title="人工修订", body_md="手工正文", origin="manual")
+    with pytest.raises(WikiError, match="page_candidate_stale"):
+        await wdb.decide_page_candidate(aid, batch_id, review["stale"]["candidate_id"], owner,
+                                         "apply", actual["stale"]["updated_at"], authorize)
+    assert (await wdb.get_page(aid, 0, "stale"))["body_md"] == "手工正文"
+
+
+async def test_custom_type_with_legacy_snapshot_checkout_and_discard(async_pool) -> None:
+    adb, wdb, aid = await _make_wiki(async_pool, default_blocks=True)
+    raw = "# 旧主题页\n\n> 概述\n\n## 核心事实\n\n结论。\n"
+    body = annotate_legacy_wiki_body(raw, legacy_wiki_schema()["page_types"][0])
+    await _publish_v1(adb, wdb, aid, _page("old", "旧主题页", body))
+    # Reproduce a pre-013 release. A read or a new publish must not rewrite it.
+    async with async_pool.connection() as conn:
+        await conn.execute(
+            "UPDATE kb_artifact_revisions SET schema_json = schema_json - 'wiki_schema'"
+            " WHERE artifact_id = %s AND revision = 1", (aid,),
+        )
+        await conn.execute("UPDATE kb_wiki_pages SET body_md = %s WHERE artifact_id = %s AND revision = 1",
+                           (raw, aid))
+    legacy = await wdb.get_schema(aid, revision=1)
+    assert legacy["schema"] == legacy_wiki_schema()
+    assert "wiki_schema" not in (await wdb.get_revision_snapshot(aid, 1))
+
+    draft = await wdb.get_schema(aid, draft=True)
+    faq = {"key": "faq", "name": "常见问题"}
+    custom = {**draft["schema"], "page_types": [*draft["schema"]["page_types"], faq]}
+    saved = await wdb.save_schema(aid, custom, expected_updated_at=draft["updated_at"], updated_by="editor-1")
+    assert saved["revision"] == 0
+    with pytest.raises(WikiError, match="stale_artifact"):
+        await wdb.save_schema(aid, custom, expected_updated_at=draft["updated_at"], updated_by="editor-2")
+    for page_key in ("faq-1", "faq-2"):
+        await _upsert(wdb, aid, _page(page_key, page_key, "第一行正文", page_type="faq"))
+    unknown = await _upsert(wdb, aid, _page("unknown", "未知类型", page_type="typo"))
+    assert any(issue["code"] == "invalid_page_type" for issue in unknown["diagnostics"])
+    with pytest.raises(WikiError, match="publish_validation_failed"):
+        await wdb.publish(aid)
+    await wdb.delete_page(aid, "unknown")
+    assert (await wdb.publish(aid))["revision"] == 2
+    assert (await wdb.get_schema(aid, revision=2))["schema"] == custom
+    assert "wiki_schema" not in (await wdb.get_revision_snapshot(aid, 1))
+    assert (await wdb.get_page(aid, 1, "old"))["body_md"] == raw
+    assert (await wdb.get_page(aid, 2, "old"))["body_md"] == body
+
+    await wdb.ensure_draft(aid)
+    draft = await wdb.get_schema(aid, draft=True)
+    saved = await wdb.save_schema(aid, legacy_wiki_schema(), expected_updated_at=draft["updated_at"], updated_by="editor-1")
+    assert [page["page_key"] for page in saved["affected_pages"] if page["missing_page_type"]] == ["faq-1", "faq-2"]
+    assert (await wdb.get_page(aid, 0, "faq-1"))["body_md"] == "第一行正文"
+    with pytest.raises(WikiError, match="publish_validation_failed"):
+        await wdb.publish(aid)
+    await wdb.discard_draft(aid)
+    assert (await wdb.get_schema(aid, draft=True))["schema"] == custom
+    await wdb.rollback_to(aid, 1)
+    await wdb.ensure_draft(aid)
+    assert (await wdb.get_schema(aid, draft=True))["schema"] == legacy_wiki_schema()
+    assert await wdb.get_page(aid, 0, "faq-1") is None
+
+
+async def test_017_migration_keeps_existing_pages_and_release_json(async_pool) -> None:
+    from psycopg import sql
+
+    migration = (Path(__file__).resolve().parents[3] / "databases" / "migrations"
+                 / "core" / "20261128_017_kb_wiki_draft_schemas.sql")
+    schema = sql.Identifier("wiki_upgrade_" + uuid.uuid4().hex)
+    async with async_pool.connection() as conn:
+        async with conn.transaction(force_rollback=True):
+            await conn.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
+            await conn.execute(sql.SQL("SET LOCAL search_path TO {}").format(schema))
+            await conn.execute(
+                """CREATE TABLE kb_wiki_pages (
+                       page_type TEXT NOT NULL CONSTRAINT ck_wiki_pages_type
+                       CHECK (page_type IN ('topic','glossary','contradiction','open_question'))
+                   );
+                   CREATE TABLE kb_artifact_revisions (schema_json JSONB NOT NULL);
+                   INSERT INTO kb_wiki_pages VALUES ('topic');
+                   INSERT INTO kb_artifact_revisions VALUES ('{"pages":[{"page_type":"topic"}],"toc":{}}');"""
+            )
+            await conn.execute(migration.read_text(encoding="utf-8"))
+            await conn.execute("INSERT INTO kb_wiki_pages VALUES ('faq')")
+            cur = await conn.execute("SELECT page_type FROM kb_wiki_pages ORDER BY page_type")
+            assert [row["page_type"] for row in await cur.fetchall()] == ["faq", "topic"]
+            cur = await conn.execute("SELECT schema_json FROM kb_artifact_revisions")
+            assert (await cur.fetchone())["schema_json"] == {"pages": [{"page_type": "topic"}], "toc": {}}
+            cur = await conn.execute("SELECT count(*) AS n FROM kb_wiki_draft_schemas")
+            assert (await cur.fetchone())["n"] == 0
 
 async def test_page_crud_roundtrip(async_pool) -> None:
     adb, wdb, aid = await _make_wiki(async_pool)
@@ -181,7 +489,8 @@ async def test_publish_full_transaction(async_pool) -> None:
     )
     # 返回契约（66号批次1扩展）：warnings=toc 解析警示（本例无草稿行、
     # 派生无警示 → 空）
-    assert result == {"revision": 1, "page_count": 2, "warnings": []}
+    assert result["revision"] == 1 and result["page_count"] == 2
+    assert len(result["warnings"]) == 2 and all("provenance" in warning for warning in result["warnings"])
 
     rev = await adb.get_revision(aid, 1)
     assert rev is not None and rev["row_count"] == 2
@@ -189,9 +498,9 @@ async def test_publish_full_transaction(async_pool) -> None:
     assert [p["page_key"] for p in schema["pages"]] == ["概述", "细节"]
     assert schema["pages"][0]["origin"] == "manual"
     # 无 toc 草稿行 → 按 ordinal 派生：两页均 manual → 「手工页」节
-    assert schema["toc"] == {"sections": [
+    assert toc_view(schema["toc"])["sections"] == [
         {"section_title": "手工页", "page_keys": ["概述", "细节"]},
-    ]}
+    ]
     assert schema["glossary"] == []  # 批次3填充
     assert rev["change_summary"] == "首发" and rev["published_by"] == "editor-1"
 
@@ -764,19 +1073,21 @@ async def test_unit_source_provenance_gate_and_unit_join(async_pool) -> None:
                       change_summary="v1", published_by="editor-1")
 
     # 命中：真身行 + provenance 的 (kb_id, snapshot_id)
-    row = await inputs.unit_source(aid, rid0, [1])
+    owner_id = (await kbdb.get_kb(kb_id))["owner_id"]
+    row = await inputs.unit_source(aid, rid0, [1], user_id=owner_id)
     assert row == {"kb_id": kb_id, "snapshot_id": snap,
-                   "content_text": "单元0", "section_ref": "s-0"}
+                   "content_text": "单元0", "section_ref": "s-0", "total_chars": 3,
+                   "content_hash": hashlib.md5("单元0".encode()).hexdigest()}
 
     # 归属门：库里存在但不在本制品 provenance（rev1）→ None
-    assert await inputs.unit_source(aid, rid1, [1]) is None
+    assert await inputs.unit_source(aid, rid1, [1], user_id=owner_id) is None
     # 完全未知 unit → None
-    assert await inputs.unit_source(aid, "ru-none", [1]) is None
+    assert await inputs.unit_source(aid, "ru-none", [1], user_id=owner_id) is None
     # revision 不匹配（发布清 rev0；rev2 不存在）→ None
-    assert await inputs.unit_source(aid, rid0, [0]) is None
-    assert await inputs.unit_source(aid, rid0, [2]) is None
+    assert await inputs.unit_source(aid, rid0, [0], user_id=owner_id) is None
+    assert await inputs.unit_source(aid, rid0, [2], user_id=owner_id) is None
     # 空 revision 集（调用方 runtime 空集语义）→ None
-    assert await inputs.unit_source(aid, rid0, []) is None
+    assert await inputs.unit_source(aid, rid0, [], user_id=owner_id) is None
 
     # 多页含同一 unit：第二页 page_key 序在前 → 确定性取该页的 provenance 账
     await wdb.ensure_draft(aid)   # checkout current→rev0
@@ -785,16 +1096,15 @@ async def test_unit_source_provenance_gate_and_unit_join(async_pool) -> None:
     art = await adb.get_artifact(aid)
     await wdb.publish(aid, expected_updated_at=art["updated_at"],
                       change_summary="v2", published_by="editor-1")
-    row2 = await inputs.unit_source(aid, rid0, [2])
-    assert row2 == {"kb_id": kb_id, "snapshot_id": snap,
-                    "content_text": "单元0", "section_ref": "s-0"}
+    row2 = await inputs.unit_source(aid, rid0, [2], user_id=owner_id)
+    assert row2 == row
 
     # 原文退役：真身删除 → JOIN 不上 → None（页 provenance 仍在）
     async with async_pool.connection() as conn:
         await conn.execute(
             "DELETE FROM asset_retrieval_units_v2 WHERE representation_id = %s",
             (rid0,))
-    assert await inputs.unit_source(aid, rid0, [1]) is None
+    assert await inputs.unit_source(aid, rid0, [1], user_id=owner_id) is None
 
 
 async def test_update_batch_details_merge_and_latest_compile_batch(
@@ -1046,9 +1356,7 @@ async def test_draft_toc_roundtrip(async_pool) -> None:
 
 
 async def test_publish_freezes_toc(async_pool) -> None:
-    """发布冻结：预置 toc 行（含 1 个已删页键 + 漏 1 个现存页）→ publish →
-    快照 toc 无死键、漏页落尾部「其他」节、返回 warnings 带 dropped/
-    appended 两组键；toc 草稿行发布后保留（设计态持续存在，下次编辑起点）。"""
+    """悬空目录节点阻断发布；移除后漏页仍能随快照发布。"""
     adb, wdb, aid = await _make_wiki(async_pool)
     await wdb.ensure_draft(aid)
     await _upsert(wdb, aid, _page("页A", "页A", "a", ordinal=0))
@@ -1061,24 +1369,38 @@ async def test_publish_freezes_toc(async_pool) -> None:
         ]}, updated_by="editor-1")
 
     art = await adb.get_artifact(aid)
+    diagnostics = await wdb.draft_diagnostics(aid)
+    dangling = next(issue for issue in diagnostics if issue["code"] == "toc_page_not_found")
+    assert dangling["severity"] == "error" and dangling["page_key"] == "死页X" and dangling["node_id"]
+    assert any(issue["code"] == "toc_page_unplaced" and issue["page_key"] == "页C" for issue in diagnostics)
+    with pytest.raises(WikiError, match="publish_validation_failed") as blocked:
+        await wdb.publish(aid, expected_updated_at=art["updated_at"])
+    assert dangling in blocked.value.diagnostics
+    assert await adb.get_revision(aid, 1) is None
+    assert await wdb.count_pages(aid, 0) == 3
+    async with async_pool.connection() as conn:
+        await upsert_draft_toc(conn, aid, {"sections": [
+            {"section_title": "节1", "page_keys": ["页A"]},
+            {"section_title": "节2", "page_keys": ["页B"]},
+        ]}, updated_by="editor-1")
+
     result = await wdb.publish(
         aid, expected_updated_at=art["updated_at"],
         change_summary="含目录", published_by="editor-1",
     )
     assert result["revision"] == 1
     warnings = result["warnings"]
-    assert any(w.startswith("toc_dropped_page_keys:死页X") for w in warnings)
     assert any(w.startswith("toc_appended_page_keys:页C") for w in warnings)
 
     schema = (await adb.get_revision(aid, 1))["schema_json"]
-    assert schema["toc"] == {"sections": [
-        {"section_title": "节1", "page_keys": ["页A"]},  # 死键已剔
+    assert toc_view(schema["toc"])["sections"] == [
+        {"section_title": "节1", "page_keys": ["页A"]},
         {"section_title": "节2", "page_keys": ["页B"]},
         {"section_title": "其他", "page_keys": ["页C"]},  # 漏页尾部追加
-    ]}
-    # 草稿行发布后保留（冻结进快照 ≠ 清草稿）
+    ]
+    # 发布后从版本快照读取目录。草稿检出时再复制该版本的树。
     async with async_pool.connection() as conn:
-        assert await get_draft_toc(conn, aid) is not None
+        assert await get_draft_toc(conn, aid) is None
 
 
 async def test_publish_derives_toc_when_absent(async_pool) -> None:
@@ -1087,15 +1409,16 @@ async def test_publish_derives_toc_when_absent(async_pool) -> None:
     「手工页」节；派生无警示（warnings 空）。"""
     adb, wdb, aid = await _make_wiki(async_pool)
     await wdb.ensure_draft(aid)
-    await _upsert(wdb, aid, _page("机1", "机1", "x", ordinal=1001,
-                                  origin="machine"))
-    await _upsert(wdb, aid, _page("机2", "机2", "x", ordinal=1002,
-                                  origin="machine"))
-    await _upsert(wdb, aid, _page("机3", "机3", "x", ordinal=2001,
-                                  origin="machine"))
-    await _upsert(wdb, aid, _page(
-        "矛盾1", "矛盾1", "x", ordinal=910001, origin="machine",
-        page_type="contradiction"))
+    kbdb, kb_id = await _seed_kb(async_pool)
+    doc_id = await _add_doc(kbdb, kb_id)
+    snapshot = await _seed_build(async_pool, kb_id=kb_id, document_id=doc_id, units=1)
+    provenance = [{"kb_id": kb_id, "snapshot_id": snapshot, "unit_ids": [f"ru-{snapshot[:16]}-0"]}]
+    for key, ordinal in (("机1", 1001), ("机2", 1002), ("机3", 2001)):
+        await _upsert(wdb, aid, _page(key, key, "x", ordinal=ordinal, origin="machine", provenance=provenance))
+    special = _page("矛盾1", "矛盾1", "## 双方主张\n证据\n\n## 分析\n分析\n\n## 裁决\n待定",
+                    ordinal=910001, origin="machine", page_type="contradiction")
+    special["frontmatter"] = {"claim_a": "A", "claim_b": "B", "severity": "low"}
+    await _upsert(wdb, aid, special)
     await _upsert(wdb, aid, _page("手1", "手1", "x", ordinal=0,
                                   origin="manual"))
 
@@ -1104,15 +1427,15 @@ async def test_publish_derives_toc_when_absent(async_pool) -> None:
         aid, expected_updated_at=art["updated_at"],
         change_summary="派生目录", published_by="editor-1",
     )
-    assert result["warnings"] == []
+    assert result["warnings"] and all("provenance" in warning for warning in result["warnings"])
 
     schema = (await adb.get_revision(aid, 1))["schema_json"]
-    assert schema["toc"] == {"sections": [
+    assert toc_view(schema["toc"])["sections"] == [
         {"section_title": "第1节", "page_keys": ["机1", "机2"]},
         {"section_title": "第2节", "page_keys": ["机3"]},
         {"section_title": "矛盾对照", "page_keys": ["矛盾1"]},
         {"section_title": "手工页", "page_keys": ["手1"]},
-    ]}
+    ]
 
 
 async def test_rollback_reads_old_toc(async_pool) -> None:
@@ -1144,14 +1467,14 @@ async def test_rollback_reads_old_toc(async_pool) -> None:
         change_summary="r2", published_by="e2",
     )
     r2_toc = (await adb.get_revision(aid, 2))["schema_json"]["toc"]
-    assert r2_toc["sections"][0]["section_title"] == "节B"
+    assert toc_view(r2_toc)["sections"][0]["section_title"] == "节B"
 
     art = await adb.get_artifact(aid)
     await wdb.rollback_to(aid, 1, expected_updated_at=art["updated_at"])
     r1_toc = (await adb.get_revision(aid, 1))["schema_json"]["toc"]
-    assert r1_toc == {"sections": [
+    assert toc_view(r1_toc)["sections"] == [
         {"section_title": "节A", "page_keys": ["页"]},
-    ]}
+    ]
 
 
 async def test_hard_delete_cascades_toc_row(async_pool) -> None:
@@ -1197,6 +1520,6 @@ async def test_publish_survives_malformed_toc_row(async_pool) -> None:
     assert any(w.startswith("toc_appended_page_keys:页A")
                for w in result["warnings"])
     schema = (await adb.get_revision(aid, 1))["schema_json"]
-    assert schema["toc"] == {"sections": [
+    assert toc_view(schema["toc"])["sections"] == [
         {"section_title": "其他", "page_keys": ["页A"]},
-    ]}
+    ]

@@ -20,7 +20,9 @@ CURRENT_SCHEMA_VERSION = "2026.09.user-lifecycle-retrieval-v1"
 # S1 文件格式支持补全：加 014（快照 MIME 白名单放宽，legacy office）后刷新。
 # S2 文件格式支持补全：加 015（快照 MIME 白名单放宽，csv/json）后刷新。
 # S3 文件格式支持补全：加 016（快照 MIME 白名单放宽，image png/jpeg）后刷新。
-CURRENT_SCHEMA_CHECKSUM = "c2dcb652ddc31c9d70de332ab6b3247d08deae93b2a8e3a2f44d899027ece262"
+# PR#16 Wiki 升级合并：加 017/018（kb_wiki_draft_schemas + kb_wiki_compile_pages，
+# 原分支 013/014 重编号）后刷新。
+CURRENT_SCHEMA_CHECKSUM = "0e2a4d03beeb81e7bae1bcee39a77f2d7c6492b6c798c9c1c3c502bc94065e82"
 SCHEMA_MARKER_ID = f"schema/{CURRENT_SCHEMA_VERSION}"
 MIGRATION_LEDGER_TABLE = "cmkb_schema_migrations"
 LEGACY_COMPAT_TABLES: tuple[str, ...] = ("mcp_open_kbs", "mcp_access")
@@ -99,6 +101,8 @@ FORMAL_TABLES: frozenset[str] = frozenset({
     "kb_wiki_page_units",
     # wiki 目录草稿（66号批次1，迁移 011）：设计态 toc，发布时冻结进 revisions
     "kb_wiki_tocs",
+    "kb_wiki_draft_schemas",
+    "kb_wiki_compile_pages",
     # 知识制品工作台（67号 MVP，迁移 012）：登记/成员/来源/运行/输出/绑定/导出
     "kb_workspaces",
     "kb_workspace_members",
@@ -140,6 +144,8 @@ PREVIOUS_RELEASE_TABLES: frozenset[str] = frozenset(
             "kb_wiki_page_links",
             "kb_wiki_page_units",
             "kb_wiki_tocs",
+            "kb_wiki_draft_schemas",
+            "kb_wiki_compile_pages",
             # 67号工作台七表（迁移 012）本版新增，源库必然缺席，一并从上一版基线扣除
             "kb_workspaces",
             "kb_workspace_members",
@@ -186,5 +192,6 @@ RETIRED_TABLES: tuple[str, ...] = (
 if len(RETIRED_TABLES) != len(set(RETIRED_TABLES)):  # pragma: no cover - import guard
     raise RuntimeError("RETIRED_TABLES contains duplicates")
 
-if EXPECTED_FORMAL_TABLES != 74:  # pragma: no cover - import guard
-    raise RuntimeError("FORMAL_TABLES must contain exactly 74 names")
+if EXPECTED_FORMAL_TABLES != 76:  # pragma: no cover - import guard
+    # 74（v1.2.3：+asset_figure_caption_cache）+ PR#16 两条 wiki 表 = 76
+    raise RuntimeError("FORMAL_TABLES must contain exactly 76 names")

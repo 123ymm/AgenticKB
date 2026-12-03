@@ -17,6 +17,15 @@ function renderToHost(md: string): HTMLElement {
 }
 
 describe('renderWikiMarkdown', () => {
+  it('只渲染代码以外的链接和来源引用', () => {
+    const sample = '```md\n<!-- section:proof -->\n[[example]] [[src:sample]]\n```\n\n`[[inline]]` [[home|首页]]'
+    const host = renderToHost(sample)
+    expect(host.querySelector('pre')?.textContent).toContain('<!-- section:proof -->')
+    expect(host.querySelector('pre')?.textContent).toContain('[[src:sample]]')
+    expect(host.querySelector('a[data-wiki-page="example"], a[data-wiki-page="inline"], sup[data-unit-id]')).toBeNull()
+    expect(host.querySelector('a[data-wiki-page="home"]')?.textContent).toBe('首页')
+  })
+
   it('[[页面key]] 渲染为站内锚——data-wiki-page 属性 sanitize 后存活', () => {
     const host = renderToHost('见 [[home]] 页面')
     const anchor = host.querySelector('a[data-wiki-page="home"]')
@@ -39,6 +48,16 @@ describe('renderWikiMarkdown', () => {
     expect(sup?.getAttribute('data-unit-id')).toBe('unit-123')
     expect(sup?.getAttribute('title')).toBe('unit-123')
     expect(sup?.textContent).toBe('¶')
+  })
+
+  it('为纯引文来源项提供可点击的切片名称，并保留带摘要的来源文本', () => {
+    const host = renderToHost('## 来源\n\n- [[src:abcdef0123456789abcd]]\n- [[src:u2]] — 供电切片摘要\n- `[[src:u3]]`')
+    const button = host.querySelector('button.wiki-src-entry')
+    expect(button?.textContent).toBe('查看来源切片 · abcdef01…abcd')
+    expect(extractWikiSrcUnit(button)).toBe('abcdef0123456789abcd')
+    expect(host.querySelector('li sup[data-unit-id="u2"]')?.parentElement?.textContent).toContain('供电切片摘要')
+    expect(host.querySelector('code')?.textContent).toBe('[[src:u3]]')
+    expect(host.querySelectorAll('button.wiki-src-entry')).toHaveLength(1)
   })
 
   it('key/锚文本/unit_id 含 HTML 特殊字符时先转义——属性值 round-trip 原文且无逃逸标签', () => {

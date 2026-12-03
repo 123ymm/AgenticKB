@@ -2,7 +2,7 @@
   <div class="wiki-reader" data-test="wiki-reader">
     <!-- 加载中/清单失败/未发布（current_revision=0 → 清单为空即判）——单 EmptyState，不白屏 -->
     <EmptyState
-      v-if="loading || pages.length === 0"
+      v-if="loading || !!loadFailedText || (!canWrite && pages.length === 0)"
       :text="emptyText"
       data-test="wiki-reader-empty"
     />
@@ -13,14 +13,14 @@
     <template v-else>
       <!-- 未选页时收成两轨（右栏 v-if 不渲染——固定三轨会留 282px 空白洞） -->
       <div class="wiki-reader__shell" :class="{ 'is-two-col': !page }">
-      <aside class="wiki-reader__toc">
+      <aside ref="directoryRail" class="wiki-reader__toc">
         <div class="wiki-reader__rail-head">
           <span class="wiki-reader__rail-label">页面目录</span>
           <span class="wiki-reader__rail-count">{{ sortedPages.length }} 页</span>
         </div>
 
         <!-- 检索区（批次4）：回车/图标触发，结果渲染在侧栏 -->
-        <div class="wiki-reader__search">
+        <div v-if="revision === undefined" class="wiki-reader__search">
           <el-input
             v-model="searchQuery"
             size="small"
@@ -68,72 +68,36 @@
         </div>
 
         <div class="wiki-reader__toc-body">
-          <!-- 分节目录（编译自动分节；设计态可拖拽调整=换节/排序，保存后生效于发布） -->
-          <section
-            v-for="(group, gi) in displayGroups"
-            :key="gi"
-            class="wiki-reader__toc-group"
-            :data-test="group.title !== null ? 'wiki-reader-toc-section' : undefined"
-            @drop="editable && onDropSection(groupIndex(gi))"
-          >
-            <div v-if="groupTitle(group)" class="wiki-reader__toc-group-title">
-              <template v-if="editable && group.title !== null">
-                <el-input
-                  :model-value="group.title"
-                  size="small"
-                  class="wiki-reader__toc-group-edit"
-                  @update:model-value="(value: string) => renameSection(sectionIndex(gi), value)"
-                />
-                <span
-                  class="wiki-reader__toc-group-del"
-                  role="button"
-                  aria-label="删除本节"
-                  title="删除本节（节内页回落未分节）"
-                  @click="removeSection(sectionIndex(gi))"
-                >✕</span>
-              </template>
-              <template v-else>{{ groupTitle(group) }}（{{ group.pages.length }}）</template>
-            </div>
-            <button
-              v-for="(item, ii) in group.pages"
-              :key="item.page_key"
-              type="button"
-              class="wiki-reader__toc-item"
-              :class="{ 'is-active': item.page_key === selectedKey, 'is-dragover': dragOverKey === item.page_key }"
-              data-test="wiki-reader-toc-item"
-              :draggable="editable"
-              @click="selectPage(item.page_key)"
-              @dragstart="editable && onDragStart(item.page_key)"
-              @dragover.prevent="editable && (dragOverKey = item.page_key)"
-              @dragleave="editable && (dragOverKey = '')"
-              @drop.stop.prevent="editable && onDropItem(groupIndex(gi), ii)"
-            >
-              <span class="wiki-reader__toc-title">{{ item.title }}</span>
-              <span class="wiki-reader__toc-sub">
-                {{ pageTypeMeta(item.page_type)?.label ?? item.page_type }}{{ item.origin === 'manual' ? ' · 人工修订' : '' }}
-              </span>
-              <span
-                v-if="canWrite"
-                class="wiki-reader__toc-del"
-                role="button"
-                aria-label="删除页面"
-                title="删除页面"
-                data-test="wiki-page-delete"
-                @click.stop="removePage(item)"
-              >✕</span>
+          <div v-if="editable && missingTocNodes.length" class="wiki-reader__toc-issues">
+            <button v-for="leaf in missingTocNodes" :key="leaf.node_id" type="button"
+              :data-missing-node="leaf.node_id" :disabled="tocSaving" @click="removeMissingNode(leaf.node_id)">
+              移除缺失页面「{{ leaf.page_key }}」
             </button>
-            <p v-if="editable && group.pages.length === 0" class="wiki-reader__toc-empty-hint">
-              拖入页面到本节
-            </p>
-          </section>
+          </div>
+          <!-- @vue-generic {WikiTocLeaf} -->
+          <WikiDirectoryTree :nodes="tocNodes" :editable="editable && !tocSaving" hide-node-actions
+            @change="markTocDirty">
+            <template #page="{ page: leaf }">
+              <button v-if="pageByKey.get(leaf.page_key)" type="button" class="wiki-reader__toc-item"
+                :class="{ 'is-active': leaf.page_key === selectedKey }" data-test="wiki-reader-toc-item"
+                @click="selectPage(leaf.page_key)">
+                <span class="wiki-reader__toc-title">{{ pageByKey.get(leaf.page_key)?.title }}</span>
+                <span class="wiki-reader__toc-sub">
+                  {{ pageTypeMeta(pageByKey.get(leaf.page_key)!.page_type)?.label ?? pageByKey.get(leaf.page_key)!.page_type }}
+                  {{ pageByKey.get(leaf.page_key)?.origin === 'manual' ? ' · 人工修订' : '' }}
+                </span>
+              </button>
+              <span v-else class="wiki-reader__toc-sub">已不存在 · {{ leaf.page_key }}</span>
+            </template>
+          </WikiDirectoryTree>
 
           <button
             v-if="editable"
             type="button"
             class="wiki-reader__toc-add-section"
             data-test="wiki-toc-add-section"
-            @click="addSection"
-          >＋ 新增节</button>
+            @click="addDirectoryGroup"
+          >＋ 新增分组</button>
         </div>
 
         <div v-if="canWrite" class="wiki-reader__rail-foot">
@@ -166,6 +130,8 @@
               {{ pageTypeMeta(page.page_type)?.label ?? page.page_type }}
             </span>
             <span class="wiki-reader__page-time">更新于 {{ formatTime(page.updated_at) }}</span>
+            <el-button v-if="!editing" size="small" plain data-test="wiki-export-md"
+              @click="exportMarkdown">导出 Markdown</el-button>
             <span v-if="canWrite && !editing" class="wiki-reader__page-actions">
               <el-button
                 size="small"
@@ -182,7 +148,11 @@
             </span>
           </div>
 
-          <!-- 编辑模式：markdown 源文 textarea；保存后整页标记人工修订 -->
+          <ul v-if="canWrite && page.diagnostics?.length" class="wiki-reader__diagnostics" data-test="wiki-page-diagnostics">
+            <li v-for="(issue, index) in page.diagnostics" :key="index" :class="{ 'is-error': issue.severity === 'error' }">
+              {{ issue.severity === 'error' ? '待修复' : '提示' }} · {{ issue.line ? '第 ' + issue.line + ' 行 · ' : '' }}{{ issue.message }}
+            </li>
+          </ul>
           <template v-if="editing">
             <div class="wiki-reader__edit-bar">
               <span class="wiki-reader__edit-addr">page_key：{{ selectedKey }} · 保存后记录为人工修订页</span>
@@ -195,13 +165,8 @@
                 @click="saveBody"
               >保存正文</el-button>
             </div>
-            <el-input
-              v-model="editBody"
-              type="textarea"
-              :rows="18"
-              class="wiki-reader__editor"
-              data-test="wiki-body-editor"
-            />
+            <WikiBodyEditor ref="bodyEditor" v-model="editBody" :artifact-id="artifactId" :page-type="page.page_type"
+              :defined="!!definitionFor(page.page_type)" :targets="sortedPages" :rows="16" class="wiki-reader__editor" />
           </template>
           <!-- 阅读模式（默认）：正文即排版（无内框），点击委托切页/复制切片 ID -->
           <article
@@ -270,14 +235,15 @@
     </template>
 
     <!-- 页面属性（结构化字段归口：标题/页型/序号/别名/标签/frontmatter JSON） -->
-    <el-dialog v-model="propsVisible" :title="propsIsNew ? '新建页面' : '页面属性'" width="620px">
-      <el-form label-width="130px">
+    <el-dialog v-model="propsVisible" :title="propsIsNew ? '新建页面' : '页面属性'"
+      :width="propsIsNew ? 'min(850px, 94vw)' : '620px'" @opened="focusPropertyIssue">
+      <el-form ref="propertyFields" label-width="130px">
         <el-form-item label="标题">
           <el-input v-model="propsForm.title" data-test="wiki-title" />
         </el-form-item>
-        <el-form-item label="页面类型">
+        <el-form-item label="页面类型" data-wiki-field="page_type">
           <el-select v-model="propsForm.pageType" data-test="wiki-page-type">
-            <el-option v-for="t in PAGE_TYPES" :key="t.value" :value="t.value" :label="t.label" />
+            <el-option v-for="t in pageTypeOptions" :key="t.value" :value="t.value" :label="t.label" />
           </el-select>
         </el-form-item>
         <el-form-item v-if="propsIsNew" label="page_key（可选）">
@@ -286,19 +252,39 @@
         <el-form-item label="序号 ordinal">
           <el-input-number v-model="propsForm.ordinal" :min="0" data-test="wiki-ordinal" />
         </el-form-item>
-        <el-form-item label="别名（逗号分隔）">
+        <el-form-item label="别名（逗号分隔）" data-wiki-field="aliases">
           <el-input v-model="propsForm.aliases" data-test="wiki-aliases" />
         </el-form-item>
-        <el-form-item label="标签（逗号分隔）">
+        <el-form-item label="标签（逗号分隔）" data-wiki-field="tags">
           <el-input v-model="propsForm.tags" data-test="wiki-tags" />
         </el-form-item>
         <el-alert
           v-if="requiredKeys.length > 0"
           type="warning"
           :closable="false"
-          :title="`「${propsForm.pageType}」页必填 frontmatter 键：${requiredKeys.join('、')}——在下方 JSON 区填写`"
+          :title="`必填页面属性：${requiredKeys.join('、')}。可先存草稿，发布前补齐。`"
         />
-        <el-form-item label="frontmatter JSON">
+        <el-form-item v-for="field in metadataFields" :key="field.key" :label="field.name" :required="field.required"
+          :data-wiki-field="field.key">
+          <div class="wiki-reader__metadata-control">
+            <el-select v-if="field.type === 'boolean'" :model-value="booleanField(field.key)"
+              clearable placeholder="未填写" @update:model-value="(value: string) => setMetadata(field.key, value ? value === 'true' : undefined)">
+              <el-option label="是" value="true" />
+              <el-option label="否" value="false" />
+            </el-select>
+            <el-select v-else-if="field.type === 'enum'" :model-value="textField(field.key)" clearable
+              placeholder="请选择" @update:model-value="(value: string) => setMetadata(field.key, value || undefined)">
+              <el-option v-for="option in field.options" :key="option" :label="option" :value="option" />
+            </el-select>
+            <el-input-number v-else-if="field.type === 'number'" :model-value="numberField(field.key)"
+              @update:model-value="(value: number | undefined) => setMetadata(field.key, value ?? undefined)" />
+            <el-input v-else :model-value="textField(field.key)"
+              @update:model-value="(value: string) => setMetadata(field.key, value)" />
+            <small v-if="field.description">{{ field.description }}</small>
+            <small v-if="!propsIsNew && fieldIssue(field.key)" class="wiki-reader__json-error">{{ fieldIssue(field.key) }}</small>
+          </div>
+        </el-form-item>
+        <el-form-item label="高级属性 JSON" data-wiki-field="advanced">
           <el-input
             v-model="frontmatterJson"
             type="textarea"
@@ -311,7 +297,12 @@
           </p>
         </el-form-item>
       </el-form>
+      <WikiBodyEditor v-if="propsVisible && propsIsNew" v-model="newBody" :artifact-id="artifactId"
+        :page-type="propsForm.pageType" :defined="!!definitionFor(propsForm.pageType)"
+        :targets="sortedPages" :can-propose-type="!!schemaView?.editable" @propose-type="defineTypeFromOutline" />
       <template #footer>
+        <el-button v-if="editable && !propsIsNew && page" type="danger" text :disabled="saving"
+          data-test="wiki-page-delete" @click="removePage(page)">删除页面</el-button>
         <el-button @click="propsVisible = false">取消</el-button>
         <el-button
           type="primary"
@@ -360,7 +351,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import type { ComponentPublicInstance } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Loading, Search } from '@element-plus/icons-vue'
@@ -370,25 +362,40 @@ import { useArtifactsApi } from '@/api/artifacts'
 import { apiErrorDetail } from '@/api/proxyClient'
 import EmptyState from '@/components/common/EmptyState.vue'
 import WikiGraphCanvas from './WikiGraphCanvas.vue'
+import WikiBodyEditor from './WikiBodyEditor.vue'
+import WikiDirectoryTree from './WikiDirectoryTree.vue'
+import { legacyTocNodes, newTocGroup, tocLeaves } from '@/utils/wikiToc'
 import { extractWikiNavTarget, extractWikiSrcUnit, renderWikiMarkdown } from '@/utils/markdown'
 import { buildWikiNeighborhood } from '@/utils/wikiGraph'
 import type {
   WikiLink,
   WikiPage,
+  WikiDiagnostic,
   WikiPageMeta,
   WikiPageType,
+  WikiPageTypeDefinition,
+  WikiBlockDefinition,
+  WikiSchemaEnvelope,
   WikiSearchHit,
-  WikiTocSnapshotResolved,
+  WikiTocLeaf,
+  WikiTreeNode,
   WikiUnitSource,
 } from '@/types/artifacts'
 
-/** 四页型徽标表（63号 §4.3）。 */
-const PAGE_TYPES = [
+/** Built-in labels for a reader connected to a server without the schema endpoint. */
+const BUILTIN_PAGE_TYPES = [
   { value: 'topic', label: '主题', tag: 'primary' },
   { value: 'glossary', label: '术语', tag: 'success' },
   { value: 'contradiction', label: '矛盾', tag: 'danger' },
   { value: 'open_question', label: '开放问题', tag: 'warning' },
 ] as const
+
+const pageTypeDefinitions = ref<WikiPageTypeDefinition[] | null>(null)
+const schemaView = ref<WikiSchemaEnvelope | null>(null)
+const pageTypeOptions = computed(() => pageTypeDefinitions.value?.map(definition => ({
+  value: definition.key,
+  label: definition.name,
+})) ?? BUILTIN_PAGE_TYPES)
 
 /** 专页必填 frontmatter 键（63号 §4.3，与后端 _validate_frontmatter 同表）。 */
 const REQUIRED_FM: Partial<Record<WikiPageType, string[]>> = {
@@ -405,18 +412,13 @@ interface ProvenanceView {
   extra: string[]
 }
 
-/** 可拖拽编辑节（设计态目录调整；口径=WikiTocDesignPanel 的 EditableSection）。 */
-interface EditableSection {
-  sectionTitle: string
-  pageKeys: string[]
-}
-
 const props = withDefaults(defineProps<{
   artifactId: string
   /** 设计态（owner/editor）：读 draft + 开写入口（编辑正文/页面属性/新建/删除/目录拖拽）。 */
   canWrite?: boolean
   /** 乐观锁令牌（artifact.updated_at）——页面/目录写操作随请求携带。 */
   expectedUpdatedAt?: string
+  revision?: number
 }>(), { canWrite: false })
 
 const emit = defineEmits<{ changed: [] }>()
@@ -432,14 +434,12 @@ const selectedKey = ref('')
 const page = ref<WikiPage | null>(null)
 /** 全量引用（近邻图数据源；draft 口径随 canWrite）。 */
 const allLinks = ref<WikiLink[]>([])
-/** 分节目录快照（运行态展示/设计态编辑起点）：null=平铺。 */
-const tocSections = ref<WikiTocSnapshotResolved[] | null>(null)
-/** 设计态目录编辑模型（拖拽调整的落地目标）。 */
-const editableSections = ref<EditableSection[]>([])
+const tocNodes = ref<WikiTreeNode<WikiTocLeaf>[]>([])
 /** 目录乐观锁令牌（GET draft 的 updated_at；PUT 携带）。 */
 let tocUpdatedAt: string | undefined
 const tocDirty = ref(false)
 const tocSaving = ref(false)
+const directoryRail = ref<HTMLElement | null>(null)
 
 // ── 检索（63号批次4）──
 const searchQuery = ref('')
@@ -450,73 +450,28 @@ let searchEpoch = 0
 
 // ── 正文编辑（设计态）──
 const editing = ref(false)
+const bodyEditor = ref<InstanceType<typeof WikiBodyEditor> | null>(null)
 const editBody = ref('')
+const newBody = ref('')
+let schemaWriteToken: string | undefined
 const saving = ref(false)
 
 // ── 页面属性弹窗（设计态）──
 const propsVisible = ref(false)
+const propertyFields = ref<ComponentPublicInstance | null>(null)
+const targetedField = ref('')
 const propsIsNew = ref(false)
 const propsForm = ref({ title: '', pageType: 'topic' as WikiPageType, pageKey: '', aliases: '', tags: '', ordinal: 1 })
 const frontmatterJson = ref('{}')
 
-// ── 目录拖拽 ──
-let draggingKey = ''
-const dragOverKey = ref('')
-
 const editable = computed(() => props.canWrite)
+const readView = computed(() => props.revision === undefined ? { draft: editable.value } : { revision: props.revision })
 
 const sortedPages = computed(() =>
   [...pages.value].sort((a, b) => a.ordinal - b.ordinal || a.page_key.localeCompare(b.page_key)))
 
-/** 运行态分组视图：有节→节序+节内键序，未入节归「其他」；平铺→单组无标题。 */
-interface TocGroup { title: string | null; pages: WikiPageMeta[] }
-const tocGroups = computed<TocGroup[]>(() => {
-  const secs = tocSections.value
-  if (!secs || secs.length === 0) return [{ title: null, pages: sortedPages.value }]
-  const byKey = new Map(sortedPages.value.map(p => [p.page_key, p]))
-  const seen = new Set<string>()
-  const groups: TocGroup[] = []
-  for (const sec of secs) {
-    const groupPages: WikiPageMeta[] = []
-    for (const key of sec.page_keys) {
-      const meta = byKey.get(key)
-      if (meta && !seen.has(key)) {
-        seen.add(key)
-        groupPages.push(meta)
-      }
-    }
-    groups.push({ title: sec.section_title, pages: groupPages })
-  }
-  const rest = sortedPages.value.filter(p => !seen.has(p.page_key))
-  if (rest.length > 0) groups.push({ title: '其他', pages: rest })
-  return groups
-})
-
-/** 设计态分组视图：editableSections + 未分节尾组（title=null 渲染为「未分节」）。 */
-const editableGroups = computed<TocGroup[]>(() => {
-  const byKey = new Map(sortedPages.value.map(p => [p.page_key, p]))
-  const groups: TocGroup[] = editableSections.value.map(sec => ({
-    title: sec.sectionTitle,
-    pages: sec.pageKeys.map(k => byKey.get(k)).filter((p): p is WikiPageMeta => !!p),
-  }))
-  const assigned = new Set(editableSections.value.flatMap(s => s.pageKeys))
-  const rest = sortedPages.value.filter(p => !assigned.has(p.page_key))
-  groups.push({ title: null, pages: rest })
-  return groups
-})
-
-// 模板展示统一出口：设计态走 editableGroups，运行态走 tocGroups
-const displayGroups = computed(() => (editable.value ? editableGroups.value : tocGroups.value))
-
-/** 展示组索引 → 编辑节索引（未分节尾组=-1：移出所有节）。 */
-function sectionIndex(groupIdx: number): number {
-  return groupIdx < editableSections.value.length ? groupIdx : -1
-}
-
-/** 展示组索引 → 拖拽落地组标识（统一用 sectionIndex；未分节组也可作为落点）。 */
-function groupIndex(groupIdx: number): number {
-  return sectionIndex(groupIdx)
-}
+const pageByKey = computed(() => new Map(pages.value.map(item => [item.page_key, item])))
+const missingTocNodes = computed(() => tocLeaves<WikiTocLeaf>(tocNodes.value).filter(leaf => !pageByKey.value.has(leaf.page_key)))
 
 /** 正文 HTML（renderWikiMarkdown：站内双链/溯源角标标记 → marked → DOMPurify）。 */
 const pageHtml = computed(() => (page.value ? renderWikiMarkdown(page.value.body_md ?? '') : ''))
@@ -549,7 +504,33 @@ const parsedFrontmatter = computed<Record<string, unknown> | null>(() => {
 })
 
 const frontmatterValid = computed(() => parsedFrontmatter.value !== null)
-const requiredKeys = computed(() => REQUIRED_FM[propsForm.value.pageType] ?? [])
+const definitionFor = (key: string) => pageTypeDefinitions.value?.find(definition => definition.key === key)
+const metadataFields = computed(() => definitionFor(propsForm.value.pageType)?.metadata_fields ?? [])
+const fieldIssue = (key: string) => page.value?.diagnostics?.find(issue => issue.field_key === key)?.message
+function textField(key: string) {
+  const value = parsedFrontmatter.value?.[key]
+  return typeof value === 'string' ? value : ''
+}
+function booleanField(key: string) {
+  const value = parsedFrontmatter.value?.[key]
+  return typeof value === 'boolean' ? String(value) : ''
+}
+function numberField(key: string) {
+  const value = parsedFrontmatter.value?.[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+function setMetadata(key: string, value: unknown) {
+  if (!parsedFrontmatter.value) return
+  const next = { ...parsedFrontmatter.value }
+  if (value === undefined) delete next[key]
+  else next[key] = value
+  frontmatterJson.value = JSON.stringify(next, null, 2)
+}
+const requiredKeys = computed(() => {
+  const key = propsForm.value.pageType
+  const fields = pageTypeDefinitions.value?.find(definition => definition.key === key)?.metadata_fields
+  return fields?.filter(field => field.required).map(field => field.key) ?? REQUIRED_FM[key] ?? []
+})
 
 // ── 近邻图 option（紧凑变体：标题标签卡+类型描边；色值与图谱面板同源） ──
 
@@ -661,20 +642,25 @@ async function loadPages(): Promise<void> {
   loading.value = true
   loadFailedText.value = ''
   try {
-    const draft = editable.value
-    const [envelope, linksEnv] = await Promise.all([
-      api.listWikiPages(props.artifactId, { draft }),
-      api.listWikiLinks(props.artifactId, { draft }),
+    const artifactId = props.artifactId
+    const view = readView.value
+    const [envelope, linksEnv, schema] = await Promise.all([
+      api.listWikiPages(artifactId, view),
+      api.listWikiLinks(artifactId, view),
+      (async () => {
+        try { return await api.getWikiSchema(artifactId, view) } catch { return null }
+      })(),
     ])
+    if (artifactId !== props.artifactId) return
     pages.value = envelope.pages
     allLinks.value = linksEnv.links
+    schemaView.value = schema && schema.revision === envelope.revision ? schema : null
+    pageTypeDefinitions.value = schemaView.value?.schema.page_types ?? null
     await loadToc()
-    const keepKey = selectedKey.value &&
-      pages.value.some(p => p.page_key === selectedKey.value)
-    if (keepKey) {
-      await selectPage(selectedKey.value)
-    } else if (tocGroups.value[0]?.pages[0]) {
-      await selectPage(tocGroups.value[0].pages[0].page_key)
+    const nextPageKey = pageByKey.value.has(selectedKey.value) ? selectedKey.value :
+      tocLeaves<WikiTocLeaf>(tocNodes.value).find(leaf => pageByKey.value.has(leaf.page_key))?.page_key
+    if (nextPageKey) {
+      await selectPage(nextPageKey)
     } else {
       selectedKey.value = ''
       page.value = null
@@ -689,109 +675,74 @@ async function loadPages(): Promise<void> {
 }
 
 /** 目录加载：运行态（draft=false）展示用；设计态（draft=true）另存编辑模型。 */
-async function loadToc(): Promise<void> {
-  try {
-    const snap = await api.getWikiToc(props.artifactId, { draft: editable.value })
-    const sections = snap.flat === true || (snap.sections ?? []).length === 0 ? null : snap.sections
-    tocSections.value = sections
-    if (editable.value) {
-      tocUpdatedAt = snap.updated_at
-      editableSections.value = (sections ?? []).map(s => ({
-        sectionTitle: s.section_title,
-        pageKeys: [...s.page_keys],
-      }))
-      resetTocBaseline()
+function visibleToc(nodes: WikiTreeNode<WikiTocLeaf>[]): WikiTreeNode<WikiTocLeaf>[] {
+  const seen = new Set<string>()
+  function visit(items: WikiTreeNode<WikiTocLeaf>[]): WikiTreeNode<WikiTocLeaf>[] {
+    const visible: WikiTreeNode<WikiTocLeaf>[] = []
+    for (const item of items) {
+      if (item.type === 'group') visible.push({ ...item, children: visit(item.children) })
+      else if ((editable.value || pageByKey.value.has(item.page_key)) && !seen.has(item.page_key)) {
+        seen.add(item.page_key)
+        visible.push(item)
+      }
     }
-  } catch {
-    tocSections.value = null
-    if (editable.value) {
-      editableSections.value = []
-      resetTocBaseline()
-    }
+    return visible
   }
+  const tree = visit(nodes)
+  const rest = sortedPages.value.filter(meta => !seen.has(meta.page_key)).map(({ page_key }, index) => ({
+    type: 'page' as const, node_id: 'unplaced-page-' + index, page_key,
+  }))
+  if (rest.length === 0) return tree
+  if (tree.length === 0) return rest
+  return [...tree, { type: 'group', node_id: 'unplaced-group-' + rest[0].node_id,
+    title: editable.value ? '待归类' : '其他', children: rest }]
 }
 
-// ── 目录拖拽调整（设计态）──
-
-/** 归一序列化（与 PUT 载荷同形态）——dirty 对比基线。 */
-function serializeToc(): string {
-  return JSON.stringify(editableSections.value.map(s => ({
-    section_title: s.sectionTitle.trim(), page_keys: [...s.pageKeys],
-  })))
+async function loadToc(): Promise<void> {
+  const artifactId = props.artifactId
+  try {
+    const snap = await api.getWikiToc(artifactId, readView.value)
+    if (artifactId !== props.artifactId) return
+    tocNodes.value = visibleToc(snap.nodes ?? legacyTocNodes(snap.sections ?? []))
+    tocUpdatedAt = snap.updated_at
+  } catch {
+    if (artifactId !== props.artifactId) return
+    tocNodes.value = visibleToc([])
+    tocUpdatedAt = undefined
+  }
+  resetTocBaseline()
 }
 
 let tocBaseline = ''
 function resetTocBaseline(): void {
-  tocBaseline = serializeToc()
+  tocBaseline = JSON.stringify(tocNodes.value)
   tocDirty.value = false
 }
 
 function markTocDirty(): void {
-  tocDirty.value = serializeToc() !== tocBaseline
+  tocDirty.value = JSON.stringify(tocNodes.value) !== tocBaseline
 }
 
-function onDragStart(key: string): void {
-  draggingKey = key
+function addDirectoryGroup(): void {
+  tocNodes.value.push(newTocGroup<WikiTocLeaf>('新分组'))
+  markTocDirty()
 }
 
-/** 拖到某节内某页上 → 插到该页前；拖到节容器空白 → 追加到该节尾。 */
-function onDropItem(sectionIndex: number, itemIndex: number): void {
-  dragOverKey.value = ''
-  moveDraggedTo(sectionIndex, itemIndex)
-}
-
-function onDropSection(sectionIndex: number): void {
-  dragOverKey.value = ''
-  moveDraggedTo(sectionIndex, editableSections.value[sectionIndex]?.pageKeys.length ?? 0)
-}
-
-/** 移动拖拽页到目标节目标位（未分节尾组=移出所有节）。 */
-function moveDraggedTo(sectionIndex: number, insertAt: number): void {
-  if (!draggingKey) return
-  editableSections.value = editableSections.value.map(s =>
-    ({ ...s, pageKeys: s.pageKeys.filter(k => k !== draggingKey) }))
-  if (sectionIndex >= 0 && sectionIndex < editableSections.value.length) {
-    const target = editableSections.value[sectionIndex]
-    const at = Math.min(Math.max(insertAt, 0), target.pageKeys.length)
-    target.pageKeys = [...target.pageKeys.slice(0, at), draggingKey, ...target.pageKeys.slice(at)]
+function removeMissingNode(nodeId: string): void {
+  function remove(nodes: WikiTreeNode<WikiTocLeaf>[]): WikiTreeNode<WikiTocLeaf>[] {
+    return nodes.filter(node => node.node_id !== nodeId)
+      .map(node => node.type === 'group' ? { ...node, children: remove(node.children) } : node)
   }
-  draggingKey = ''
+  tocNodes.value = remove(tocNodes.value)
   markTocDirty()
 }
 
-function addSection(): void {
-  editableSections.value = [...editableSections.value, {
-    sectionTitle: `第 ${editableSections.value.length + 1} 节`,
-    pageKeys: [],
-  }]
-  markTocDirty()
-}
-
-function removeSection(index: number): void {
-  editableSections.value = editableSections.value.filter((_, i) => i !== index)
-  markTocDirty()
-}
-
-function renameSection(index: number, title: string): void {
-  editableSections.value = editableSections.value.map((s, i) =>
-    i === index ? { ...s, sectionTitle: title } : s)
-  markTocDirty()
-}
-
-/** 目录保存：全量 PUT + 乐观锁（口径=原 WikiTocDesignPanel）。 */
 async function saveToc(): Promise<void> {
-  const payload = editableSections.value.map(s => ({
-    section_title: s.sectionTitle.trim(),
-    page_keys: [...s.pageKeys],
-  }))
-  if (payload.some(s => !s.section_title)) {
-    ElMessage.warning('节名不能为空——请补全或删除空名节')
-    return
-  }
   tocSaving.value = true
   try {
     const resp = await api.saveWikiToc(props.artifactId, {
-      sections: payload,
+      format_version: 2,
+      nodes: tocNodes.value,
       ...(tocUpdatedAt ? { expected_updated_at: tocUpdatedAt } : {}),
     })
     tocUpdatedAt = resp.updated_at
@@ -817,7 +768,7 @@ async function selectPage(pageKey: string): Promise<void> {
   editing.value = false
   pageLoading.value = true
   try {
-    const loaded = await api.getWikiPage(props.artifactId, pageKey, { draft: editable.value })
+    const loaded = await api.getWikiPage(props.artifactId, pageKey, readView.value)
     if (selectedKey.value !== pageKey) return
     page.value = loaded
   } catch (error) {
@@ -836,12 +787,60 @@ function startEditBody(): void {
   editing.value = true
 }
 
+async function locateDiagnostic(issue: WikiDiagnostic): Promise<void> {
+  if (!editable.value) return
+  if (issue.node_id || issue.code === 'toc_invalid_shape') {
+    if (!issue.node_id) tocDirty.value = true
+    await nextTick()
+    const rail = directoryRail.value
+    const target = issue.node_id
+      ? [...(rail?.querySelectorAll<HTMLElement>('[data-missing-node]') ?? [])]
+        .find(item => item.dataset.missingNode === issue.node_id)
+      : rail?.querySelector<HTMLElement>('[data-test="wiki-toc-save"]')
+    const scrollTarget = target ?? rail
+    scrollTarget?.scrollIntoView?.({ block: 'center' })
+    target?.focus({ preventScroll: true })
+    return
+  }
+  if (!issue.page_key) return
+  if (page.value?.page_key !== issue.page_key) await selectPage(issue.page_key)
+  if (page.value?.page_key !== issue.page_key || selectedKey.value !== issue.page_key) return
+  if (issue.field_key || issue.code === 'invalid_page_type' || issue.code === 'invalid_frontmatter') {
+    openProps()
+    targetedField.value = issue.field_key ?? (issue.code === 'invalid_page_type' ? 'page_type' : 'advanced')
+    await focusPropertyIssue()
+  } else {
+    if (!editing.value) startEditBody()
+    await nextTick()
+    await bodyEditor.value?.focusDiagnostic(issue)
+  }
+}
+
+async function exportMarkdown() {
+  const current = page.value
+  if (!current) return
+  try {
+    const markdown = await api.downloadWikiMarkdown(props.artifactId, current.page_key, readView.value)
+    const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }))
+    try {
+      const link = document.createElement('a')
+      link.href = url
+      link.download = current.title.replace(/[\\/:*?"<>|\s]+$/g, '').replace(/[\\/:*?"<>|]/g, '-') + '.md'
+      link.click()
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
+  } catch (error) {
+    ElMessage.error(await apiErrorDetail(error))
+  }
+}
+
 /** 保存正文：整页 upsert（属性沿用当前值）——保存后后端记人工修订。 */
 async function saveBody(): Promise<void> {
   if (!page.value) return
   saving.value = true
   try {
-    await api.upsertWikiPage(props.artifactId, selectedKey.value, {
+    const saved = await api.upsertWikiPage(props.artifactId, selectedKey.value, {
       title: page.value.title,
       page_type: page.value.page_type,
       frontmatter: page.value.frontmatter ?? {},
@@ -849,7 +848,9 @@ async function saveBody(): Promise<void> {
       ordinal: page.value.ordinal,
       expected_updated_at: props.expectedUpdatedAt,
     })
-    ElMessage.success('正文已保存（人工修订页）')
+    saved.diagnostics?.some(issue => issue.severity === 'error')
+      ? ElMessage.warning('正文已暂存。请修复校验问题后再发布。')
+      : ElMessage.success('正文已保存（人工修订页）')
     editing.value = false
     emit('changed')
     await loadPages()
@@ -864,6 +865,7 @@ async function saveBody(): Promise<void> {
 
 function openProps(): void {
   if (!page.value) return
+  targetedField.value = ''
   propsIsNew.value = false
   const fm = page.value.frontmatter ?? {}
   propsForm.value = {
@@ -878,12 +880,67 @@ function openProps(): void {
   propsVisible.value = true
 }
 
+async function focusPropertyIssue(): Promise<void> {
+  if (!targetedField.value) return
+  await nextTick()
+  const form = propertyFields.value?.$el as HTMLElement | undefined
+  const controls = [...(form?.querySelectorAll<HTMLElement>('[data-wiki-field]') ?? [])]
+  const field = controls.find(control => control.dataset.wikiField === targetedField.value) ??
+    controls.find(control => control.dataset.wikiField === 'advanced')
+  field?.scrollIntoView?.({ block: 'center' })
+  field?.querySelector<HTMLElement>('input, textarea, [tabindex="0"]')?.focus({ preventScroll: true })
+}
+
 function startNewPage(): void {
+  targetedField.value = ''
   propsIsNew.value = true
   propsForm.value = { title: '', pageType: 'topic', pageKey: '', aliases: '', tags: '', ordinal: sortedPages.value.length + 1 }
   frontmatterJson.value = '{}'
+  newBody.value = ''
   propsVisible.value = true
 }
+
+async function defineTypeFromOutline(blocks: WikiBlockDefinition[]) {
+  const current = schemaView.value
+  if (!current?.editable || !current.updated_at || saving.value) return
+  let name: string
+  try {
+    const answer = await ElMessageBox.prompt('以 Markdown 标题生成初始正文块。保存后可在「定义页型」中继续编辑。', '新建页型', {
+      inputValidator: value => !!value?.trim() && value.trim().length <= 120 || '请输入 1–120 个字符的页型名称',
+    })
+    name = answer.value.trim()
+  } catch {
+    return
+  }
+  const occupied = new Set(current.schema.page_types.map(definition => definition.key))
+  let index = occupied.size + 1
+  while (occupied.has('custom-' + index)) index += 1
+  const key = 'custom-' + index
+  const artifactId = props.artifactId
+  saving.value = true
+  try {
+    const saved = await api.saveWikiSchema(artifactId, {
+      ...current.schema, page_types: [...current.schema.page_types, { key, name, blocks }],
+    }, current.updated_at)
+    if (artifactId !== props.artifactId) return
+    schemaWriteToken = saved.artifact_updated_at
+    schemaView.value = saved
+    pageTypeDefinitions.value = saved.schema.page_types
+    propsForm.value.pageType = key
+    ElMessage.success('页型已保存，可用新页型重新匹配正文块。')
+  } catch (error) {
+    ElMessage.error(await apiErrorDetail(error))
+  } finally {
+    saving.value = false
+  }
+}
+
+watch(propsVisible, visible => {
+  if (!visible && schemaWriteToken) {
+    schemaWriteToken = undefined
+    emit('changed')
+  }
+})
 
 async function removePage(meta: WikiPageMeta): Promise<void> {
   try {
@@ -893,14 +950,18 @@ async function removePage(meta: WikiPageMeta): Promise<void> {
   } catch {
     return
   }
+  saving.value = true
   try {
     await api.deleteWikiPage(props.artifactId, meta.page_key, props.expectedUpdatedAt)
+    propsVisible.value = false
     ElMessage.success('已删除')
     if (selectedKey.value === meta.page_key) selectedKey.value = ''
     emit('changed')
     await loadPages()
   } catch (error) {
-    staleOrError(error, '删除失败')
+    await staleOrError(error, '删除失败')
+  } finally {
+    saving.value = false
   }
 }
 
@@ -931,7 +992,7 @@ async function saveProps(): Promise<void> {
   }
   const prev = propsIsNew.value ? null : page.value
   const bodyMd = !prev
-    ? `# ${title}\n\n请填写知识正文。`
+    ? (newBody.value || `# ${title}\n\n请填写知识正文。`)
     : title === prev.title
       ? (prev.body_md ?? '')
       : retitleBody(prev.body_md ?? '', prev.title, title)
@@ -946,9 +1007,12 @@ async function saveProps(): Promise<void> {
       body_md: bodyMd,
       ordinal: propsForm.value.ordinal,
       ...(explicitKey ? { page_key: explicitKey } : {}),
-      expected_updated_at: props.expectedUpdatedAt,
+      expected_updated_at: schemaWriteToken ?? props.expectedUpdatedAt,
     })
-    ElMessage.success(`已保存「${saved.title}」`)
+    saved.diagnostics?.some(issue => issue.severity === 'error')
+      ? ElMessage.warning('页面已暂存。请修复校验问题后再发布。')
+      : ElMessage.success(`已保存「${saved.title}」`)
+    schemaWriteToken = undefined
     propsVisible.value = false
     emit('changed')
     await loadPages()
@@ -1024,11 +1088,11 @@ watch(searchQuery, (value) => {
 watch(() => props.artifactId, () => {
   searchQuery.value = ''
   resetSearch()
-  tocSections.value = null
-  editableSections.value = []
+  tocNodes.value = []
+  tocUpdatedAt = undefined
 })
 
-/** 正文点击委托：双链 → 切页；溯源角标 → 复制切片 ID。 */
+/** 正文点击委托：双链切页，独立来源条目打开切片，行内角标复制切片 ID。 */
 function onContentClick(event: MouseEvent): void {
   const navKey = extractWikiNavTarget(event.target)
   if (navKey !== null) {
@@ -1039,7 +1103,11 @@ function onContentClick(event: MouseEvent): void {
   const unitId = extractWikiSrcUnit(event.target)
   if (unitId !== null) {
     event.preventDefault()
-    void copyUnitId(unitId)
+    if (event.target instanceof Element && event.target.closest('button.wiki-src-entry')) {
+      void openUnitSource(unitId)
+    } else {
+      void copyUnitId(unitId)
+    }
   }
 }
 
@@ -1090,7 +1158,9 @@ async function openUnitSource(unitId: string): Promise<void> {
   unitSource.value = null
   unitSourceError.value = ''
   try {
-    const loaded = await api.getWikiUnitSource(props.artifactId, unitId)
+    const loaded = props.revision === undefined && !editable.value
+      ? await api.getWikiUnitSource(props.artifactId, unitId)
+      : await api.getWikiUnitSource(props.artifactId, unitId, readView.value)
     if (epoch !== unitSourceEpoch) return
     unitSource.value = loaded
   } catch (error) {
@@ -1108,12 +1178,6 @@ function goKb(): void {
 }
 
 // ── 视图辅助 ──
-
-/** 分组标题（未分节尾组：设计态显式标注，运行态平铺=无标题）。 */
-function groupTitle(group: TocGroup): string {
-  if (group.title === null) return editable.value ? '未分节' : ''
-  return group.title
-}
 
 /** provenance 宽松归一。 */
 function toProvenanceViews(provenance: unknown): ProvenanceView[] {
@@ -1139,7 +1203,7 @@ function toProvenanceViews(provenance: unknown): ProvenanceView[] {
 }
 
 function pageTypeMeta(pageType: WikiPageType | string) {
-  return PAGE_TYPES.find(t => t.value === pageType)
+  return pageTypeOptions.value.find(t => t.value === pageType)
 }
 
 /** 切片 ID 短显（长 UUID 截断；title 悬浮全文，点击仍传全 ID）。 */
@@ -1159,7 +1223,7 @@ function splitCsv(value: string): string[] {
   return value.split(/[，,]/).map(v => v.trim()).filter(Boolean)
 }
 
-defineExpose({ reload: loadPages, selectPage, currentPageKey: computed(() => selectedKey.value) })
+defineExpose({ reload: loadPages, selectPage, locateDiagnostic, currentPageKey: computed(() => selectedKey.value) })
 </script>
 
 <style scoped>
@@ -1225,63 +1289,87 @@ defineExpose({ reload: loadPages, selectPage, currentPageKey: computed(() => sel
 
 .wiki-reader__toc-body {
   flex: 1; min-height: 0; overflow-y: auto;
-  display: flex; flex-direction: column; gap: 2px;
-  padding: 2px 8px 10px;
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 4px 8px 10px;
 }
 
-.wiki-reader__toc-group { display: flex; flex-direction: column; gap: 1px; min-height: 20px; padding-top: 5px; }
-.wiki-reader__toc-group-title {
-  display: flex; align-items: center; gap: 6px;
-  padding: 4px 6px 3px;
-  font-size: 12px; font-weight: 600; letter-spacing: .5px;
-  color: var(--kb-text-secondary, #64748b);
+.wiki-reader__toc-body :deep(.directory-tree) {
+  display: grid; gap: 2px; min-width: 0;
 }
-.wiki-reader__toc-group-edit { flex: 1; }
-.wiki-reader__toc-group-edit :deep(.el-input__wrapper) {
-  background: transparent; box-shadow: none; font-weight: 600; font-size: 11px;
-  padding: 0 4px; border-radius: 4px;
+.wiki-reader__toc-body :deep(.directory-tree__row) {
+  min-width: 0; min-height: 32px; gap: 3px; padding: 1px 2px; border-radius: 7px;
 }
-.wiki-reader__toc-group-edit :deep(.el-input__wrapper:focus-within) {
-  box-shadow: 0 0 0 1px var(--kb-accent, #0891b2) inset;
+.wiki-reader__toc-body :deep(.directory-tree__row:has(> .directory-tree__toggle):hover) {
+  background: var(--kb-bg-card, #fff);
 }
-.wiki-reader__toc-group-del {
-  cursor: pointer; font-size: 11px; flex-shrink: 0;
-  color: var(--kb-text-tertiary, #94a3b8);
+.wiki-reader__toc-body :deep(.directory-tree__row > :is(input, strong)) {
+  flex: 1; min-width: 0; padding: 3px 4px;
+  font-size: 12.5px; font-weight: 650; line-height: 1.45;
+  color: var(--kb-text-primary, #0f172a);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.wiki-reader__toc-group-del:hover { color: var(--el-color-danger, #f56c6c); }
+.wiki-reader__toc-body :deep(.directory-tree__row > input) {
+  border: 1px solid transparent; border-radius: 5px; background: transparent;
+}
+.wiki-reader__toc-body :deep(.directory-tree__row > input:focus) {
+  border-color: var(--kb-accent, #0891b2);
+  background: var(--kb-bg-card, #fff); outline: none;
+}
+.wiki-reader__toc-body :deep(.directory-tree__toggle) {
+  display: inline-grid; place-items: center; flex: 0 0 24px;
+  width: 24px; height: 24px; padding: 0; border-radius: 5px;
+  font-size: 0; color: var(--kb-text-secondary, #64748b);
+}
+.wiki-reader__toc-body :deep(.directory-tree__toggle::before) {
+  content: ''; width: 5px; height: 5px;
+  border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+}
+.wiki-reader__toc-body :deep(.directory-tree__toggle[aria-expanded="true"]::before) {
+  transform: translateY(-1px) rotate(45deg);
+}
+.wiki-reader__toc-body :deep(.directory-tree__toggle:hover) {
+  color: var(--kb-accent, #0891b2);
+  background: var(--kb-accent-soft, rgba(8, 145, 178, 0.08));
+}
+.wiki-reader__toc-body :deep(.directory-tree__toggle:focus-visible),
+.wiki-reader__toc-item:focus-visible {
+  outline: 2px solid var(--kb-accent, #0891b2); outline-offset: -2px;
+}
+.wiki-reader__toc-body :deep(.directory-tree__children) {
+  margin-block: 1px 3px; margin-inline-start: 13px; padding-inline-start: 9px;
+  border-inline-start-color: var(--kb-border, #e2e8f0);
+}
 
 .wiki-reader__toc-item {
-  position: relative;
-  display: flex; flex-direction: column; gap: 1px; width: 100%;
-  padding: 6px 10px; border: 1px solid transparent; border-radius: 6px;
+  display: grid; flex: 1; min-width: 0;
+  grid-template-columns: 12px minmax(0, 1fr); gap: 2px 8px;
+  padding: 6px 7px; border: 1px solid transparent; border-radius: 7px;
+  color: var(--kb-text-secondary, #64748b);
   background: none; cursor: pointer; text-align: left;
 }
-.wiki-reader__toc-item:hover { background: rgba(15, 23, 42, 0.045); }
+.wiki-reader__toc-item::before {
+  content: ''; grid-column: 1; grid-row: 1 / span 2; align-self: start; margin-top: 2px;
+  width: 10px; height: 13px; border: 1px solid currentColor; border-radius: 2px;
+  background: linear-gradient(currentColor, currentColor) center 4px / 4px 1px no-repeat,
+    linear-gradient(currentColor, currentColor) center 7px / 4px 1px no-repeat;
+}
+.wiki-reader__toc-item:hover { background: var(--kb-bg-card, #fff); }
 .wiki-reader__toc-item.is-active {
+  color: var(--kb-accent, #0891b2);
   background: var(--kb-accent-soft, rgba(8, 145, 178, 0.08));
   box-shadow: inset 2px 0 0 var(--kb-accent, #0891b2);
 }
-.wiki-reader__toc-item.is-dragover { border-color: var(--kb-accent, #0891b2); border-style: dashed; }
-.wiki-reader__toc-item[draggable='true'] { cursor: grab; }
 .wiki-reader__toc-item.is-active .wiki-reader__toc-title {
   color: var(--kb-accent, #0891b2); font-weight: 600;
 }
 .wiki-reader__toc-title {
-  font-size: 12.5px; color: var(--kb-text-primary, inherit);
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  padding-right: 14px;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  font-size: 12.5px; line-height: 1.4; color: var(--kb-text-primary, #0f172a);
+  overflow: hidden; overflow-wrap: anywhere;
 }
-.wiki-reader__toc-sub { font-size: 10.5px; color: var(--kb-text-tertiary, #94a3b8); }
-.wiki-reader__toc-del {
-  position: absolute; top: 6px; right: 7px; display: none;
-  font-size: 11px; color: var(--kb-text-tertiary, #94a3b8); cursor: pointer;
-}
-.wiki-reader__toc-item:hover .wiki-reader__toc-del { display: inline-block; }
-.wiki-reader__toc-del:hover { color: var(--el-color-danger, #f56c6c); }
-.wiki-reader__toc-empty-hint {
-  margin: 0; padding: 4px 8px; font-size: 11px;
-  color: var(--kb-text-tertiary, #94a3b8); border: 1px dashed var(--kb-border, #cbd5e1);
-  border-radius: 6px; text-align: center;
+.wiki-reader__toc-sub {
+  font-size: 10.5px; line-height: 1.35; color: var(--kb-text-secondary, #64748b);
 }
 .wiki-reader__toc-add-section {
   border: 1px dashed var(--kb-border, #cbd5e1); border-radius: 6px;
@@ -1338,6 +1426,11 @@ defineExpose({ reload: loadPages, selectPage, currentPageKey: computed(() => sel
 .wiki-reader__edit-addr { flex: 1; font-size: 12px; color: var(--kb-text-tertiary); }
 .wiki-reader__edit-bar .el-button + .el-button { margin-left: 0; }
 .wiki-reader__editor { margin: 0 24px 16px; }
+.wiki-reader__diagnostics { margin: 4px 24px 12px; padding-left: 18px; color: var(--el-color-warning); font-size: 13px; }
+.wiki-reader__diagnostics .is-error { color: var(--el-color-danger); }
+.wiki-reader__metadata-control { display: grid; width: 100%; gap: 4px; }
+.wiki-reader__toc-issues { display: grid; gap: 4px; margin: 4px 0 8px; }
+.wiki-reader__toc-issues button { text-align: left; color: var(--el-color-danger); }
 .wiki-reader__editor :deep(textarea) { font-family: Consolas, 'Microsoft YaHei', monospace; font-size: 12.5px; line-height: 1.8; }
 
 .wiki-reader__doc { flex: 1; padding: 8px 24px 26px; overflow-wrap: anywhere; }

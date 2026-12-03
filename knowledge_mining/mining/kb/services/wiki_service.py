@@ -8,8 +8,8 @@ Stub 钉死四方法契约）：发布事务（WikiDB 自带全部门禁）→ �
 
 WikiService：页面编辑编排。权限前置复用 ArtifactService._assert_role +
 模块级 _check_freshness + WikiDB.ensure_draft（wiki 专有 checkout）；origin
-恒 'manual'（63号 §3.2——machine 只能由批次3编译管线产生）；专页 frontmatter
-严格校验（§4.3）；每次页写后全量重算链接表（Task 1 质量审查定稿：replace-by-
+恒 'manual'（63号 §3.2——machine 只能由批次3编译管线产生）；草稿保存时
+返回校验结果；每次页写后全量重算链接表（Task 1 质量审查定稿：replace-by-
 page 模式下 alias 归一与 broken 状态才能全局一致，页量 ≤200 成本可忽略）。
 
 embedding 后置（§5.1 共享 llm_service 基建）：LlmTaskClient 是同步阻塞客户端
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 from typing import Any
 
@@ -32,17 +33,18 @@ from knowledge_mining.mining.kb.db_wiki import (
 )
 # 66号批次1 Task 1.4：目录形态校验纯函数（权威定义处，同 wiki_compile_pages
 # 直连先例——单向下依赖：db_wiki_toc → db_wiki，与本模块无环）。
-from knowledge_mining.mining.kb.db_wiki_toc import validate_toc
-# 批次3决策7：发布前确定性校验。直连 wiki_compile_pages（校验函数权威定义
-# 处——经 wiki_compile_service 转出多一层间接，审查 Minor；单向下依赖无环）。
-from knowledge_mining.mining.kb.services.wiki_compile_pages import (
-    validate_pages_for_publish,
+from knowledge_mining.mining.kb.db_wiki_toc import toc_view, validate_toc
+from knowledge_mining.mining.kb.wiki_source_cursor import decode_cursor, encode_cursor
+from knowledge_mining.mining.kb.wiki_schema import WikiSchema, validate_wiki_schema, wiki_page_types, wiki_system_locks
+from knowledge_mining.mining.kb.wiki_markdown import (
+    append_wiki_block, apply_wiki_block_assignments, wiki_body_layout,
 )
 from knowledge_mining.mining.kb.services.artifact_service import (
     ArtifactError,
     ArtifactNotFound,
     InvalidOperation,
     NoPendingChanges,
+    PublishValidationFailed,
     StaleArtifact,
     UsageNoteRequired,
     ROLE_DESIGN,
@@ -54,9 +56,6 @@ from knowledge_mining.mining.kb.services.artifact_service import (
 from knowledge_mining.mining.infra.llm_task_client import LlmTaskClient, LlmTaskError
 
 logger = logging.getLogger(__name__)
-
-#: 页面类型全集（63号 §4.3）。
-PAGE_TYPES = ("topic", "contradiction", "open_question", "glossary")
 
 #: serving ref 协议前缀（同 Java ArtifactWikiSearchService.REF_PREFIX="art_"
 #: / routes/artifacts._REF_PREFIX，各自定义不 import——routes 反向 import 即环）。
@@ -100,6 +99,8 @@ _WIKI_CODE_TO_ERROR: dict[str, type[ArtifactError]] = {
 def _translate_wiki(exc: WikiError) -> ArtifactError:
     """WikiError → ArtifactError：lifecycle 四方法被 ArtifactService 分支直调，
     其错误必须以 ArtifactError 族浮出（routes/artifacts._map_error 才能翻状态码）。"""
+    if exc.diagnostics is not None:
+        return PublishValidationFailed(exc.code, exc.diagnostics)
     mapped = _WIKI_CODE_TO_ERROR.get(exc.code)
     if mapped is not None:
         return mapped(exc.code)
@@ -179,22 +180,9 @@ class WikiLifecycle:
         self, user: dict[str, Any], art_row: dict[str, Any], *,
         change_summary: str, expected_updated_at: Any = None,
     ) -> dict[str, Any]:
-        """发布：diff 在事务前取（发布后 rev0 已清，六平键变全零）→ 批次3
-        决策7 发布校验（rev0 全页确定性校验：blocking 阻断；warnings 随响应
-        携带）→ wdb.publish 事务（门禁/GREATEST 版本号/pages+links 复制/清
-        rev0/拨指针）→ 提交后 units 投影 + embedding 异步拉起（投影失败不
-        回滚发布，只记日志）。返回 {revision, row_count=page_count, diff 三
-        计数, warnings}（表格 publish 同形——其路径不经本协作者，不受校验
-        影响）。"""
+        """先读取差异，再由发布事务校验并冻结草稿。提交后投影检索单元和拉起 embedding。"""
         artifact_id = str(art_row["artifact_id"])
         diff = await self._wdb.diff_draft_vs_current(artifact_id)
-        # 决策7：发布前校验（在事务外——失败零副作用；InvalidOperation 带
-        # 详情后缀由 routes/artifacts._map_error 特判 409）。
-        blocking, warnings = await validate_pages_for_publish(
-            self._wdb, artifact_id)
-        if blocking:
-            raise InvalidOperation(
-                "publish_validation_failed:" + "; ".join(blocking[:10]))
         try:
             result = await self._wdb.publish(
                 artifact_id, change_summary=change_summary,
@@ -220,7 +208,7 @@ class WikiLifecycle:
                 "changed_count": diff["changed_count"],
             },
             # toc 解析警示（66号批次1目录定版）并入既有校验 warnings 同构透传
-            "warnings": warnings + list(result.get("warnings") or []),
+            "warnings": list(result.get("warnings") or []),
         }
 
     async def rollback_to(
@@ -381,35 +369,7 @@ class WikiService:
         await self._wdb.ensure_draft(artifact_id)
         return artifact
 
-    @staticmethod
-    def _validate_frontmatter(page_type: str, frontmatter: dict[str, Any]) -> None:
-        """专页 frontmatter 必填键校验（63号 §4.3）：contradiction 必含
-        claim_a/claim_b/severity(∈low|medium|high)；open_question 必含
-        question(以？或?结尾)/priority；glossary 必含 term；topic 无强制键。
-        违规 → WikiError("invalid_frontmatter:字段名")。"""
-        fm = frontmatter if isinstance(frontmatter, dict) else {}
-
-        def _require(field: str) -> None:
-            value = fm.get(field)
-            if value is None or (isinstance(value, str) and not value.strip()):
-                raise WikiError(f"invalid_frontmatter:{field}")
-
-        if page_type == "contradiction":
-            _require("claim_a")
-            _require("claim_b")
-            if fm.get("severity") not in ("low", "medium", "high"):
-                raise WikiError("invalid_frontmatter:severity")
-        elif page_type == "open_question":
-            question = fm.get("question")
-            if not isinstance(question, str) or not question.strip() \
-                    or not question.rstrip().endswith(("?", "？")):
-                raise WikiError("invalid_frontmatter:question")
-            _require("priority")
-        elif page_type == "glossary":
-            _require("term")
-        # topic：无强制键
-
-    async def _recompute_all_links(self, artifact_id: str) -> None:
+    async def _recompute_all_links(self, artifact_id: str, *, compile_batch_id: str | None = None) -> None:
         """全量重算 rev0 边表：get_page 拿全页（含 body_md/frontmatter——
         list_pages 是不含 body_md 的轻量清单）→ compute_page_edges（alias 归一
         + broken 全局一致）→ 逐页 replace_page_links。
@@ -418,6 +378,9 @@ class WikiService:
         的纯派生数据，下次任一页写自愈）。
         TODO：200 页上限下单次页写 O(N) 往返、N 页全编 O(N²)，内网 RTT 会放
         大；终态优化 = WikiDB 增 replace_links_bulk 单事务批量替换。"""
+        if compile_batch_id is not None:
+            await self._wdb.recompute_compile_links(artifact_id, compile_batch_id)
+            return
         listing = await self._wdb.list_pages(artifact_id, revision=0)
         pages: list[dict[str, Any]] = []
         for meta in listing:
@@ -465,6 +428,51 @@ class WikiService:
             return await self._design_revision(user, artifact_id, revision)
         return await self._runtime_revision(user, artifact_id)
 
+    async def schema(
+        self, user: dict[str, Any], artifact_id: str, *,
+        draft: bool = False, revision: int | None = None,
+    ) -> dict[str, Any]:
+        roles = ROLE_DESIGN if draft or revision is not None else ROLE_RUNTIME_READ
+        await self._artifacts._assert_role(user, artifact_id, *roles)
+        response = await self._wdb.get_schema(artifact_id, draft=draft, revision=revision)
+        return {**response, "system_locks": wiki_system_locks()}
+
+    async def save_schema(
+        self, user: dict[str, Any], artifact_id: str, schema: WikiSchema, *,
+        expected_updated_at: str,
+    ) -> dict[str, Any]:
+        await self._artifacts._assert_role(user, artifact_id, *ROLE_DESIGN)
+        try:
+            normalized = validate_wiki_schema(schema)
+        except ValueError as exc:
+            raise WikiError(f"invalid_wiki_schema:{exc}") from None
+        response = await self._wdb.save_schema(
+            artifact_id, normalized, updated_by=str(user["id"]),
+            expected_updated_at=_expected_dt(expected_updated_at),
+        )
+        return {**response, "system_locks": wiki_system_locks()}
+
+    async def diagnostics(self, user: dict[str, Any], artifact_id: str) -> dict:
+        await self._artifacts._assert_role(user, artifact_id, *ROLE_DESIGN)
+        return {"diagnostics": await self._wdb.draft_diagnostics(artifact_id)}
+
+    async def body_layout(
+        self, user: dict[str, Any], artifact_id: str, *, body_md: str, page_type: str,
+        assignments: list[dict], append: str | None,
+    ) -> dict:
+        response = await self.schema(user, artifact_id, draft=True)
+        definition = wiki_page_types(response["schema"]).get(page_type)
+        if definition is None:
+            raise WikiError("invalid_page_type")
+        try:
+            if assignments:
+                body_md = apply_wiki_block_assignments(body_md, definition, assignments)
+            if append is not None:
+                body_md = append_wiki_block(body_md, definition, append)
+        except ValueError as exc:
+            raise WikiError(f"invalid_block_assignment:{exc}") from None
+        return {"body_md": body_md, **wiki_body_layout(body_md, definition)}
+
     # ------------------------------------------------------ 页面写
 
     async def upsert_page(
@@ -483,19 +491,22 @@ class WikiService:
           旧页）：PUT 路由的 path 键经 address_key 传入，显式 page_key 与其
           不同且新键已被其他页占用 → page_key_conflict。
         - origin 恒 'manual'（63号 §3.2——更新已有 machine 页同样翻 manual）。
-        - provenance/flags/ordinal 更新时未传 → 保留库中现值；frontmatter 必
-          传（None 视为 {}）；专页按 §4.3 严格校验。
+        - provenance/flags/ordinal 更新时未传 → 保留库中现值。frontmatter
+          缺省为 {}；符合 JSON 形状的草稿可暂存并返回校验问题。
         """
         await self._design_session(user, artifact_id, expected_updated_at)
         if not isinstance(title, str) or not title.strip():
             raise WikiError("invalid_title")
-        if page_type not in PAGE_TYPES:
+        if not isinstance(page_type, str) or not page_type:
             raise WikiError("invalid_page_type")
         if frontmatter is None:
             frontmatter = {}
         if not isinstance(frontmatter, dict):
             raise WikiError("invalid_frontmatter")
-        self._validate_frontmatter(page_type, frontmatter)
+        try:
+            json.dumps(frontmatter, allow_nan=False)
+        except (TypeError, ValueError):
+            raise WikiError("invalid_frontmatter") from None
 
         if page_key is None:
             key = normalize_page_key(title)
@@ -511,7 +522,7 @@ class WikiService:
         if ordinal is None:
             ordinal = (int(existing["ordinal"]) if existing is not None
                        else await self._wdb.count_pages(artifact_id, 0) + 1)
-        await self._wdb.upsert_page(
+        page = await self._wdb.upsert_page(
             artifact_id, page_key=key, title=title.strip(),
             page_type=page_type, frontmatter=frontmatter,
             body_md=body_md or "",
@@ -525,9 +536,6 @@ class WikiService:
             expected_updated_at=_expected_dt(expected_updated_at),
         )
         await self._recompute_all_links(artifact_id)
-        page = await self._wdb.get_page(artifact_id, 0, key)
-        if page is None:   # 防御：刚写完必在（并发极端路径被删）
-            raise WikiError("page_not_found")
         return page
 
     async def delete_page(
@@ -574,22 +582,19 @@ class WikiService:
                     if rev > 0 else None)
         if page is None:
             raise WikiError("page_not_found")
+        if draft and rev == 0:
+            page["diagnostics"] = await self._wdb.draft_diagnostics(artifact_id, only_page=page_key)
         return page
 
     async def list_links(
         self, user: dict[str, Any], artifact_id: str, *,
         page_key: str | None = None, direction: str = "out",
-        draft: bool = False,
+        draft: bool = False, revision: int | None = None,
     ) -> list[dict[str, Any]]:
         """出边/入边（63号 §2.4 反向链接）：runtime 读 current；design+draft
         读 rev0。page_key 为明文（query 参数不经网关 path 校验）。"""
-        if draft:
-            rev = await self._design_revision(user, artifact_id, None)
-            return await self._wdb.list_links(
-                artifact_id, revision=rev, page_key=page_key,
-                direction=direction)
-        rev = await self._runtime_revision(user, artifact_id)
-        if rev <= 0:
+        rev = await self.resolve_view_revision(user, artifact_id, draft=draft, revision=revision)
+        if rev <= 0 and not draft:
             return []
         return await self._wdb.list_links(
             artifact_id, revision=rev, page_key=page_key,
@@ -606,27 +611,17 @@ class WikiService:
         if snap is None:
             raise WikiError("revision_not_found")
         toc = snap.get("toc") if isinstance(snap, dict) else None
-        sections = toc.get("sections") if isinstance(toc, dict) else None
-        if not isinstance(sections, list):
-            sections = []
-        return {"sections": sections, "flat": not sections,
-                "revision": revision}
+        try:
+            view = toc_view(toc)
+        except ValueError:
+            view = toc_view(None)
+        return {**view, "flat": not view["nodes"], "revision": revision}
 
     async def toc(
         self, user: dict[str, Any], artifact_id: str, *, draft: bool = False,
         revision: int | None = None,
     ) -> dict[str, Any]:
-        """目录读三口径（draft/revision 路由对齐 pages 端点；**revision 优先**
-        ——draft+revision 同传按 revision 处理，质量审查 M-1 统一口径）：
-
-        - revision=N（ROLE_DESIGN，历史读）：读该版快照；不存在 → 404。
-        - draft=true（ROLE_DESIGN）：读 **toc 行本身**（设计态编辑对象）+ 附
-          pages_total（当前设计态视图页数，供前端显示未收录数）。无行 →
-          {"sections":[],"flat":true}（空目录=平铺）。pages_total 的 revision
-          照 _design_revision 口径：draft_open 时 rev0，干净态投影 current。
-        - 缺省（ROLE_RUNTIME_READ）：读 current_revision 快照；未发布（rev0）
-          → toc_not_found 404（反探测，口径同单页读——运行态查不到即 404）。
-        """
+        """Read the editable directory or the immutable tree for a published revision."""
         if draft or revision is not None:
             if revision is not None:
                 # 返回值丢弃：调用仅为权限断言（design 角色）；快照存在性由
@@ -634,15 +629,20 @@ class WikiService:
                 await self._design_revision(user, artifact_id, revision)
                 return await self._snapshot_toc(artifact_id, int(revision))
             rev = await self._design_revision(user, artifact_id, None)
-            row = await self._wdb.get_draft_toc(artifact_id)
             pages_total = await self._wdb.count_pages(artifact_id, rev)
+            if rev > 0:
+                return {**await self._snapshot_toc(artifact_id, rev), "pages_total": pages_total}
+            row = await self._wdb.get_draft_toc(artifact_id)
             if row is None:
                 return {"sections": [], "flat": True,
                         "pages_total": pages_total}
-            sections = ((row.get("toc") or {}).get("sections")) or []
+            try:
+                view = toc_view(row.get("toc"))
+            except ValueError:
+                view = toc_view(None)
             return {
-                "sections": sections,
-                "flat": not sections,
+                **view,
+                "flat": not view["nodes"],
                 "pages_total": pages_total,
                 "updated_at": row.get("updated_at"),
                 "updated_by": row.get("updated_by"),
@@ -656,43 +656,12 @@ class WikiService:
         self, user: dict[str, Any], artifact_id: str, toc: Any, *,
         expected_updated_at: Any = None,
     ) -> dict[str, Any]:
-        """PUT 目录草稿行（整体替换）。
-
-        乐观锁对象是 **toc 行自身** updated_at（页 PUT 比对 kb_artifacts.
-        updated_at 的行级变体）：行已存在时 expected_updated_at 必传——缺令牌
-        → stale_artifact 409（Task 1.2 审查 M-1 铁律：两 editor 并发改目录
-        不静默 last-write-wins；信封同页 PUT 令牌失配先例）；行不存在（首次
-        创建）免令牌（编译钩子/首次编辑场景）。**权威判定在 wdb 锁内**
-        （require_token_if_exists=True，质量审查 I-1 消 TOCTOU：service 预检
-        与 FOR UPDATE 非同事务，并发首写窗口内后到者不再静默覆盖先到者）；
-        service 层保留同款快检（409 零副作用在 ensure_draft 检出之前，先例
-        =_check_freshness 快检 + db 层权威的双层模式）。
-
-        校验次序（畸形优先于 stale——对齐 db 层审查 I-2：校验失败不占行锁；
-        且全部失败零副作用在 ensure_draft 之前）：①validate_toc 形态（422
-        invalid_toc_shape:路径）②行存在缺令牌 409（快检）③ensure_draft 检出
-        （页键校验对象是 rev0 草稿页）④页键存在性——body 全部 page_keys
-        必须存在于 rev0，缺 → 422 toc_unknown_page_keys:键名清单（审查 M-4
-        消解：写入面即拒，发布 dropped 警示不再承担逗号歧义）⑤wdb.
-        upsert_draft_toc（内部重复形态校验无害 + 锁内权威判定）。返回完整
-        toc 行（updated_at=下次编辑的新令牌）。
-        """
+        """Validate shape before the repository checks the token and page membership."""
         await self._artifacts._assert_role(user, artifact_id, *ROLE_DESIGN)
         try:
-            normalized = validate_toc(toc)
+            toc = validate_toc(toc)
         except ValueError as exc:
             raise WikiError(f"invalid_toc_shape:{exc}") from None
-        if await self._wdb.get_draft_toc(artifact_id) is not None \
-                and expected_updated_at is None:
-            raise WikiError("stale_artifact")
-        await self._wdb.ensure_draft(artifact_id)
-        listing = await self._wdb.list_pages(artifact_id, revision=0)
-        known = {str(meta["page_key"]) for meta in listing}
-        wanted = {key for sec in normalized["sections"]
-                  for key in sec["page_keys"]}
-        missing = sorted(wanted - known)
-        if missing:
-            raise WikiError("toc_unknown_page_keys:" + ",".join(missing))
         return await self._wdb.upsert_draft_toc(
             artifact_id, toc, updated_by=str(user["id"]),
             expected_updated_at=_expected_dt(expected_updated_at),
@@ -813,19 +782,75 @@ class WikiService:
         else:
             rev = await self._runtime_revision(user, artifact_id)
             revs = [int(rev)] if rev > 0 else []
-        row = (await self._inputs.unit_source(artifact_id, unit_id, revs)
-               if revs else None)
-        if row is None:
-            raise WikiError("unit_not_found")
-        if not await self._inputs.kb_readable(
-                str(row["kb_id"]), str(user["id"])):
-            raise WikiError("unit_not_found")
+        row = await self._read_unit_source(
+            user, artifact_id, unit_id, revs, max_chars=_UNIT_SNIPPET_CHARS)
         return {
             "unit_id": unit_id,
-            "content_text": str(row.get("content_text") or "")[:_UNIT_SNIPPET_CHARS],
+            "content_text": row["content_text"],
             "kb_id": str(row["kb_id"]),
             "snapshot_id": str(row["snapshot_id"]),
             "section_ref": row.get("section_ref"),
+        }
+
+    async def _read_unit_source(
+        self, user: dict[str, Any], artifact_id: str, unit_id: str,
+        revisions: list[int], *, max_chars: int, offset: int = 0,
+        allowed_kb_ids: list[str] | None = None, source_kb_id: str | None = None,
+    ) -> dict[str, Any]:
+        """两个入口共用：来源归属、用户可见性和有界正文读取只走一份查询。"""
+        row = (await self._inputs.unit_source(
+            artifact_id, unit_id, revisions, user_id=_uid(user),
+            max_chars=max_chars, offset=offset, allowed_kb_ids=allowed_kb_ids,
+            source_kb_id=source_kb_id) if revisions else None)
+        if row is None:
+            raise WikiError("unit_not_found")
+        return row
+
+    async def read_source(
+        self, user: dict[str, Any], artifact_id: str, query: dict, *,
+        domain: str, allowed_kb_ids: list[str],
+    ) -> dict[str, Any]:
+        """MCP 来源读取：钥匙开放集由内部接口从 DB 解析，不能由 Agent 指定。
+        MCP 只读当前发布版；网页的草稿/历史视图仍由 unit_source 负责。
+        """
+        artifact, _ = await self._artifacts._assert_role(
+            user, artifact_id, *ROLE_RUNTIME_READ)
+        revision = int(artifact.get("current_revision") or 0)
+        if (artifact.get("kind") != "wiki" or artifact.get("status") != "published"
+                or artifact.get("domain_id") != domain or revision < 1):
+            raise ArtifactNotFound(artifact_id)
+        if not isinstance(query, dict) or set(query) - {"source", "max_chars", "cursor"}:
+            raise WikiError("invalid_source_query")
+        unit_id = query.get("source")
+        max_chars = query.get("max_chars", 2000)
+        if (not isinstance(unit_id, str) or not unit_id.strip() or len(unit_id) > 200
+                or type(max_chars) is not int or not 1 <= max_chars <= 10000):
+            raise WikiError("invalid_source_query")
+        state = (decode_cursor(query["cursor"], artifact_id, revision, unit_id)
+                 if "cursor" in query else None)
+        offset = state["offset"] if state else 0
+        row = await self._read_unit_source(
+            user, artifact_id, unit_id, [revision], max_chars=max_chars,
+            offset=offset, allowed_kb_ids=allowed_kb_ids,
+            source_kb_id=state["kb_id"] if state else None)
+        if state:
+            if (state["snapshot_id"] != str(row["snapshot_id"])
+                    or state["content_hash"] != row["content_hash"]):
+                raise WikiError("expired_source_cursor")
+            if offset >= row["total_chars"]:
+                raise WikiError("invalid_source_cursor")
+        end = offset + len(row["content_text"])
+        has_more = end < row["total_chars"]
+        return {
+            "view": "wiki_source", "artifact_ref": REF_PREFIX + artifact_id,
+            "revision": revision, "unit_id": unit_id,
+            "content_text": row["content_text"],
+            "source": {"kb_id": str(row["kb_id"]),
+                       "snapshot_id": str(row["snapshot_id"]),
+                       "section_ref": row.get("section_ref")},
+            "cursor": (encode_cursor(artifact_id, revision, unit_id, row, end)
+                       if has_more else None),
+            "has_more": has_more,
         }
 
     # ------------------------------------------------------ 来源绑定（批次3）

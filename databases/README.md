@@ -40,6 +40,15 @@ databases/
 manifest 三处镜像校验和——`contract.py` `CURRENT_SCHEMA_CHECKSUM` 与
 `ServingRuntimeSchemaInitializer.java` `EXPECTED_SCHEMA_CHECKSUM`）。
 
+Wiki 草稿 schema 使用迁移 `core/20261128_017_kb_wiki_draft_schemas.sql`，空库启动链对应
+`kb/schemas/022_kb_wiki_draft_schemas.sql`。迁移只新增 `kb_wiki_draft_schemas`，并移除
+`kb_wiki_pages` 的固定页型检查约束。已有页面、目录和发布快照保留原值，缺少定义的旧版
+由应用读取固定兼容 schema。移除约束时 PostgreSQL 会短时锁定页面表。按部署流程先完成
+迁移，再启动校验和一致的新服务。
+
+Wiki 全量重编的页面暂存使用迁移 `core/20261202_018_kb_wiki_compile_pages.sql`，空库启动链对应
+`kb/schemas/023_kb_wiki_compile_pages.sql`。该迁移增加按编译批次存放页面的暂存表，保留现有的 Wiki 数据。
+
 | 表 | 职责 |
 |---|---|
 | `kb_artifacts` | 制品头：挂 `domain_id`（与库权限解绑，策展开放），kind=table/wiki，status=draft/published/deprecated，`current_revision`+`draft_open` 指向草稿/已发布轨 |

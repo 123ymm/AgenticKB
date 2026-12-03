@@ -216,7 +216,58 @@ export interface ImportReport {
 // ── Wiki 制品（63号 §2 对象层 / §4.3 页型）──
 
 /** 页面类型全集（63号 §4.3，与后端 PAGE_TYPES 对齐）。 */
-export type WikiPageType = 'topic' | 'glossary' | 'contradiction' | 'open_question'
+export type WikiPageType = string
+
+export interface WikiBlockDefinition {
+  key: string
+  name: string
+  kind?: 'section' | 'blockquote'
+  required?: boolean
+  instruction?: string
+  example?: string
+  rules?: {
+    citation_policy?: 'per_item' | null
+    wiki_links?: 'inline' | 'list' | 'explained' | null
+    link_instruction?: string
+  }
+  children?: WikiBlockDefinition[]
+}
+
+export interface WikiMetadataFieldDefinition {
+  key: string
+  name: string
+  type: 'text' | 'number' | 'boolean' | 'enum'
+  required?: boolean
+  description?: string
+  instruction?: string
+  options?: string[]
+}
+
+export interface WikiPageTypeDefinition {
+  key: WikiPageType
+  name: string
+  description?: string
+  generation_instruction?: string
+  blocks?: WikiBlockDefinition[]
+  metadata_fields?: WikiMetadataFieldDefinition[]
+}
+
+export interface WikiSchemaDefinition {
+  schema_format_version: 1
+  page_types: WikiPageTypeDefinition[]
+  directory?: { generation_instruction: string }
+  compile_config?: Record<string, unknown>
+}
+
+export interface WikiSchemaEnvelope {
+  schema: WikiSchemaDefinition
+  revision: number
+  updated_at: string | null
+  artifact_updated_at?: string
+  system_locks?: Record<string, { block_keys: string[]; field_keys: string[] }>
+  editable: boolean
+  affected_pages?: { page_key: string; page_type: WikiPageType; title: string; missing_page_type: boolean }[]
+}
 /** 页面来源（63号 §3.2）：machine=编译管线产物；manual=人工编辑。 */
 export type WikiPageOrigin = 'machine' | 'manual'
 
@@ -239,7 +290,50 @@ export interface WikiPageMeta {
 export interface WikiPage extends WikiPageMeta {
   frontmatter: Record<string, unknown>
   body_md: string
+  diagnostics?: WikiDiagnostic[]
   provenance?: unknown[] | null
+}
+
+export interface WikiDiagnostic {
+  code: string
+  severity: 'error' | 'warning'
+  message: string
+  page_key?: string
+  page_title?: string
+  block_key?: string
+  field_key?: string
+  node_id?: string
+  line?: number
+}
+
+export interface WikiBlockAssignment {
+  start_line: number
+  end_line: number
+  block_key: string
+}
+
+export interface WikiBodyLayout {
+  body_md: string
+  valid_structure: boolean
+  issues: WikiDiagnostic[]
+  blocks: {
+    key: string
+    path: string[]
+    parent: string
+    kind: 'section' | 'blockquote'
+    required: boolean
+    present: boolean
+    ranges: [number, number][]
+  }[]
+  segments: {
+    label: string
+    start_line: number
+    end_line: number
+    level?: number
+    path: string[]
+    kind: 'section' | 'blockquote' | 'paragraph'
+    suggested_key: string | null
+  }[]
 }
 
 /** 页面边（GET /wiki/links 信封；to_page 已按 page_key ∪ aliases
@@ -355,10 +449,79 @@ export interface WikiTocSection {
   page_hints: WikiTocPageHint[]
 }
 
+export interface WikiTocLeaf {
+  type: 'page'
+  node_id: string
+  page_key: string
+}
+
+export interface WikiCandidateLeaf extends WikiTocPageHint {
+  type: 'page'
+  node_id: string
+  page_key?: string
+  create_new?: boolean
+}
+
+export type WikiCandidateTarget = Pick<WikiCandidateLeaf, 'title' | 'page_type'> & { page_key: string }
+
+export interface WikiTocGroup<T> {
+  type: 'group'
+  node_id: string
+  title: string
+  children: WikiTreeNode<T>[]
+}
+
+export type WikiTreeNode<T> = WikiTocGroup<T> | T
+
+export interface WikiTocTree<T> {
+  format_version: 2
+  nodes: WikiTreeNode<T>[]
+}
+
+export interface WikiTocCluster {
+  cluster_id: string
+  label: string
+  members: number
+}
+
+export interface WikiCandidatePayload {
+  batch_id: string
+  toc_version: number
+  toc: WikiTocTree<WikiCandidateLeaf>
+}
+
+export interface WikiCompileConfig {
+  cluster: { assignment_threshold: number; merge_threshold: number; max_cluster_size: number }
+  toc_top_clusters: number
+  toc_target_pages: number | null
+  writing_units_per_cluster: number
+  pages_per_batch: number
+  special_page_limits: { glossary: number; open_question: number }
+}
+
+export interface WikiCompileSettings {
+  config: WikiCompileConfig
+  defaults: WikiCompileConfig
+  limits: Record<string, [number, number]>
+  schema_token: string | null
+  directory_instruction: string
+}
+
+export type WikiCompileAction =
+  | 'generate-toc' | 'recluster' | 'regenerate-toc' | 'back-to-clusters' | 'restore-toc' | 'adjust-writing'
+
+export interface WikiCompileStagePayload {
+  batch_id: string
+  toc_version?: number
+  schema_token?: string | null
+  config?: WikiCompileConfig
+  directory_instruction?: string
+}
+
 /** 编译状态机全集（批次3 决策1；无批时后端 404 compile_not_found）。 */
 export type WikiCompileState =
-  | 'preparing' | 'awaiting_toc' | 'writing'
-  | 'completed' | 'failed' | 'cancelled'
+  | 'preparing' | 'awaiting_clusters' | 'generating_toc' | 'awaiting_toc' | 'writing'
+  | 'awaiting_rebuild_apply' | 'completed' | 'failed' | 'cancelled'
 
 /** 编译报告计数（prepare 与 writing 两段合并；缺项由端点补 0/省略）。 */
 export interface WikiCompileStats {
@@ -396,6 +559,7 @@ export interface WikiCompileConflict {
 export interface WikiCompileStatus {
   batch_id: string
   state: WikiCompileState | string
+  rebuild?: boolean
   /** 当前流程节点，复用批次 details JSONB；旧批次可缺省。 */
   phase?: 'clustering' | 'toc_generation' | 'awaiting_toc' | 'writing_pages'
     | 'quality_check' | 'finishing' | 'completed' | string
@@ -403,7 +567,52 @@ export interface WikiCompileStatus {
   stats?: WikiCompileStats
   conflicts?: WikiCompileConflict[]
   toc?: WikiTocSection[]
+  toc_candidate?: WikiTocTree<WikiCandidateLeaf>
+  toc_version?: number
+  toc_clusters?: WikiTocCluster[]
+  toc_page_types?: string[]
+  toc_type_labels?: Record<string, string>
+  toc_existing_pages?: WikiCandidateTarget[]
+  clusters?: WikiTocCluster[]
+  compile_config_snapshot?: WikiCompileConfig
+  can_rewrite?: boolean
+  rewrite_scope?: { machine_pages: number; manual_pages: number; missing_pages: number }
+  page_candidate_batches?: WikiPageCandidateBatch[]
+  previous_candidate?: { batch_id: string; toc: WikiTocTree<WikiCandidateLeaf>; config?: WikiCompileConfig; stats: WikiCompileStats }
+  failed_toc_pages?: { node_id: string; title: string; page_key: string; failure_reason?: string }[]
   error?: string | null
+}
+
+export interface WikiPageCandidateBatch {
+  batch_id: string
+  created_at: string
+  state: string
+  candidate_count: number
+}
+
+export interface WikiPageCandidateSummary {
+  candidate_id: string
+  page_key: string
+  title: string
+  page_type: string
+  status: 'pending' | 'applied' | 'kept' | 'stale' | 'unavailable'
+}
+
+export interface WikiPageCandidateContent {
+  title: string
+  page_type: string
+  body_md: string
+  frontmatter: Record<string, unknown>
+  provenance: unknown[]
+}
+
+export interface WikiPageCandidateDetail extends WikiPageCandidateSummary {
+  before: WikiPageCandidateContent
+  after: WikiPageCandidateContent
+  expected_updated_at: string
+  diagnostics: WikiDiagnostic[]
+  diff_hunks: string[]
+  diff_truncated: boolean
 }
 
 // ── Wiki 目录（66号批次1 Task 1.4：toc 行读写，page_key 级定版形态）──
@@ -425,6 +634,8 @@ export interface WikiTocSnapshotResolved {
  * 无 toc 行 / 空目录 → {sections: [], flat: true}（平铺）。
  */
 export interface WikiTocSnapshot {
+  format_version?: 2
+  nodes?: WikiTreeNode<WikiTocLeaf>[]
   sections: WikiTocSnapshotResolved[]
   flat?: boolean
   revision?: number
@@ -437,7 +648,5 @@ export interface WikiTocSnapshot {
  * expected_updated_at 必传（缺 → 409 stale_artifact，后端锁内强制）；
  * 畸形 → 422 invalid_toc_shape；页键不在 rev0 → 422
  * toc_unknown_page_keys。页键全集唯一（跨节重复 → 422）。 */
-export interface WikiTocPutPayload {
-  sections: WikiTocSnapshotResolved[]
-  expected_updated_at?: string
-}
+export type WikiTocPutPayload = (WikiTocTree<WikiTocLeaf> | { sections: WikiTocSnapshotResolved[] })
+  & { expected_updated_at?: string }

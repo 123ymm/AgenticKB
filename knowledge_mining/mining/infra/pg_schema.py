@@ -231,6 +231,15 @@ _IMAGE_MIME_DDL = (
     / "schemas"
     / "021_image_mime_snapshot.sql"
 )
+# PR#16 Wiki 升级：自定义页型草稿 Schema + 编译页表（kb 域 schemas 独立
+# 编号 022/023；存量库同文版本化迁移=core/20261128_017/20261202_018，
+# 合并时由 013/014 重编号避开 asset_core 侧 013~016）。
+_KB_WIKI_DRAFT_SCHEMAS_DDL = (
+    _REPO_ROOT / "databases" / "kb" / "schemas" / "022_kb_wiki_draft_schemas.sql"
+)
+_KB_WIKI_COMPILE_PAGES_DDL = (
+    _REPO_ROOT / "databases" / "kb" / "schemas" / "023_kb_wiki_compile_pages.sql"
+)
 _WORKFLOW_CONTROL_DDL = _REPO_ROOT / "databases" / "mining_control" / "schemas" / "001_mining_workflow_postgresql.sql"
 
 
@@ -358,6 +367,9 @@ def domain_schema_paths() -> tuple[Path, ...]:
         _CSV_JSON_MIME_DDL,
         # S3 文件格式支持补全：快照 MIME 白名单放宽（image png/jpeg，挂链尾）。
         _IMAGE_MIME_DDL,
+        # PR#16 Wiki 升级：自定义页型草稿 Schema + 编译页表（挂链尾）。
+        _KB_WIKI_DRAFT_SCHEMAS_DDL,
+        _KB_WIKI_COMPILE_PAGES_DDL,
     )
 
 

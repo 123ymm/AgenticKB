@@ -58,6 +58,11 @@ function mountDetail(): VueWrapper {
         ElTable: { template: '<div class="el-table-stub" />' },
         ElTableColumn: { template: '<div class="el-table-column-stub" />' },
         ElTag: { template: '<span class="el-tag-stub"><slot /></span>' },
+        WikiCompilePanel: {
+          name: 'WikiCompilePanel',
+          props: ['artifactId', 'canWrite', 'expectedUpdatedAt'],
+          template: '<div><slot name="page-types" /><slot name="result" /></div>',
+        },
         RouterLink: true,
       },
     },

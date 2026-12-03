@@ -19,8 +19,10 @@
       <el-table-column label="发布时间" width="170">
         <template #default="{ row }">{{ formatTime(row.published_at) }}</template>
       </el-table-column>
-      <el-table-column v-if="canWrite" label="操作" width="90" fixed="right">
+      <el-table-column v-if="canWrite" label="操作" :width="kind === 'wiki' ? 150 : 90" fixed="right">
         <template #default="{ row }">
+          <el-button v-if="kind === 'wiki'" size="small" text type="primary"
+            data-test="view-wiki-revision" @click="viewRevision = row.revision">查看</el-button>
           <el-button
             v-if="row.revision !== currentRevision"
             size="small"
@@ -35,6 +37,14 @@
         <EmptyState text="尚未发布过版本" />
       </template>
     </el-table>
+    <el-dialog v-if="viewRevision !== null" :model-value="true" :title="`查看 Wiki r${viewRevision}`"
+      width="min(1280px, 96vw)" append-to-body data-test="wiki-revision-dialog" @close="viewRevision = null">
+      <details>
+        <summary>本版本页型</summary>
+        <WikiSchemaPanel :key="viewRevision" :artifact-id="artifactId" :revision="viewRevision" />
+      </details>
+      <WikiReaderPanel :key="viewRevision" :artifact-id="artifactId" :revision="viewRevision" />
+    </el-dialog>
   </div>
 </template>
 
@@ -44,6 +54,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { useArtifactsApi } from '@/api/artifacts'
 import { apiErrorDetail } from '@/api/proxyClient'
 import EmptyState from '@/components/common/EmptyState.vue'
+import WikiReaderPanel from './WikiReaderPanel.vue'
+import WikiSchemaPanel from './WikiSchemaPanel.vue'
 import type { ArtifactKind, RevisionInfo } from '@/types/artifacts'
 
 const props = defineProps<{
@@ -66,6 +78,7 @@ const api = useArtifactsApi()
 
 const revisions = ref<RevisionInfo[]>([])
 const loading = ref(false)
+const viewRevision = ref<number | null>(null)
 /** 发布人目录（user_id → 显示名/登录名；2026-11-13 用户反馈「发布人一堆
  *  ID」）——成员行由后端 JOIN 回填名称；名单加载失败/查不到兜底原值。 */
 const nameDirectory = ref(new Map<string, string>())
